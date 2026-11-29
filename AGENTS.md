@@ -71,6 +71,13 @@ If a new field is visible to users, it often has to move through multiple layers
 5. `frontend/`
 6. `tests/`
 
+## Documentation
+
+User-facing changes (new/changed system checks, `config.yml` keys, CLI switches, usage scenario
+syntax, metric providers, API behavior) must also be reflected in the sibling docs repo
+`/home/node/documentation` (Hugo, pages under `content/en/docs/`). Update the matching page in
+the same change and mention it to the user.
+
 ## Quick Commands
 
 - Run a quick CLI measurement to check if the runner code is working:
