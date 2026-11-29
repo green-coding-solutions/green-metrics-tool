@@ -120,3 +120,20 @@ def test_interrupt_and_throttle_checks_not_implemented_on_macos(monkeypatch):
     assert system_checks.check_noise_interrupts() == system_checks.NOT_IMPLEMENTED
     assert system_checks.check_package_throttle_count() == system_checks.NOT_IMPLEMENTED
     assert system_checks.check_package_power_limit_count() == system_checks.NOT_IMPLEMENTED
+
+def test_noise_interrupts_unreadable_warns(monkeypatch, tmp_path):
+    # An unreadable file must not be reported as OK (None would be printed as OK by system_check())
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'PROC_INTERRUPTS_PATH', str(tmp_path / 'missing'))
+    assert system_checks.check_noise_interrupts() == f"{tmp_path / 'missing'} not readable (FileNotFoundError)"
+
+def test_package_throttle_count_no_successful_read_warns(monkeypatch, tmp_path):
+    # Files exist but none can be parsed - must not be reported as OK
+    _write_throttle_counters(tmp_path, 'package_throttle_count', ['garbage', ''])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() == 'package_throttle_count not readable on any CPU'
+
+def test_package_throttle_count_partial_read_still_checks_rest(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_throttle_count', ['garbage', 0])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() is True

@@ -353,8 +353,9 @@ def check_noise_interrupts(*_, **__):
         return NOT_IMPLEMENTED
     try:
         counts = _read_interrupt_counts()
-    except OSError:
-        return None # /proc/interrupts not readable — skip
+    except OSError as exc:
+        # Must not return None here, as system_check() would print that as OK although nothing was checked
+        return f"{PROC_INTERRUPTS_PATH} not readable ({exc.__class__.__name__})"
 
     # Newer kernels hide rows that never fired or do not apply to the hardware, so a missing row counts as 0
     offending = [f"{label}={counts[label]}" for label in NOISE_INTERRUPTS if counts.get(label, 0) != 0]
@@ -371,14 +372,18 @@ def _check_thermal_throttle_counter(counter_name):
         return f"{counter_name} not present"
 
     non_zero = {}
+    read_count = 0
     for counter_file in counter_files:
         try:
             value = int(counter_file.read_text(encoding='utf-8').strip())
         except (OSError, ValueError):
             continue # CPU went offline while reading — skip it
+        read_count += 1
         if value != 0:
             non_zero[counter_file.parent.parent.name] = value
 
+    if read_count == 0:
+        return f"{counter_name} not readable on any CPU"
     if not non_zero:
         return True
     return f"{counter_name} non-zero on {len(non_zero)}/{len(counter_files)} CPUs (max={max(non_zero.values())})"
