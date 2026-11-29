@@ -9,8 +9,15 @@ for _gmt_marker in /tmp/gmt-measurement-running.*; do
     case "$_gmt_pid" in
         ''|*[!0-9]*) continue ;;
     esac
-    # skip stale markers from killed runs (PID gone or reused by a non python process)
-    if [ -r "/proc/$_gmt_pid/cmdline" ] && tr '\0' ' ' < "/proc/$_gmt_pid/cmdline" 2>/dev/null | grep -q python; then
+    # skip stale markers from killed runs (PID gone or reused by another process)
+    # The 3rd line holds the process start time (field 22 of /proc/<pid>/stat). comm (field 2) can contain spaces
+    # and parentheses, so everything up to its closing parenthesis is stripped and the start time is then field 20
+    _gmt_marker_start=$(sed -n 3p "$_gmt_marker" 2>/dev/null)
+    case "$_gmt_marker_start" in
+        ''|*[!0-9]*) continue ;;
+    esac
+    _gmt_proc_start=$(sed 's/.*) //' "/proc/$_gmt_pid/stat" 2>/dev/null | cut -d ' ' -f 20)
+    if [ "$_gmt_proc_start" = "$_gmt_marker_start" ]; then
         _gmt_start=$(sed -n 2p "$_gmt_marker" 2>/dev/null)
         _gmt_since=''
         case "$_gmt_start" in
@@ -21,4 +28,4 @@ for _gmt_marker in /tmp/gmt-measurement-running.*; do
         printf '\033[93m  PID %s%s\n  Any activity on this machine (including this SSH session) will influence the measurement.\033[0m\n\n' "$_gmt_pid" "$_gmt_since"
     fi
 done
-unset _gmt_marker _gmt_pid _gmt_start _gmt_since
+unset _gmt_marker _gmt_pid _gmt_start _gmt_since _gmt_marker_start _gmt_proc_start

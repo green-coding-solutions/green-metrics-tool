@@ -3172,16 +3172,30 @@ class ScenarioRunner:
 
     # Marker file that exists only while a measurement is actually running (not while e.g. client.py idles).
     # It is picked up by the login warning in tools/gmt-measurement-running-warning.sh
-    # The file contains the PID so that stale markers from killed runs can be detected
+    # The file contains the PID and the process start time (field 22 of /proc/<pid>/stat) so that stale markers
+    # from killed runs can be detected even if the PID gets reused by another process
     def _get_measurement_running_marker(self):
         return host_platform.get_tmp_root().joinpath(f"gmt-measurement-running.{os.getpid()}")
 
     def _create_measurement_running_marker(self):
         try:
             marker = self._get_measurement_running_marker()
-            marker.write_text(f"{os.getpid()}\n{int(time.time())}\n", encoding='utf-8')
-            marker.chmod(0o644)
-        except OSError as exc: # the marker is only informational and must never break a measurement
+            process_start = ''
+            if platform.system() == 'Linux':
+                with open('/proc/self/stat', 'r', encoding='utf-8') as stat_file:
+                    # comm (field 2) can contain spaces and parentheses, so split after its closing parenthesis
+                    process_start = stat_file.read().rsplit(')', 1)[1].split()[19]
+
+            # The marker lives at a predictable path in a world-writable directory. Thus we must never follow a
+            # pre-planted symlink. unlink() only removes the link itself and O_CREAT|O_EXCL refuses to follow symlinks
+            marker.unlink(missing_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(marker, flags, 0o644)
+            with os.fdopen(fd, 'w', encoding='utf-8') as marker_file:
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(marker_file.fileno(), 0o644) # independent of umask
+                marker_file.write(f"{os.getpid()}\n{int(time.time())}\n{process_start}\n")
+        except (OSError, IndexError) as exc: # the marker is only informational and must never break a measurement
             print(TerminalColors.WARNING, f"Could not create measurement running marker: {exc}", TerminalColors.ENDC)
 
     def _remove_measurement_running_marker(self):
