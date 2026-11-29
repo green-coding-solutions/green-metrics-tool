@@ -6,6 +6,7 @@ import os
 os.environ.clear() # we do not want any of these values to ever be accessed or influence our scripts
 
 import time
+import signal
 import subprocess
 
 def cleanup():
@@ -58,20 +59,29 @@ def sync_ntp():
 def update_os_packages():
     ## Do APT last, as we want to insert the Changelog
     apt_packages_upgrade = None
-    try:
-        ps = subprocess.run(
-            ['/usr/bin/sudo', '/usr/bin/apt', 'update'],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, # put both in one stream
-            encoding='UTF-8',
-            errors='replace',
-            timeout=180, # apt update must never hang indefinitely
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"/usr/bin/sudo apt update timed out after 180s: {exc.stdout}") from exc
+    # No sudo wrapper here: this script already runs as root. With sudo in between, a timeout kill would only hit sudo
+    # (SIGKILL cannot be relayed and with use_pty the command lives in another session) and leave apt orphaned holding the apt locks.
+    # Running apt in its own session lets us kill apt and all its acquire method children as one process group.
+    with subprocess.Popen(
+        ['/usr/bin/apt', 'update'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, # put both in one stream
+        encoding='UTF-8',
+        errors='replace',
+        start_new_session=True,
+    ) as ps:
+        try:
+            stdout, _ = ps.communicate(timeout=180) # apt update must never hang indefinitely
+        except subprocess.TimeoutExpired as exc:
+            os.killpg(ps.pid, signal.SIGTERM) # give apt the chance to clean up partial lists
+            try:
+                stdout, _ = ps.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(ps.pid, signal.SIGKILL)
+                stdout, _ = ps.communicate()
+            raise RuntimeError(f"/usr/bin/apt update timed out after 180s: {stdout}") from exc
     if ps.returncode != 0:
-        raise RuntimeError(f"/usr/bin/sudo apt update failed: {ps.stdout}")
+        raise RuntimeError(f"/usr/bin/apt update failed: {stdout}")
 
 
     apt_packages_upgrade = subprocess.check_output(['/usr/bin/apt', 'list', '--upgradeable'], encoding='UTF-8', errors='replace', stderr=subprocess.DEVNULL).split('\n')[1:]
