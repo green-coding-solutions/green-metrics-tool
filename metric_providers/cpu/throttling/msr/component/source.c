@@ -15,9 +15,14 @@
 #include <stdbool.h>
 #include "gmt-lib.h"
 
-#define IA32_THERM_STATUS 0x19C
-#define THERMAL_THROTTLING_STATUS_BIT (1 << 0)
-#define POWER_LIMIT_STATUS_BIT (1 << 10)
+// Package scoped register. Unlike the per-core IA32_THERM_STATUS (0x19C) it reflects all cores of the package:
+// - Bit 0: Pkg Thermal Status - PROCHOT# of the package is currently active
+// - Bit 10: Pkg Power Limitation Status - the package power limit is currently forcing one or more cores below the OS-requested P-state
+// Both are live status bits (read-only). The matching log bits (1 / 11) are not used: bit 1 is cleared by the kernel (therm_throt.c)
+// and clearing bit 11 would require MSR writes. Requires CPUID.06H:EAX[6] (pts flag in /proc/cpuinfo)
+#define IA32_PACKAGE_THERM_STATUS 0x1B1
+#define PKG_THERMAL_THROTTLING_STATUS_BIT (1 << 0)
+#define PKG_POWER_LIMIT_STATUS_BIT (1 << 10)
 
 static unsigned int msleep_time = 1000;
 
@@ -100,7 +105,7 @@ static int check_system() {
         fprintf(stderr, "Couldn't open MSR 0\n");
         exit(1);
     }
-    read_msr(fd, IA32_THERM_STATUS);
+    read_msr(fd, IA32_PACKAGE_THERM_STATUS);
     close(fd);
     return 0;
 }
@@ -118,14 +123,14 @@ static void measure_throttling() {
 
     while (1) {
         for (int j = 0; j < total_packages; j++) {
-            result = read_msr(fd[j], IA32_THERM_STATUS);
+            result = read_msr(fd[j], IA32_PACKAGE_THERM_STATUS); // any CPU of the package returns the package value
             thermal_throttling_status = 0;
             power_limit_throttling_status = 0;
-            if (result & THERMAL_THROTTLING_STATUS_BIT) {
+            if (result & PKG_THERMAL_THROTTLING_STATUS_BIT) {
                 thermal_throttling_status = 1;
             } 
 
-            if (result & POWER_LIMIT_STATUS_BIT) {
+            if (result & PKG_POWER_LIMIT_STATUS_BIT) {
                 power_limit_throttling_status = 1;
             }
 
