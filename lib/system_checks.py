@@ -358,11 +358,23 @@ NOISE_INTERRUPTS = (
     'PIN', # Posted-interrupt notification event (KVM)
     'NPI', # Nested posted-interrupt event (KVM)
     'PIW', # Posted-interrupt wakeup event (KVM)
-    'ERR', # PIC/APIC error interrupts
+    'ERR', # PIC/APIC error interrupts (x86)
+    'Err', # Spurious / unhandled interrupts (ARM64 spells the row in mixed case)
     'MIS', # Misrouted IO/APIC interrupts
+    'RTR', # APIC ICR read retries
 )
+# Rows that may fire a few times since boot without the machine being unfit for measurements.
+# Value is the max tolerated count; anything above warns. Rows not listed here tolerate 0.
+NOISE_INTERRUPTS_TOLERATED = {
+    'ERR': 9, # A handful of APIC errors (e.g. during early boot / firmware handover) are seen on otherwise healthy cluster machines
+    'SPU': 9, # A few spurious interrupts during boot are common on healthy hardware
+}
 PROC_INTERRUPTS_PATH = '/proc/interrupts'
 CPU_SYSFS_PATH = '/sys/devices/system/cpu'
+EDAC_MC_SYSFS_PATH = '/sys/devices/system/edac/mc'
+# EDAC memory controller counters that must stay at 0. Corrected errors (ce_count) are kept strict,
+# as they also fire the THR interrupt which is checked strictly as well.
+EDAC_COUNTERS = ('ue_count', 'ce_count')
 
 def _read_interrupt_counts():
     # Returns {row_label: summed count over all CPUs}. Rows are either per-CPU columns or, on older
@@ -391,7 +403,40 @@ def check_noise_interrupts(*_, **__):
         return f"{PROC_INTERRUPTS_PATH} not readable ({exc.__class__.__name__})"
 
     # Newer kernels hide rows that never fired or do not apply to the hardware, so a missing row counts as 0
-    offending = [f"{label}={counts[label]}" for label in NOISE_INTERRUPTS if counts.get(label, 0) != 0]
+    offending = [
+        f"{label}={counts[label]}" if label not in NOISE_INTERRUPTS_TOLERATED else f"{label}={counts[label]} (max {NOISE_INTERRUPTS_TOLERATED[label]})"
+        for label in NOISE_INTERRUPTS
+        if counts.get(label, 0) > NOISE_INTERRUPTS_TOLERATED.get(label, 0)
+    ]
+    if not offending:
+        return True
+    return ', '.join(offending)
+
+def check_edac_errors(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+
+    # The mc* directories only exist when an EDAC driver for the memory controller is loaded
+    # (typically server boards with ECC RAM). Without them there is nothing to check, so skip.
+    controllers = sorted(Path(EDAC_MC_SYSFS_PATH).glob('mc[0-9]*'))
+    if not controllers:
+        return None
+
+    offending = []
+    read_count = 0
+    for controller in controllers:
+        for counter_name in EDAC_COUNTERS:
+            try:
+                value = int((controller / counter_name).read_text(encoding='utf-8').strip())
+            except (OSError, ValueError):
+                continue
+            read_count += 1
+            if value != 0:
+                offending.append(f"{controller.name}/{counter_name}={value}")
+
+    if read_count == 0:
+        # Must not return None here, as system_check() would print that as OK although nothing was checked
+        return f"EDAC counters not readable in {EDAC_MC_SYSFS_PATH}"
     if not offending:
         return True
     return ', '.join(offending)
@@ -835,7 +880,8 @@ def check_temperature(*_, **__):
 ######## END CHECK FUNCTIONS ########
 
 # Shared between start_checks and end_checks
-NOISE_INTERRUPTS_MESSAGE = f"At least one interrupt counter in /proc/interrupts that should be 0 on an undisturbed measurement machine has fired since boot ({', '.join(NOISE_INTERRUPTS)}). These indicate hardware errors (MCE/THR/DFR), thermal or power events (TRM), perf sampling / NMIs (NMI/PMI), virtualization (HYP/HRE/HVS/PIN/NPI/PIW) or APIC problems (SPU/ERR/MIS) and can create noise in measurements. Counters only reset on reboot"
+NOISE_INTERRUPTS_MESSAGE = f"At least one interrupt counter in /proc/interrupts that should be 0 on an undisturbed measurement machine has fired since boot ({', '.join(NOISE_INTERRUPTS)}; tolerated counts: {', '.join(f'{k}<={v}' for k, v in NOISE_INTERRUPTS_TOLERATED.items())}). These indicate hardware errors (MCE/THR/DFR), thermal or power events (TRM), perf sampling / NMIs (NMI/PMI), virtualization (HYP/HRE/HVS/PIN/NPI/PIW) or APIC / interrupt controller problems (SPU/ERR/Err/MIS/RTR) and can create noise in measurements. Counters only reset on reboot"
+EDAC_ERRORS_MESSAGE = 'The memory controller reported ECC errors since boot (EDAC ue_count = uncorrectable, ce_count = corrected, in /sys/devices/system/edac/mc/mc*/). This hints at failing RAM, can trigger error-handling interrupts and creates noise in measurements. The machine needs attention. Counters only reset on reboot. The check is skipped if no EDAC driver is loaded'
 PACKAGE_THROTTLE_COUNT_MESSAGE = 'The CPU package was thermally throttled since boot (kernel counter thermal_throttle/package_throttle_count). Measurements may be affected. If the counter is not present the kernel does not support package thermal throttle reporting on this CPU and throttling cannot be verified. Counters only reset on reboot'
 PACKAGE_POWER_LIMIT_COUNT_MESSAGE = 'The CPU package hit a power limit since boot (kernel counter thermal_throttle/package_power_limit_count). Measurements may be affected. If the counter is not present boot the kernel with the int_pln_enable parameter (requires a CPU with the pln and pts flags), otherwise power limit throttling cannot be verified. Counters only reset on reboot'
 
@@ -879,6 +925,7 @@ start_checks = (
     (check_kernel_watchdog, Status.WARN, 'kernel watchdog disabled', 'A kernel lockup watchdog (kernel.watchdog / nmi_watchdog / soft_watchdog) is active. These periodically fire NMIs/interrupts and can create noise in measurements. Disable via sysctl for reliable benchmarking'),
     (check_kernel_tainted, Status.WARN, 'kernel not tainted', 'The kernel is tainted (P/O/E flags for proprietary, out-of-tree and unsigned modules are ignored). Common causes: S = a process wrote to an MSR via /dev/cpu/*/msr or microcode was late-loaded, M = machine check, W = kernel warning, D = oops, L = soft lockup. The taint persists until reboot. Check dmesg and see https://docs.kernel.org/admin-guide/tainted-kernels.html'),
     (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
+    (check_edac_errors, Status.WARN, 'edac memory errors', EDAC_ERRORS_MESSAGE),
     (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
     (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
     (check_tty_attached, Status.WARN, 'tty attached', 'GMT runs with a TTY attached. This will create relevant overhead. This is usually what you want in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
@@ -891,6 +938,7 @@ end_checks = (
     (check_guest_time, Status.ERROR, 'cpu guest time', 'The CPU has accounted guest time. This means this machine itself ran a virtual CPU for a guest OS during the measurement, which can steal CPU cycles from GMT and lead to broken measurement data as time jumps can occur'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
     (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
+    (check_edac_errors, Status.WARN, 'edac memory errors', EDAC_ERRORS_MESSAGE),
     (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
     (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
 ) + tuple(

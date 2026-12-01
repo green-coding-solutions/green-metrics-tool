@@ -1,4 +1,5 @@
 import io
+import json
 import math
 import os
 import shutil
@@ -20,6 +21,7 @@ from lib.post_metric_providers.calculate_co2_intensity import calculate_co2_inte
 from lib import metric_importer
 from lib.scenario_runner import ScenarioRunner
 from lib.utils import container_name
+from tools.phase_stats import rebuild_phase_stats
 
 MICROJOULES_TO_KWH = 1/(3_600*1_000_000_000)
 
@@ -1418,3 +1420,19 @@ def test_phase_stats_carbon_intensity_survives_short_phase():
     warnings = DB().fetch_all('SELECT message FROM warnings WHERE run_id = %s', params=(run_id, ))
     assert not [row for row in warnings if 'carbon_intensity_static_machine' in row[0]], \
         f"expected no undersampling warning for the padded carbon intensity, got {warnings}"
+
+def test_rebuild_phase_stats_does_not_duplicate_rows():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_machine_energy(run_id)
+    DB().query('UPDATE runs SET end_measurement = %s, measurement_config = %s WHERE id = %s',
+               params=(Tests.TEST_MEASUREMENT_PHASES[-1]['end'], json.dumps({'sci': {}}), run_id))
+
+    build_and_store_phase_stats(run_id)
+
+    query = 'SELECT phase, metric, detail_name, value, max_value, min_value FROM phase_stats WHERE run_id = %s ORDER BY phase, metric, detail_name'
+    phase_stats_before = DB().fetch_all(query, params=(run_id, ))
+
+    # rebuilding must replace the phase stats and not add a second set. Also [RUNTIME] must not be summed up over both
+    rebuild_phase_stats(run_id)
+
+    assert DB().fetch_all(query, params=(run_id, )) == phase_stats_before

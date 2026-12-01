@@ -113,6 +113,55 @@ def test_noise_interrupts_fired_warns_with_values(monkeypatch, tmp_path):
     _patch_interrupts(monkeypatch, tmp_path, content)
     assert system_checks.check_noise_interrupts() == 'TRM=7, MCE=1'
 
+def test_noise_interrupts_err_below_tolerance_passes(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN.replace(' ERR:          0', ' ERR:          9'))
+    assert system_checks.check_noise_interrupts() is True
+
+def test_noise_interrupts_err_above_tolerance_warns(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN.replace(' ERR:          0', ' ERR:         10'))
+    assert system_checks.check_noise_interrupts() == 'ERR=10 (max 9)'
+
+def test_noise_interrupts_spu_below_tolerance_passes(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN + ' SPU:          4          5   Spurious interrupts\n')
+    assert system_checks.check_noise_interrupts() is True
+
+def test_noise_interrupts_new_rows_warn(monkeypatch, tmp_path):
+    # ARM64 spells the error row 'Err', which must be matched in addition to the x86 'ERR'
+    content = PROC_INTERRUPTS_CLEAN + ' RTR:          1          0   APIC ICR read retries\nErr:          2\n'
+    _patch_interrupts(monkeypatch, tmp_path, content)
+    assert system_checks.check_noise_interrupts() == 'Err=2, RTR=1'
+
+def _write_edac_counters(tmp_path, controllers):
+    for name, counters in controllers.items():
+        mc_dir = tmp_path / name
+        mc_dir.mkdir(parents=True)
+        for counter_name, value in counters.items():
+            (mc_dir / counter_name).write_text(f"{value}\n", encoding='utf-8')
+
+def _patch_edac_sysfs(monkeypatch, tmp_path):
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'EDAC_MC_SYSFS_PATH', str(tmp_path))
+
+def test_edac_missing_is_skipped(monkeypatch, tmp_path):
+    # No EDAC driver loaded (no ECC RAM, VM, consumer board) -> nothing to check
+    _patch_edac_sysfs(monkeypatch, tmp_path / 'does_not_exist')
+    assert system_checks.check_edac_errors() is None
+
+def test_edac_clean_passes(monkeypatch, tmp_path):
+    _write_edac_counters(tmp_path, {'mc0': {'ue_count': 0, 'ce_count': 0}, 'mc1': {'ue_count': 0, 'ce_count': 0}})
+    _patch_edac_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_edac_errors() is True
+
+def test_edac_errors_warn_with_values(monkeypatch, tmp_path):
+    _write_edac_counters(tmp_path, {'mc0': {'ue_count': 0, 'ce_count': 3}, 'mc1': {'ue_count': 1, 'ce_count': 0}})
+    _patch_edac_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_edac_errors() == 'mc0/ce_count=3, mc1/ue_count=1'
+
+def test_edac_unreadable_warns(monkeypatch, tmp_path):
+    _write_edac_counters(tmp_path, {'mc0': {'ue_count': 'garbage'}})
+    _patch_edac_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_edac_errors() == f"EDAC counters not readable in {tmp_path}"
+
 def _write_throttle_counters(tmp_path, counter_name, values):
     for cpu, value in enumerate(values):
         counter_dir = tmp_path / f"cpu{cpu}" / 'thermal_throttle'
@@ -147,6 +196,7 @@ def test_package_power_limit_count_non_zero_warns(monkeypatch, tmp_path):
 def test_interrupt_and_throttle_checks_not_implemented_on_macos(monkeypatch):
     monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Darwin')
     assert system_checks.check_noise_interrupts() == system_checks.NOT_IMPLEMENTED
+    assert system_checks.check_edac_errors() == system_checks.NOT_IMPLEMENTED
     assert system_checks.check_package_throttle_count() == system_checks.NOT_IMPLEMENTED
     assert system_checks.check_package_power_limit_count() == system_checks.NOT_IMPLEMENTED
 
