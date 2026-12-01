@@ -198,4 +198,112 @@ if ! findmnt -n -o FSTYPE /tmp | grep tmpfs && [[ $ask_tmpfs == true ]]; then
     fi
 fi
 
+# Creates or updates the GMT cgroup delegation drop-in from the template.
+# The file name is GMT specific, so we fully own it and overwrite any existing (e.g. outdated) version
+function write_cgroup_delegation_file() {
+    sudo mkdir -p "$(dirname "$cgroup_delegation_file")"
+    sudo cp -f "$cgroup_delegation_template" "$cgroup_delegation_file"
+    sudo chown 0:0 "$cgroup_delegation_file"
+    sudo chmod 644 "$cgroup_delegation_file"
+    sudo systemctl daemon-reload
+    cgroup_delegation_reboot_echo_flag=true
+}
+
+# By default systemd only delegates the memory and pids cgroup controllers to user sessions.
+# GMT needs cpu (and io) also when running with root docker, as it captures its own overhead via cpu_utilization_cgroup_system etc.
+# See https://rootlesscontaine.rs/getting-started/common/cgroup2/#enabling-cpu-cpuset-and-io-delegation
+if [[ $activate_scenario_runner == true ]] && { [[ $ask_cgroup_delegation == true ]] || [[ $setup_cgroup_delegation == true ]]; }; then
+    cgroup_delegation_template="${PWD}/tools/systemd/green-coding-cgroup-delegation.conf"
+    cgroup_delegation_file='/etc/systemd/system/user@.service.d/green-coding-cgroup-delegation.conf'
+    user_service_controllers_file="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
+
+    if [[ ! -f /sys/fs/cgroup/cgroup.controllers ]] || ! command -v systemctl > /dev/null 2>&1; then
+        print_message "System is not running systemd with cgroup v2. Skipping cgroup controller delegation."
+    elif sudo cmp -s "$cgroup_delegation_template" "$cgroup_delegation_file"; then
+        print_message "cgroup controller delegation is already set up via ${cgroup_delegation_file}"
+    elif sudo test -e "$cgroup_delegation_file"; then
+        # A differing GMT managed file exists (e.g. outdated or locally changed). It was set up by GMT before, so refresh it
+        # without asking. This must come before the controllers check, as the current session still reflects the old file.
+        print_message "Updating cgroup controller delegation in ${cgroup_delegation_file}"
+        write_cgroup_delegation_file
+    elif [[ -f "$user_service_controllers_file" ]] \
+        && grep -qw cpu "$user_service_controllers_file" \
+        && grep -qw cpuset "$user_service_controllers_file" \
+        && grep -qw io "$user_service_controllers_file"; then
+        print_message "cpu, cpuset and io cgroup controllers are already delegated to user sessions. Skipping cgroup controller delegation."
+    else
+        if [[ $ask_cgroup_delegation == true ]]; then
+            read -p "GMT needs the cpu, cpuset and io cgroup controllers delegated to user sessions to capture its own overhead. Do you want to set this up via ${cgroup_delegation_file}? (y/N) : " cgroup_delegation_input
+            if [[ "$cgroup_delegation_input" == "Y" || "$cgroup_delegation_input" == "y" ]] ; then
+                setup_cgroup_delegation=true
+            fi
+        fi
+
+        if [[ $setup_cgroup_delegation == true ]]; then
+            print_message "Setting up cgroup controller delegation via ${cgroup_delegation_file}"
+            write_cgroup_delegation_file
+        fi
+    fi
+fi
+
+if [[ $install_cluster_client_service == true ]]; then
+    if [[ $activate_scenario_runner != true ]]; then
+        print_message "--cluster-client-service requires the ScenarioRunner to be activated" >&2
+        exit 1
+    fi
+    if ! command -v systemctl > /dev/null 2>&1; then
+        print_message "--cluster-client-service requires systemd" >&2
+        exit 1
+    fi
+
+    print_message "Installing green-coding-client systemd user service for cluster mode"
+    cluster_client_service_file="${HOME}/.config/systemd/user/green-coding-client.service"
+    mkdir -p "$(dirname "$cluster_client_service_file")"
+
+    # Only needed for the python docker package to find the socket when docker runs in non standard locations like rootless mode.
+    # In root mode this socket does not exist and setting DOCKER_HOST would break the client.
+    docker_host_env=''
+    if [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.sock" ]]; then
+        docker_host_env='Environment="DOCKER_HOST=unix:///%t/docker.sock"'
+    fi
+
+    # The file name is GMT specific, so we fully own it and overwrite any existing (e.g. outdated) version
+    cat > "$cluster_client_service_file" <<EOF
+# Installed by the Green Metrics Tool install script (install_linux.sh --cluster-client-service)
+# This file is fully managed by GMT: install_linux.sh overwrites it and uninstall.sh removes it, regardless of local changes.
+[Unit]
+Description=The Green Metrics Client Service
+After=docker.target
+
+[Service]
+Type=simple
+WorkingDirectory=${PWD}/
+ExecStart="${PWD}/.venv/bin/python3" "${PWD}/cron/client.py"
+# Stdout not logged by default as it can create noise
+# Stderr is already line bufferd in python anyway
+# If you experience errors you can switch for debugging to python3 -u for no block buffering and log stdout
+StandardOutput=null
+StandardError=journal
+Restart=always
+RestartSec=30s
+TimeoutStopSec=600
+KillSignal=SIGINT
+RestartKillSignal=SIGINT
+FinalKillSignal=SIGKILL
+# systemd only enables the io cgroup controller when a unit requests it (DefaultIOAccounting=no).
+# GMT needs io.stat of its own cgroup to capture its overhead via disk_io_cgroup_system.
+# Only effective if io is delegated to user@.service (see /etc/systemd/system/user@.service.d/green-coding-cgroup-delegation.conf)
+IOAccounting=yes
+${docker_host_env}
+
+[Install]
+WantedBy=default.target
+EOF
+
+    # The client must run even if the user is not logged in
+    sudo loginctl enable-linger "$USER"
+    systemctl --user daemon-reload
+    systemctl --user enable green-coding-client
+fi
+
 finalize
