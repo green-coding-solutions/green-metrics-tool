@@ -307,7 +307,7 @@ if [[ $install_cluster_client_service == true ]]; then
     # In root mode this socket does not exist and setting DOCKER_HOST would break the client.
     docker_host_env=''
     if [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.sock" ]]; then
-        docker_host_env='Environment="DOCKER_HOST=unix:///%t/docker.sock"'
+        docker_host_env='Environment="DOCKER_HOST=unix://%t/docker.sock"'
     fi
 
     # The file name is GMT specific, so we fully own it and overwrite any existing (e.g. outdated) version
