@@ -47,6 +47,9 @@ ee_branch=''
 ask_elephant=true
 skip_submodules=false
 add_ssh_login_banner=false
+kernel_fixed_frequency=false
+kernel_int_pln_enable=false
+kernel_cmdline_changed=false
 
 function print_message {
     echo ""
@@ -482,6 +485,10 @@ function finalize() {
     if $reboot_echo_flag; then
         echo -e "${GREEN}If you have newly requested to mount /tmp as tmpfs please reboot your system now.${NC}"
     fi
+
+    if $kernel_cmdline_changed; then
+        echo -e "${GREEN}The kernel command line was changed. Please reboot your system now to apply it. Afterwards you can verify it with 'cat /proc/cmdline'.${NC}"
+    fi
 }
 
 function generate_unique_hash() {
@@ -544,6 +551,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --disable-path-security)
             disable_path_security_checks=true
+            shift
+            ;;
+        --kernel-fixed-frequency)
+            kernel_fixed_frequency=true
+            shift
+            ;;
+        --kernel-int-pln-enable)
+            kernel_int_pln_enable=true
             shift
             ;;
         --ai) # This is not documented in the help, as it is only for GCS internal use
@@ -714,6 +729,8 @@ while [[ $# -gt 0 ]]; do
             echo -e '  --disable-tinyproxy:\tDo not install tinyproxy'
             echo -e '  --add-ssh-login-banner:\tWarn on login shells when a measurement is running (Linux only)'
             echo -e '  --disable-path-security:\tDisable path security checks'
+            echo -e '  --kernel-fixed-frequency:\tAdd intel_pstate=disable acpi=force to kernel command line to allow fixing CPU frequency (Linux only, reboot needed)'
+            echo -e '  --kernel-int-pln-enable:\tAdd int_pln_enable to kernel command line for power limit notifications (Linux only, reboot needed)'
             echo -e '  --elephant-url URL:\tSupply Elephant URL'
             echo -e '  --no-elephant:\t\tDo not configure Elephant'
             echo -e '  --skip-submodules:\tDo not check out git submodules'
