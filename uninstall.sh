@@ -49,6 +49,24 @@ sudo rm -f /etc/sudoers.d/green-coding* || true # Linux
 if [[ $(uname) == "Linux" ]]; then
     sudo rm -f /etc/profile.d/gmt-measurement-running-warning.sh || true
 
+    # Both files have GMT specific names and are fully managed by GMT, so they are removed regardless of local changes
+    cluster_client_service_file="${HOME}/.config/systemd/user/green-coding-client.service"
+    if [[ -e "$cluster_client_service_file" ]]; then
+        echo "Removing green-coding-client systemd user service"
+        systemctl --user disable --now green-coding-client || true
+        rm -f "$cluster_client_service_file"
+        systemctl --user daemon-reload || true
+    fi
+
+    cgroup_delegation_file='/etc/systemd/system/user@.service.d/green-coding-cgroup-delegation.conf'
+    if sudo test -e "$cgroup_delegation_file"; then
+        echo "Removing cgroup controller delegation ${cgroup_delegation_file}"
+        sudo rm -f "$cgroup_delegation_file"
+        sudo rmdir --ignore-fail-on-non-empty "$(dirname "$cgroup_delegation_file")" || true
+        sudo systemctl daemon-reload || true
+        echo "Please log out and back in (or reboot) for the removed cgroup controller delegation to take effect."
+    fi
+
     if cat /etc/os-release | grep -q "Fedora"; then
         sudo dnf -y remove msr-tools lm_sensors lm_sensors-devel glib2 glib2-devel tinyproxy stress-ng lshw ipmitool
     elif cat /etc/os-release | grep -q "openSUSE"; then
