@@ -1,3 +1,4 @@
+import subprocess
 from collections import namedtuple
 from pathlib import Path
 
@@ -87,6 +88,35 @@ def test_system_check_end_reports_kernel_taint(monkeypatch):
     warnings = system_checks.system_check(mode='end')
     assert len(warnings) == 1
     assert warnings[0].endswith('(Value: tainted=4, flags=S)')
+
+def _patch_snap(monkeypatch, returncode, output, installed=True):
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks.shutil, 'which', lambda _: '/usr/bin/snap' if installed else None)
+    monkeypatch.setattr(system_checks.subprocess, 'run', lambda *_, **__: subprocess.CompletedProcess([], returncode, stdout=output))
+
+def test_snap_not_installed_passes(monkeypatch):
+    _patch_snap(monkeypatch, 0, '', installed=False)
+    assert system_checks.check_snap_refresh_held() is True
+
+def test_snap_refresh_held_forever_passes(monkeypatch):
+    _patch_snap(monkeypatch, 0, 'forever\n')
+    assert system_checks.check_snap_refresh_held() is True
+
+def test_snap_refresh_hold_unset_warns(monkeypatch):
+    _patch_snap(monkeypatch, 1, 'error: snap "core" has no "refresh.hold" configuration option\n')
+    assert system_checks.check_snap_refresh_held() == 'refresh.hold=unset'
+
+def test_snap_refresh_hold_temporary_warns(monkeypatch):
+    _patch_snap(monkeypatch, 0, '2026-12-31T00:00:00Z\n')
+    assert system_checks.check_snap_refresh_held() == 'refresh.hold=2026-12-31T00:00:00Z'
+
+def test_snapd_not_running_passes(monkeypatch):
+    _patch_snap(monkeypatch, 1, 'error: cannot communicate with server: Get "http://localhost/v2/snaps/system/conf": dial unix /run/snapd.socket: connect: no such file or directory\n')
+    assert system_checks.check_snap_refresh_held() is True
+
+def test_snap_unknown_error_is_skipped(monkeypatch):
+    _patch_snap(monkeypatch, 1, 'error: something unexpected\n')
+    assert system_checks.check_snap_refresh_held() is None
 
 PROC_INTERRUPTS_CLEAN = """            CPU0       CPU1
    0:         36          0   IO-APIC   2-edge      timer

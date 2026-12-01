@@ -20,6 +20,7 @@ import sys
 import os
 import re
 import subprocess
+import shutil
 import functools
 import psutil
 import locale
@@ -598,6 +599,32 @@ def check_systemd_timers(*_, **__):
     return not _parse_timers(result.stdout)
 
 
+def check_snap_refresh_held(*_, **__):
+    # snapd refreshes snaps on its own internal schedule (snap refresh --time), not via a systemd timer,
+    # so check_systemd_timers does not see it. Passes if snap is not installed, snapd is not reachable
+    # or refreshes are held indefinitely (sudo snap refresh --hold).
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    if not shutil.which('snap'):
+        return True
+    try:
+        result = subprocess.run(
+            ['snap', 'get', 'system', 'refresh.hold'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding='UTF-8', errors='replace', check=False, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    output = result.stdout.strip()
+    if result.returncode == 0:
+        return True if output == 'forever' else f"refresh.hold={output}"
+    if 'has no "refresh.hold" configuration option' in output:
+        return 'refresh.hold=unset'
+    if 'cannot communicate with server' in output:
+        return True # snapd service and socket are stopped / masked - no refreshes can happen
+    return None
+
+
 def check_cron_files(*_, **__):
     if platform.system() in ('Darwin', 'Windows'):
         return NOT_IMPLEMENTED
@@ -924,6 +951,7 @@ start_checks = (
     (check_docker_host_env, Status.ERROR, 'docker host env', 'You seem to be running a rootless docker and in this case you must set the DOCKER_HOST environment variable so that the docker library we use can find the docker agent. Typically this should be DOCKER_HOST=unix:///$XDG_RUNTIME_DIR/docker.sock'),
     (check_containers_running, Status.WARN, 'running containers', 'You have other containers running on the system. This is usually what you want in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
     (check_systemd_timers, Status.WARN, 'systemd timers', 'Unexpected systemd timers are active. These can create interference during measurements. Disable or remove them for reliable cluster benchmarks'),
+    (check_snap_refresh_held, Status.WARN, 'snap refresh held', 'snapd is installed and automatic snap refreshes are not held indefinitely. snapd refreshes snaps on its own internal schedule (not a systemd timer), which can create interference during measurements. Hold them with "sudo snap refresh --hold", stop snapd ("sudo systemctl mask --now snapd.service snapd.socket") or uninstall snapd'),
     (check_cron_files, Status.WARN, 'cron files', 'Active cron files found in /var/spool/cron or /etc/cron*. These can create interference during measurements. Disable or remove them for reliable cluster benchmarks'),
     (check_rapl_power_capping_package, Status.WARN, 'rapl power capping (package)', 'RAPL package domain power limit does not match the value configured in machine.rapl_power_capping.package. Verify that the system power cap is set correctly'),
     (check_rapl_power_capping_dram, Status.WARN, 'rapl power capping (dram)', 'RAPL DRAM domain power limit does not match the value configured in machine.rapl_power_capping.dram. Verify that the system power cap is set correctly'),
