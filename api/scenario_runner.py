@@ -927,6 +927,8 @@ async def runs_add(software: Software, no_url_check: bool = False, user: User = 
     if software.repo_url is None or software.repo_url.strip() == '':
         raise HTTPException(status_code=422, detail='URL is empty')
 
+    software.repo_url = utils.normalize_repo_url(software.repo_url)
+
     if software.image_url is None:
         software.image_url = ''
 
