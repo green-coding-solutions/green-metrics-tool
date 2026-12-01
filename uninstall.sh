@@ -27,10 +27,17 @@ function revert_kernel_cmdline_params() {
         found=true
     elif PATH="$sbin_path" command -v grubby &> /dev/null; then
         grubby_args=$(sudo grubby --info=DEFAULT | grep '^args=' | tr -d '"' | sed 's/^args=//' || true)
-        found=true
+        # Only offer to remove the params that are still present, as the user might have removed some manually
+        local present_params=''
         for param in $params; do
-            [[ " ${grubby_args} " == *" ${param} "* ]] || found=false
+            if [[ " ${grubby_args} " == *" ${param} "* ]]; then
+                present_params="${present_params:+${present_params} }${param}"
+            fi
         done
+        if [[ -n "$present_params" ]]; then
+            found=true
+            params="$present_params"
+        fi
     fi
 
     if [[ $found == false ]]; then
