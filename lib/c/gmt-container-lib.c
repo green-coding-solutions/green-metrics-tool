@@ -233,12 +233,24 @@ char* get_container_name(const char *container_id) {
     char url[512];
     snprintf(url, sizeof(url), "http://localhost/containers/%s/json", container_id);
 
+    // When running setuid root DOCKER_HOST is controlled by the unprivileged caller, so it would let them make
+    // root connect to any unix socket. Then we only accept the caller's own rootless docker socket.
     const char* docker_host = getenv("DOCKER_HOST");
+    const char* socket_path = "/var/run/docker.sock";
     if (docker_host && strncmp(docker_host, "unix://", 7) == 0) {
-        curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, docker_host + 7); // skip "unix://"
-    } else {
-        curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, "/var/run/docker.sock");
+        if (getuid() == geteuid()) {
+            socket_path = docker_host + 7; // skip "unix://"
+        } else {
+            char rootless_socket[PATH_MAX];
+            snprintf(rootless_socket, sizeof(rootless_socket), "/run/user/%d/docker.sock", (int)getuid());
+            if (strcmp(docker_host + 7, rootless_socket) == 0) {
+                socket_path = docker_host + 7;
+            } else {
+                fprintf(stderr, "Ignoring DOCKER_HOST as provider runs setuid and it is not the rootless docker socket of the calling user (%s)\n", rootless_socket);
+            }
+        }
     }
+    curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socket_path);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writefunc);
