@@ -309,6 +309,39 @@ def check_kernel_watchdog(*_, **__):
     return True if found_any else None
 
 
+# Taint flag letters indexed by bit number. See https://docs.kernel.org/admin-guide/tainted-kernels.html
+KERNEL_TAINT_FLAGS = 'PFSRMBUDAWCIOELKXTNJ'
+
+# P (proprietary module), O (out-of-tree module) and E (unsigned module) are set from boot on by
+# drivers like NVIDIA or ZFS. They say nothing about the machine being in a state that disturbs
+# measurements and would make the start check warn permanently on such machines.
+KERNEL_TAINT_IGNORED = (1 << 0) | (1 << 12) | (1 << 13)
+
+def _read_kernel_taint():
+    try:
+        with open('/proc/sys/kernel/tainted', 'r', encoding='utf-8') as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+def _format_kernel_taint(taint):
+    flags = ''.join(
+        KERNEL_TAINT_FLAGS[bit] if bit < len(KERNEL_TAINT_FLAGS) else f"[bit {bit}]"
+        for bit in range(taint.bit_length()) if (taint >> bit) & 1
+    )
+    return f"tainted={taint}, flags={flags}"
+
+def check_kernel_tainted(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    taint = _read_kernel_taint()
+    if taint is None:
+        return None
+    relevant_taint = taint & ~KERNEL_TAINT_IGNORED
+    if relevant_taint == 0:
+        return True
+    return _format_kernel_taint(relevant_taint)
+
 # Rows of /proc/interrupts that must stay at 0 on an undisturbed measurement machine.
 # Routinely firing rows (LOC, RES, CAL, TLB, IWI, MCP, device IRQs ...) are deliberately not included.
 NOISE_INTERRUPTS = (
@@ -844,6 +877,7 @@ start_checks = (
     (check_utf_encoding, Status.ERROR, 'utf file encoding', 'Your system encoding is not set to utf-8. This is needed as we need to parse console output'),
     (check_swap_disabled, Status.WARN, 'swap disabled', 'Your system uses a swap filesystem. This can lead to very instable measurements. Please disable swap'),
     (check_kernel_watchdog, Status.WARN, 'kernel watchdog disabled', 'A kernel lockup watchdog (kernel.watchdog / nmi_watchdog / soft_watchdog) is active. These periodically fire NMIs/interrupts and can create noise in measurements. Disable via sysctl for reliable benchmarking'),
+    (check_kernel_tainted, Status.WARN, 'kernel not tainted', 'The kernel is tainted (P/O/E flags for proprietary, out-of-tree and unsigned modules are ignored). Common causes: S = a process wrote to an MSR via /dev/cpu/*/msr or microcode was late-loaded, M = machine check, W = kernel warning, D = oops, L = soft lockup. The taint persists until reboot. Check dmesg and see https://docs.kernel.org/admin-guide/tainted-kernels.html'),
     (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
     (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
     (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
@@ -859,6 +893,25 @@ end_checks = (
     (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
     (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
     (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
+) + tuple(
+    # Machine state checks from the start that can silently change while the measurement runs
+    # (e.g. a power cap or governor written by another process). Same severity and message as at the start.
+    next(check for check in start_checks if check[0] is func) for func in (
+        check_cpu_governor,
+        check_cpu_scaling_driver,
+        check_cpu_turbo_boost,
+        check_cpu_smt,
+        check_cpu_cores,
+        check_rapl_power_capping_package,
+        check_rapl_power_capping_dram,
+        check_rapl_power_capping_psys,
+        check_ntp,
+        check_swap_disabled,
+        check_kernel_watchdog,
+        check_kernel_tainted,
+        check_usb_devices,
+        check_pci_devices,
+    )
 )
 
 
@@ -907,6 +960,10 @@ def normalize_disabled_checks(value):
 def system_check(mode='start', system_check_threshold=3, disabled_checks=None, run_duration=None):
     print(TerminalColors.HEADER, f"\nRunning System Checks - Mode: {mode}", TerminalColors.ENDC)
     warnings = []
+
+    # The root script results are cached within one check pass only. The end pass must re-read
+    # them, otherwise e.g. a RAPL power limit changed during the run would go unnoticed.
+    _get_sudo_check_results.cache_clear()
 
     if mode == 'start':
         checks = start_checks
