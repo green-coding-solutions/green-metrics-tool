@@ -24,6 +24,26 @@ bool is_croup_system_provider(void) {
     return false;
 }
 
+/*
+ * Some providers using this lib are installed setuid root. The container ID / cgroup name ends up in
+ * /sys/fs/cgroup paths and in the Docker API URL, so it must not be able to escape these.
+ * Slashes are allowed, as the full cgroup name mode needs them (e.g. system.slice/foo.service),
+ * but no absolute paths, no '..' segments and no characters that alter the URL.
+ */
+static bool is_safe_container_id(const char* id) {
+    if (id[0] == '\0' || id[0] == '/') return false;
+    if (strpbrk(id, "?#%\\") != NULL) return false;
+
+    const char* segment = id;
+    while (segment != NULL) {
+        const char* next = strchr(segment, '/');
+        size_t len = next ? (size_t)(next - segment) : strlen(segment);
+        if (len == 2 && segment[0] == '.' && segment[1] == '.') return false;
+        segment = next ? next + 1 : NULL;
+    }
+    return true;
+}
+
 int parse_containers(const char* cgroup_controller, int user_id, container_t** containers, char* containers_string, bool get_container_pid) {
     if(containers_string == NULL) {
         fprintf(stderr, "Please supply at least one container id or cgroup name with -s XXXX\n");
@@ -31,7 +51,7 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
     }
 
     *containers = malloc(sizeof(container_t));
-    if (!containers) {
+    if (!*containers) {
         fprintf(stderr, "Could not allocate memory for containers string\n");
         exit(1);
     }
@@ -40,12 +60,18 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
 
     for (; id != NULL; id = strtok(NULL, ",")) {
         //printf("Token: %s\n", id);
+        if (!is_safe_container_id(id)) {
+            fprintf(stderr, "Invalid container ID or cgroup name. Must be a relative path without '..' segments and without the characters ?#%%\\\n");
+            exit(1);
+        }
+
         length++;
-        *containers = realloc(*containers, length * sizeof(container_t));
-        if (!containers) {
+        container_t* resized = realloc(*containers, length * sizeof(container_t));
+        if (!resized) {
             fprintf(stderr, "Could not allocate memory for containers string\n");
             exit(1);
         }
+        *containers = resized;
         strncpy((*containers)[length-1].id, id, DOCKER_CONTAINER_ID_BUFFER - 1);
         (*containers)[length-1].id[DOCKER_CONTAINER_ID_BUFFER - 1] = '\0';
 
@@ -207,12 +233,24 @@ char* get_container_name(const char *container_id) {
     char url[512];
     snprintf(url, sizeof(url), "http://localhost/containers/%s/json", container_id);
 
+    // When running setuid root DOCKER_HOST is controlled by the unprivileged caller, so it would let them make
+    // root connect to any unix socket. Then we only accept the caller's own rootless docker socket.
     const char* docker_host = getenv("DOCKER_HOST");
+    const char* socket_path = "/var/run/docker.sock";
     if (docker_host && strncmp(docker_host, "unix://", 7) == 0) {
-        curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, docker_host + 7); // skip "unix://"
-    } else {
-        curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, "/var/run/docker.sock");
+        if (getuid() == geteuid()) {
+            socket_path = docker_host + 7; // skip "unix://"
+        } else {
+            char rootless_socket[PATH_MAX];
+            snprintf(rootless_socket, sizeof(rootless_socket), "/run/user/%d/docker.sock", (int)getuid());
+            if (strcmp(docker_host + 7, rootless_socket) == 0) {
+                socket_path = docker_host + 7;
+            } else {
+                fprintf(stderr, "Ignoring DOCKER_HOST as provider runs setuid and it is not the rootless docker socket of the calling user (%s)\n", rootless_socket);
+            }
+        }
     }
+    curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socket_path);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writefunc);

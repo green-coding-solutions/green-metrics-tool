@@ -72,3 +72,97 @@ def test_system_check_end_reports_kernel_taint(monkeypatch):
     warnings = system_checks.system_check(mode='end')
     assert len(warnings) == 1
     assert warnings[0].endswith('(Value: tainted=4, flags=S)')
+
+PROC_INTERRUPTS_CLEAN = """            CPU0       CPU1
+   0:         36          0   IO-APIC   2-edge      timer
+ NMI:          0          0   Non-maskable interrupts
+ LOC:     123456     654321   Local timer interrupts
+ IWI:         17          4   IRQ work interrupts
+ TRM:          0          0   Thermal event interrupts
+ MCP:         12         12   Machine check polls
+ ERR:          0
+ MIS:          0
+"""
+
+def _patch_interrupts(monkeypatch, tmp_path, content):
+    path = tmp_path / 'interrupts'
+    path.write_text(content, encoding='utf-8')
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'PROC_INTERRUPTS_PATH', str(path))
+
+def test_read_interrupt_counts_sums_cpus_and_single_column_rows(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN.replace(' MIS:          0', ' MIS:          3'))
+    counts = system_checks._read_interrupt_counts() # pylint: disable=protected-access
+    assert counts['LOC'] == 777777
+    assert counts['TRM'] == 0
+    assert counts['0'] == 36
+    assert counts['MIS'] == 3
+
+def test_noise_interrupts_clean_passes(monkeypatch, tmp_path):
+    # LOC, IWI and MCP fire routinely and must not trigger the check
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN)
+    assert system_checks.check_noise_interrupts() is True
+
+def test_noise_interrupts_missing_rows_count_as_zero(monkeypatch, tmp_path):
+    # Newer kernels hide rows that never fired (e.g. MCE, SPU) or do not apply (DFR on Intel)
+    _patch_interrupts(monkeypatch, tmp_path, '            CPU0\n LOC:     100   Local timer interrupts\n')
+    assert system_checks.check_noise_interrupts() is True
+
+def test_noise_interrupts_fired_warns_with_values(monkeypatch, tmp_path):
+    content = PROC_INTERRUPTS_CLEAN.replace(' TRM:          0          0', ' TRM:          2          5') + ' MCE:          0          1   Machine check exceptions\n'
+    _patch_interrupts(monkeypatch, tmp_path, content)
+    assert system_checks.check_noise_interrupts() == 'TRM=7, MCE=1'
+
+def _write_throttle_counters(tmp_path, counter_name, values):
+    for cpu, value in enumerate(values):
+        counter_dir = tmp_path / f"cpu{cpu}" / 'thermal_throttle'
+        counter_dir.mkdir(parents=True)
+        (counter_dir / counter_name).write_text(f"{value}\n", encoding='utf-8')
+
+def _patch_cpu_sysfs(monkeypatch, tmp_path):
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'CPU_SYSFS_PATH', str(tmp_path))
+
+def test_package_throttle_count_zero_passes(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_throttle_count', [0, 0])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() is True
+
+def test_package_throttle_count_non_zero_warns(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_throttle_count', [0, 3, 1])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() == 'package_throttle_count non-zero on 2/3 CPUs (max=3)'
+
+def test_package_power_limit_count_missing_warns(monkeypatch, tmp_path):
+    # Without int_pln_enable the kernel does not create package_power_limit_count
+    _write_throttle_counters(tmp_path, 'package_throttle_count', [0, 0])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_power_limit_count() == 'package_power_limit_count not present'
+
+def test_package_power_limit_count_non_zero_warns(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_power_limit_count', [4, 4])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_power_limit_count() == 'package_power_limit_count non-zero on 2/2 CPUs (max=4)'
+
+def test_interrupt_and_throttle_checks_not_implemented_on_macos(monkeypatch):
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Darwin')
+    assert system_checks.check_noise_interrupts() == system_checks.NOT_IMPLEMENTED
+    assert system_checks.check_package_throttle_count() == system_checks.NOT_IMPLEMENTED
+    assert system_checks.check_package_power_limit_count() == system_checks.NOT_IMPLEMENTED
+
+def test_noise_interrupts_unreadable_warns(monkeypatch, tmp_path):
+    # An unreadable file must not be reported as OK (None would be printed as OK by system_check())
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'PROC_INTERRUPTS_PATH', str(tmp_path / 'missing'))
+    assert system_checks.check_noise_interrupts() == f"{tmp_path / 'missing'} not readable (FileNotFoundError)"
+
+def test_package_throttle_count_no_successful_read_warns(monkeypatch, tmp_path):
+    # Files exist but none can be parsed - must not be reported as OK
+    _write_throttle_counters(tmp_path, 'package_throttle_count', ['garbage', ''])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() == 'package_throttle_count not readable on any CPU'
+
+def test_package_throttle_count_partial_read_still_checks_rest(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_throttle_count', ['garbage', 0])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() is True
