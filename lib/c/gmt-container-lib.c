@@ -51,7 +51,7 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
     }
 
     *containers = malloc(sizeof(container_t));
-    if (!containers) {
+    if (!*containers) {
         fprintf(stderr, "Could not allocate memory for containers string\n");
         exit(1);
     }
@@ -66,11 +66,12 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
         }
 
         length++;
-        *containers = realloc(*containers, length * sizeof(container_t));
-        if (!containers) {
+        container_t* resized = realloc(*containers, length * sizeof(container_t));
+        if (!resized) {
             fprintf(stderr, "Could not allocate memory for containers string\n");
             exit(1);
         }
+        *containers = resized;
         strncpy((*containers)[length-1].id, id, DOCKER_CONTAINER_ID_BUFFER - 1);
         (*containers)[length-1].id[DOCKER_CONTAINER_ID_BUFFER - 1] = '\0';
 
