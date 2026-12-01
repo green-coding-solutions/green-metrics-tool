@@ -368,6 +368,7 @@ NOISE_INTERRUPTS = (
 NOISE_INTERRUPTS_TOLERATED = {
     'ERR': 9, # A handful of APIC errors (e.g. during early boot / firmware handover) are seen on otherwise healthy cluster machines
     'SPU': 9, # A few spurious interrupts during boot are common on healthy hardware
+    'RTR': 9, # ICR busy-wait retries (100 us each) in xAPIC mode, mostly during CPU bring-up at boot / hotplug
 }
 PROC_INTERRUPTS_PATH = '/proc/interrupts'
 CPU_SYSFS_PATH = '/sys/devices/system/cpu'
