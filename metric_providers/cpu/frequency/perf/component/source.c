@@ -121,6 +121,15 @@ static int read_int_file(const char *path, int *out) {
     return 0;
 }
 
+/*
+ * The binary is setuid root, so every user supplied value that ends up in a sysfs path (-p PMU name,
+ * -e event terms) must be a single path component. Otherwise e.g. a term like '../../../etc/shadow'
+ * makes read_line() open arbitrary files as root and the error output leaks their first line.
+ */
+static bool is_safe_path_component(const char *s) {
+    return s[0] != '\0' && strchr(s, '/') == NULL && strcmp(s, ".") != 0 && strcmp(s, "..") != 0;
+}
+
 static bool pmu_exists(const char *pmu) {
     char path[PATH_MAX];
     snprintf(path, PATH_MAX, SYSFS_PMU_DIR "/%s/type", pmu);
@@ -167,6 +176,10 @@ static int apply_format(const char *format, uint64_t value, uint64_t *config) {
 // turns "event=0xff,umask=0x00" into a perf event using the PMU's type and format/ directory
 static int encode_event(const char *pmu, const char *event, struct pmu_event *out) {
     char path[PATH_MAX];
+    if (!is_safe_path_component(pmu)) {
+        fprintf(stderr, "Invalid PMU name. Must be a single path component\n");
+        return -1;
+    }
     snprintf(path, PATH_MAX, SYSFS_PMU_DIR "/%s/type", pmu);
     if (read_int_file(path, &out->type) != 0) {
         fprintf(stderr, "Could not read PMU type from %s\n", path);
@@ -191,6 +204,11 @@ static int encode_event(const char *pmu, const char *event, struct pmu_event *ou
             }
         }
 
+        if (!is_safe_path_component(term)) {
+            fprintf(stderr, "Invalid event term. Must be a single path component\n");
+            return -1;
+        }
+
         char format[128];
         snprintf(path, PATH_MAX, SYSFS_PMU_DIR "/%s/format/%s", pmu, term);
         if (read_line(path, format, sizeof(format)) != 0) {
@@ -206,6 +224,10 @@ static int encode_event(const char *pmu, const char *event, struct pmu_event *ou
 static int encode_named_event(const char *pmu, const char *name, struct pmu_event *out) {
     char path[PATH_MAX];
     char event[MAX_EVENT_STR];
+    if (!is_safe_path_component(pmu) || !is_safe_path_component(name)) {
+        fprintf(stderr, "Invalid PMU or event name. Must be a single path component\n");
+        return -1;
+    }
     snprintf(path, PATH_MAX, SYSFS_PMU_DIR "/%s/events/%s", pmu, name);
     if (read_line(path, event, sizeof(event)) != 0) {
         fprintf(stderr, "PMU %s has no event '%s' (%s)\n", pmu, name, path);
@@ -523,6 +545,10 @@ int main(int argc, char **argv) {
             uncore_flag = true;
             break;
         case 'p':
+            if (!is_safe_path_component(optarg)) {
+                fprintf(stderr, "Invalid PMU name for -p. Must be a single path component\n");
+                exit(1);
+            }
             snprintf(uncore_pmu_name, sizeof(uncore_pmu_name), "%s", optarg);
             break;
         case 'e':
