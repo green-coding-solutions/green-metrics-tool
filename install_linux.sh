@@ -268,7 +268,7 @@ After=docker.target
 [Service]
 Type=simple
 WorkingDirectory=${PWD}/
-ExecStart=${PWD}/.venv/bin/python3 ${PWD}/cron/client.py
+ExecStart="${PWD}/.venv/bin/python3" "${PWD}/cron/client.py"
 # Stdout not logged by default as it can create noise
 # Stderr is already line bufferd in python anyway
 # If you experience errors you can switch for debugging to python3 -u for no block buffering and log stdout
