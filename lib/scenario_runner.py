@@ -169,7 +169,9 @@ class ScenarioRunner:
         self._dev_no_system_checks = system_checks.normalize_disabled_checks(dev_no_system_checks)
         self._dev_no_resource_limits = dev_no_resource_limits
 
-        self._uri = uri
+        # URLs are normalized (e.g. trailing .git / slash removed) so that the same repository is
+        # always stored under the same runs.uri - see utils.normalize_repo_url()
+        self._uri = utils.normalize_repo_url(uri) if uri_type == 'URL' else uri
         self._uri_type = uri_type
         self._original_filename = Path(filename)
         self._branch = branch

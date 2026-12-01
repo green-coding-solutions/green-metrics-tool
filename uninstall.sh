@@ -69,6 +69,28 @@ script_dir="$(dirname -- "$script_path")"
 # Move into the GMT main directory if this script is called from somewhere else
 cd "$script_dir"
 
+# Remove the GMT managed systemd files first. The client service must be stopped while its dependencies (.venv, docker) still exist
+# and this must not be skipped if a later cleanup step fails under set -e
+if [[ $(uname) == "Linux" ]]; then
+    # Both files have GMT specific names and are fully managed by GMT, so they are removed regardless of local changes
+    cluster_client_service_file="${HOME}/.config/systemd/user/green-coding-client.service"
+    if [[ -e "$cluster_client_service_file" ]]; then
+        echo "Removing green-coding-client systemd user service"
+        systemctl --user disable --now green-coding-client || true
+        rm -f "$cluster_client_service_file"
+        systemctl --user daemon-reload || true
+    fi
+
+    cgroup_delegation_file='/etc/systemd/system/user@.service.d/green-coding-cgroup-delegation.conf'
+    if sudo test -e "$cgroup_delegation_file"; then
+        echo "Removing cgroup controller delegation ${cgroup_delegation_file}"
+        sudo rm -f "$cgroup_delegation_file"
+        sudo rmdir --ignore-fail-on-non-empty "$(dirname "$cgroup_delegation_file")" || true
+        sudo systemctl daemon-reload || true
+        echo "Please log out and back in (or reboot) for the removed cgroup controller delegation to take effect."
+    fi
+fi
+
 rm -rf venv
 rm -rf .venv
 
