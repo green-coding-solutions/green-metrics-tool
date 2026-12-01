@@ -429,7 +429,12 @@ const renderChangelogChangeLines = (chart_instance, totalDataPoints, segments) =
 }
 
 
+// loadCharts runs on every submit and nothing blocks a submit while a load is pending.
+// Only the latest load may write to the page, so the header and the charts show the same filter values
+let latest_load_id = 0;
+
 const loadCharts = async () => {
+    const load_id = ++latest_load_id;
     if ($('input[name="phase"]:checked').val() === 'custom' && $('input[name="phase_custom"]').val().trim() === '') {
         showNotification('Custom phase missing', 'Please provide a phase name for the custom phase filter.');
         return;
@@ -457,11 +462,14 @@ const loadCharts = async () => {
     let cluster_changelog_data = [];
     try {
         const queryParams = buildQueryParams();
-        phase_stats_data = (await makeAPICall(`/v2/timeline?${queryParams}`)).data
+        const response = await makeAPICall(`/v2/timeline?${queryParams}`);
+        if (load_id !== latest_load_id) return; // a newer load has started
+        phase_stats_data = response.data
         document.querySelectorAll('.container-no-data').forEach(el => el.style.display = '')
         document.querySelector('#message-no-data').style.display = 'none';
 
     } catch (err) {
+        if (load_id !== latest_load_id) return; // a newer load has started
         if (err instanceof APIHTTPError && err.status === 204) {
             document.querySelectorAll('.container-no-data').forEach(el => el.style.display = 'none')
             document.querySelector('#message-no-data').style.display = '';
@@ -524,10 +532,12 @@ const loadCharts = async () => {
             cluster_changelog_data = (await makeAPICall(`/v1/cluster/changelog?${changelogParams.toString()}`)).data ?? [];
         }
     } catch (err) {
+        if (load_id !== latest_load_id) return; // a newer load has started
         if (!(err instanceof APIHTTPError && err.status === 204)) {
             showNotification('Could not get cluster changelog data from API', err);
         }
     }
+    if (load_id !== latest_load_id) return; // a newer load has started
 
     for(const my_series in series) {
         let badge = `

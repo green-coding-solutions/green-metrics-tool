@@ -191,6 +191,9 @@ const resolveMachinesToGlobalVariable = async () => {
     const updated_at = Number(localStorage.getItem('gmt_machines_updated_at'));
     if (Object.keys(GMT_MACHINES).length > 0 && Date.now() - updated_at < GMT_MACHINES_CACHE_MAX_AGE_MS) return;
 
+    // the user can log in or out in another tab while the request is pending. The result then belongs
+    // to the previous user and must not be written to the cache, which clearCachedMachines() just emptied
+    const authentication_token = localStorage.getItem('authentication_token');
     let machines = [];
     try {
         machines = (await makeAPICall('/v1/machines')).data;
@@ -200,6 +203,7 @@ const resolveMachinesToGlobalVariable = async () => {
             return;
         }
     }
+    if (localStorage.getItem('authentication_token') !== authentication_token) return;
     // replaced in place, as GMT_MACHINES is a const that other scripts reference
     Object.keys(GMT_MACHINES).forEach(key => delete GMT_MACHINES[key]);
     machines.forEach(el => {

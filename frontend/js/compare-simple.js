@@ -256,8 +256,20 @@ const syncURLParams = () => {
     history.replaceState(null, '', url.toString());
 };
 
+// Reverses the encoding of the detail name in serializeSelectedMetrics()
+const decodeMetricsEntry = (entry) => {
+    const sep = entry.indexOf('||');
+    if (sep === -1) return entry;
+    try {
+        return `${entry.slice(0, sep)}||${decodeURIComponent(entry.slice(sep + 2))}`;
+    } catch (err) { // malformed encoding. Kept as is, so it is reported as not matching
+        return entry;
+    }
+};
+
 // A metric with all its details selected is written by its name, which keeps links short and readable.
 // Otherwise its selected details are written as metric_name||detail_name, so that a reload restores the exact selection.
+// The detail name is URI encoded, as it can contain the comma that separates the entries. Metric names cannot.
 // Only the current phase is written, as the deep link is also only resolved against the phase in the URL
 const serializeSelectedMetrics = () => {
     const keysPerMetric = new Map();
@@ -271,7 +283,10 @@ const serializeSelectedMetrics = () => {
         const selectedKeys = keys.filter((k) => compareSimpleState.selectedMetrics.has(k));
         if (selectedKeys.length === 0) return;
         if (selectedKeys.length === keys.length) entries.push(metric_name);
-        else entries.push(...selectedKeys);
+        else selectedKeys.forEach((k) => {
+            const sep = k.indexOf('||');
+            entries.push(`${k.slice(0, sep)}||${encodeURIComponent(k.slice(sep + 2))}`);
+        });
     });
     return entries;
 };
@@ -512,7 +527,8 @@ $(document).ready(() => {
         populatePhaseDropdown();
 
         if (url_params['metrics']) {
-            const requestedMetrics = url_params['metrics'].split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+            const requestedMetrics = url_params['metrics'].split(',').map((s) => s.trim()).filter((s) => s.length > 0)
+                .map(decodeMetricsEntry);
             const allMetricKeys = buildMetricKeys(compareSimpleState.selectedPhase);
             const matched = new Set();
             // an entry is either a single detail (metric_name||detail_name) or a metric name / clean name, which selects all its details
