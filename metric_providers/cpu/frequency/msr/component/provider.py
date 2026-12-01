@@ -27,6 +27,6 @@ class CpuFrequencyMsrComponentProvider(BaseMetricProvider):
             call_string = f"{call_string} -u"
         return call_string
 
-    # The binary already emits the detail_name per row: Core_<cpu_id> or Uncore_Package_<package_id>
+    # The binary already emits the detail_name per row: Core_<cpu_id> or Uncore_Package_<id>[_Die_<id>] (die only on multi die packages)
     def _parse_metrics(self, df):
         return df

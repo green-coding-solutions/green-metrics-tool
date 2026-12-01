@@ -13,12 +13,14 @@
 
 /*
  * Reports per core frequency via APERF/MPERF (averaged over the sampling interval)
- * and, with -u, the per package uncore frequency via MSR_UNCORE_PERF_STATUS (0x621).
+ * and, with -u, the uncore frequency per uncore domain (package, or die on multi die packages)
+ * via MSR_UNCORE_PERF_STATUS (0x621).
  * The uncore value is an instantaneous snapshot and Intel only (Haswell and newer).
  */
 
 #define MAX_CPUS 1024
 #define MAX_PACKAGES 16
+#define MAX_DIES 16
 
 #define MSR_APERF 0xE8
 #define MSR_MPERF 0xE7
@@ -33,7 +35,15 @@ static bool uncore_flag = false;
 static int total_cores = 0;
 static int *cpu_map = NULL;
 
-static int package_map[MAX_PACKAGES]; // package id -> first cpu in that package, -1 if none
+// (package id, die id) -> first cpu in that uncore domain, -1 if none. die_id is relative to the package.
+static int uncore_map[MAX_PACKAGES][MAX_DIES];
+static bool multi_die = false;
+
+static void uncore_label(char *buf, size_t len, int package, int die) {
+    // Same scheme as cpu.frequency.perf.component: only add the die if any package has more than one
+    if (multi_die) snprintf(buf, len, "Uncore_Package_%d_Die_%d", package, die);
+    else snprintf(buf, len, "Uncore_Package_%d", package);
+}
 
 static int open_msr(int core) {
     char path[PATH_MAX];
@@ -67,10 +77,10 @@ static long long read_msr(int fd, unsigned int which) {
 static void detect_cores(void) {
     cpu_map = malloc(sizeof(int) * MAX_CPUS);
 
-    int id;
+    int id, die;
     char path[PATH_MAX];
 
-    for (int i = 0; i < MAX_PACKAGES; i++) package_map[i] = -1;
+    for (int p = 0; p < MAX_PACKAGES; p++) for (int d = 0; d < MAX_DIES; d++) uncore_map[p][d] = -1;
 
     for (int i = 0; i < MAX_CPUS; i++) {
         snprintf(path, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/core_id", i);
@@ -102,8 +112,27 @@ static void detect_cores(void) {
             fprintf(stderr, "Package ID %d exceeds maximum supported packages (%d)\n", id, MAX_PACKAGES);
             exit(127);
         }
-        if (package_map[id] == -1) {
-            package_map[id] = i;
+
+        // die_id exists since Linux 5.3. Older kernels do not know dies, so treat the package as a single die
+        die = 0;
+        snprintf(path, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/die_id", i);
+        f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%d", &die) != 1) {
+                fclose(f);
+                fprintf(stderr, "Could not read die id from %s\n", path);
+                exit(127);
+            }
+            fclose(f);
+        }
+        if (die < 0 || die >= MAX_DIES) {
+            fprintf(stderr, "Die ID %d exceeds maximum supported dies per package (%d)\n", die, MAX_DIES);
+            exit(127);
+        }
+        if (die > 0) multi_die = true;
+
+        if (uncore_map[id][die] == -1) {
+            uncore_map[id][die] = i;
         }
     }
 
@@ -116,15 +145,17 @@ static void detect_cores(void) {
 
 static int test_uncore_msr(void) {
     for (int p = 0; p < MAX_PACKAGES; p++) {
-        if (package_map[p] == -1) continue;
+        for (int d = 0; d < MAX_DIES; d++) {
+            if (uncore_map[p][d] == -1) continue;
 
-        int fd = open_msr(package_map[p]);
-        long long ratio = read_msr(fd, MSR_UNCORE_PERF_STATUS) & UNCORE_RATIO_MASK;
-        close(fd);
+            int fd = open_msr(uncore_map[p][d]);
+            long long ratio = read_msr(fd, MSR_UNCORE_PERF_STATUS) & UNCORE_RATIO_MASK;
+            close(fd);
 
-        if (ratio == 0) {
-            fprintf(stderr, "MSR_UNCORE_PERF_STATUS (0x%x) returned ratio 0 on package %d. Uncore frequency via MSR is not supported on this CPU. Disable uncore reporting.\n", MSR_UNCORE_PERF_STATUS, p);
-            return -1;
+            if (ratio == 0) {
+                fprintf(stderr, "MSR_UNCORE_PERF_STATUS (0x%x) returned ratio 0 on package %d die %d. Uncore frequency via MSR is not supported on this CPU. Disable uncore reporting.\n", MSR_UNCORE_PERF_STATUS, p, d);
+                return -1;
+            }
         }
     }
     return 0;
@@ -157,10 +188,14 @@ static int test_msr(void) {
 
 static void measure_freq(void) {
     int fd[total_cores];
-    int uncore_fd[MAX_PACKAGES];
+    int uncore_fd[MAX_PACKAGES][MAX_DIES];
+    char uncore_labels[MAX_PACKAGES][MAX_DIES][48];
 
     for (int p = 0; p < MAX_PACKAGES; p++) {
-        uncore_fd[p] = (package_map[p] == -1) ? -1 : open_msr(package_map[p]);
+        for (int d = 0; d < MAX_DIES; d++) {
+            uncore_fd[p][d] = (uncore_map[p][d] == -1) ? -1 : open_msr(uncore_map[p][d]);
+            uncore_label(uncore_labels[p][d], sizeof(uncore_labels[p][d]), p, d);
+        }
     }
 
     uint64_t last_aperf[MAX_CPUS];
@@ -203,17 +238,19 @@ static void measure_freq(void) {
         }
 
         for (int p = 0; p < MAX_PACKAGES; p++) {
-            if (uncore_fd[p] == -1) continue;
+            for (int d = 0; d < MAX_DIES; d++) {
+                if (uncore_fd[p][d] == -1) continue;
 
-            uint64_t ratio = read_msr(uncore_fd[p], MSR_UNCORE_PERF_STATUS) & UNCORE_RATIO_MASK;
+                uint64_t ratio = read_msr(uncore_fd[p][d], MSR_UNCORE_PERF_STATUS) & UNCORE_RATIO_MASK;
 
-            struct timeval now;
-            get_time(&now);
+                struct timeval now;
+                get_time(&now);
 
-            printf("%llu %llu Uncore_Package_%d\n",
-                   (unsigned long long)now.tv_sec * 1000000ULL + (unsigned long long)now.tv_usec,
-                   (unsigned long long)(ratio * UNCORE_RATIO_HZ),
-                   p);
+                printf("%llu %llu %s\n",
+                       (unsigned long long)now.tv_sec * 1000000ULL + (unsigned long long)now.tv_usec,
+                       (unsigned long long)(ratio * UNCORE_RATIO_HZ),
+                       uncore_labels[p][d]);
+            }
         }
     }
 }
@@ -226,7 +263,7 @@ int main(int argc, char **argv) {
         switch (c) {
         case 'h':
             printf("Usage: %s [-h] [-i msleep] [-f base_ghz] [-u] [-c]\n", argv[0]);
-            printf("\t-u      : additionally report the uncore frequency per package (Intel only)\n");
+            printf("\t-u      : additionally report the uncore frequency per package / die (Intel only)\n");
             exit(0);
 
         case 'u':
