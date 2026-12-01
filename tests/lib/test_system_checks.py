@@ -53,6 +53,21 @@ def test_kernel_tainted_ignores_module_flags(monkeypatch):
     _patch_taint(monkeypatch, 12289)
     assert system_checks.check_kernel_tainted() is True
 
+def test_kernel_tainted_ignores_boot_static_flags(monkeypatch):
+    # P/O/E modules + C (staging, 1024) + I (firmware workaround, 2048) + X (distro, 65536) + T (randstruct, 131072) + unknown bit 25
+    _patch_taint(monkeypatch, 12289 + 1024 + 2048 + 65536 + 131072 + (1 << 25))
+    assert system_checks.check_kernel_tainted() is True
+
+def test_kernel_tainted_reports_live_patch_and_kunit(monkeypatch):
+    # K (live patch, 32768) and N (KUnit, 262144) on top of the module flags
+    _patch_taint(monkeypatch, 12289 + 32768 + 262144)
+    assert system_checks.check_kernel_tainted() == 'tainted=294912, flags=KN'
+
+def test_kernel_tainted_reports_only_relevant_flags(monkeypatch):
+    # I (firmware workaround) is dropped, W (512) and L (16384) are reported
+    _patch_taint(monkeypatch, 2048 + 512 + 16384)
+    assert system_checks.check_kernel_tainted() == 'tainted=16896, flags=WL'
+
 def test_kernel_tainted_reports_msr_write(monkeypatch):
     # S (bit 2) on top of the module flags
     _patch_taint(monkeypatch, 12289 + 4)
@@ -127,9 +142,13 @@ def test_noise_interrupts_spu_below_tolerance_passes(monkeypatch, tmp_path):
 
 def test_noise_interrupts_new_rows_warn(monkeypatch, tmp_path):
     # ARM64 spells the error row 'Err', which must be matched in addition to the x86 'ERR'
-    content = PROC_INTERRUPTS_CLEAN + ' RTR:          1          0   APIC ICR read retries\nErr:          2\n'
+    content = PROC_INTERRUPTS_CLEAN + ' RTR:          6          4   APIC ICR read retries\nErr:          2\n'
     _patch_interrupts(monkeypatch, tmp_path, content)
-    assert system_checks.check_noise_interrupts() == 'Err=2, RTR=1'
+    assert system_checks.check_noise_interrupts() == 'Err=2, RTR=10 (max 9)'
+
+def test_noise_interrupts_rtr_below_tolerance_passes(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN + ' RTR:          3          0   APIC ICR read retries\n')
+    assert system_checks.check_noise_interrupts() is True
 
 def _write_edac_counters(tmp_path, controllers):
     for name, counters in controllers.items():

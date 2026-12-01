@@ -312,10 +312,27 @@ def check_kernel_watchdog(*_, **__):
 # Taint flag letters indexed by bit number. See https://docs.kernel.org/admin-guide/tainted-kernels.html
 KERNEL_TAINT_FLAGS = 'PFSRMBUDAWCIOELKXTNJ'
 
-# P (proprietary module), O (out-of-tree module) and E (unsigned module) are set from boot on by
-# drivers like NVIDIA or ZFS. They say nothing about the machine being in a state that disturbs
-# measurements and would make the start check warn permanently on such machines.
-KERNEL_TAINT_IGNORED = (1 << 0) | (1 << 12) | (1 << 13)
+# Only flags that point to an unexpected event or to a dangerous / out-of-spec user intervention are reported.
+# Boot-static or informational flags are deliberately not listed, as they would make the check warn permanently
+# without the machine being disturbed: P / O / E / C (proprietary, out-of-tree, unsigned, staging modules
+# e.g. NVIDIA or ZFS), I (firmware bug workaround), X (distro specific), T (struct randomization build).
+# Unknown future bits are ignored as well.
+KERNEL_TAINT_RELEVANT_FLAGS = (
+    'F' # module was force-loaded
+    'S' # out-of-spec system: userspace MSR write via /dev/cpu/*/msr, late microcode load, unsafe CPU config
+    'R' # module was force-unloaded
+    'M' # machine check exception
+    'B' # bad page referenced or unexpected page flags
+    'U' # taint requested by userspace (e.g. a write to /proc/sys/kernel/tainted)
+    'D' # kernel died recently (oops or BUG)
+    'A' # ACPI table overridden by the user
+    'W' # kernel issued a warning
+    'L' # soft lockup
+    'K' # kernel was live patched (e.g. Canonical Livepatch daemon, kpatch)
+    'N' # an in-kernel test (KUnit) has been run
+    'J' # userspace used a mutating debug operation in fwctl
+)
+KERNEL_TAINT_RELEVANT = sum(1 << KERNEL_TAINT_FLAGS.index(flag) for flag in KERNEL_TAINT_RELEVANT_FLAGS)
 
 def _read_kernel_taint():
     try:
@@ -337,7 +354,7 @@ def check_kernel_tainted(*_, **__):
     taint = _read_kernel_taint()
     if taint is None:
         return None
-    relevant_taint = taint & ~KERNEL_TAINT_IGNORED
+    relevant_taint = taint & KERNEL_TAINT_RELEVANT
     if relevant_taint == 0:
         return True
     return _format_kernel_taint(relevant_taint)
@@ -924,7 +941,7 @@ start_checks = (
     (check_utf_encoding, Status.ERROR, 'utf file encoding', 'Your system encoding is not set to utf-8. This is needed as we need to parse console output'),
     (check_swap_disabled, Status.WARN, 'swap disabled', 'Your system uses a swap filesystem. This can lead to very instable measurements. Please disable swap'),
     (check_kernel_watchdog, Status.WARN, 'kernel watchdog disabled', 'A kernel lockup watchdog (kernel.watchdog / nmi_watchdog / soft_watchdog) is active. These periodically fire NMIs/interrupts and can create noise in measurements. Disable via sysctl for reliable benchmarking'),
-    (check_kernel_tainted, Status.WARN, 'kernel not tainted', 'The kernel is tainted (P/O/E flags for proprietary, out-of-tree and unsigned modules are ignored). Common causes: S = a process wrote to an MSR via /dev/cpu/*/msr or microcode was late-loaded, M = machine check, W = kernel warning, D = oops, L = soft lockup. The taint persists until reboot. Check dmesg and see https://docs.kernel.org/admin-guide/tainted-kernels.html'),
+    (check_kernel_tainted, Status.WARN, 'kernel not tainted', 'The kernel is tainted by an unexpected event or a dangerous user intervention (only F/S/R/M/B/U/D/A/W/L/K/N/J are reported). Common causes: S = a process wrote to an MSR via /dev/cpu/*/msr or microcode was late-loaded, M = machine check, W = kernel warning, D = oops, L = soft lockup, F/R = module force-loaded/-unloaded, K = live patch applied, N = KUnit test ran. The taint persists until reboot. Check dmesg and see https://docs.kernel.org/admin-guide/tainted-kernels.html'),
     (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
     (check_edac_errors, Status.WARN, 'edac memory errors', EDAC_ERRORS_MESSAGE),
     (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
