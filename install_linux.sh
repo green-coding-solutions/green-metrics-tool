@@ -198,6 +198,17 @@ if ! findmnt -n -o FSTYPE /tmp | grep tmpfs && [[ $ask_tmpfs == true ]]; then
     fi
 fi
 
+# Creates or updates the GMT cgroup delegation drop-in from the template.
+# The file name is GMT specific, so we fully own it and overwrite any existing (e.g. outdated) version
+function write_cgroup_delegation_file() {
+    sudo mkdir -p "$(dirname "$cgroup_delegation_file")"
+    sudo cp -f "$cgroup_delegation_template" "$cgroup_delegation_file"
+    sudo chown 0:0 "$cgroup_delegation_file"
+    sudo chmod 644 "$cgroup_delegation_file"
+    sudo systemctl daemon-reload
+    cgroup_delegation_reboot_echo_flag=true
+}
+
 # By default systemd only delegates the memory and pids cgroup controllers to user sessions.
 # GMT needs cpu (and io) also when running with root docker, as it captures its own overhead via cpu_utilization_cgroup_system etc.
 # See https://rootlesscontaine.rs/getting-started/common/cgroup2/#enabling-cpu-cpuset-and-io-delegation
@@ -210,6 +221,11 @@ if [[ $activate_scenario_runner == true ]] && { [[ $ask_cgroup_delegation == tru
         print_message "System is not running systemd with cgroup v2. Skipping cgroup controller delegation."
     elif sudo cmp -s "$cgroup_delegation_template" "$cgroup_delegation_file"; then
         print_message "cgroup controller delegation is already set up via ${cgroup_delegation_file}"
+    elif sudo test -e "$cgroup_delegation_file"; then
+        # A differing GMT managed file exists (e.g. outdated or locally changed). It was set up by GMT before, so refresh it
+        # without asking. This must come before the controllers check, as the current session still reflects the old file.
+        print_message "Updating cgroup controller delegation in ${cgroup_delegation_file}"
+        write_cgroup_delegation_file
     elif [[ -f "$user_service_controllers_file" ]] \
         && grep -qw cpu "$user_service_controllers_file" \
         && grep -qw cpuset "$user_service_controllers_file" \
@@ -224,14 +240,8 @@ if [[ $activate_scenario_runner == true ]] && { [[ $ask_cgroup_delegation == tru
         fi
 
         if [[ $setup_cgroup_delegation == true ]]; then
-            # The file name is GMT specific, so we fully own it and overwrite any existing (e.g. outdated) version
             print_message "Setting up cgroup controller delegation via ${cgroup_delegation_file}"
-            sudo mkdir -p "$(dirname "$cgroup_delegation_file")"
-            sudo cp -f "$cgroup_delegation_template" "$cgroup_delegation_file"
-            sudo chown 0:0 "$cgroup_delegation_file"
-            sudo chmod 644 "$cgroup_delegation_file"
-            sudo systemctl daemon-reload
-            cgroup_delegation_reboot_echo_flag=true
+            write_cgroup_delegation_file
         fi
     fi
 fi
