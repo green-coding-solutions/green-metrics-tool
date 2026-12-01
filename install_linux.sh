@@ -22,6 +22,37 @@ zypper_timeout_s=300
 
 source lib/install_shared.sh # will parse opts immediately
 
+# Adds parameters to the kernel command line. They only become active after a reboot.
+# - Fedora / RHEL: via grubby
+# - Debian / Ubuntu: via a drop-in file in /etc/default/grub.d/ per switch. /etc/default/grub itself
+#   is never touched and uninstall.sh can revert the change by deleting the file
+# Usage: add_kernel_cmdline_params NAME SWITCH "PARAM1 PARAM2 ..."
+function add_kernel_cmdline_params() {
+    local name="$1"
+    local switch="$2"
+    local params="$3"
+    local sbin_path="${PATH}:/usr/local/sbin:/usr/sbin:/sbin" # Debian does not have sbin in the PATH of non-root users
+    local grub_mkconfig_path=''
+
+    print_message "Adding '${params}' to the kernel command line ..."
+
+    if PATH="$sbin_path" command -v grubby &> /dev/null; then
+        sudo grubby --update-kernel=ALL --args="${params}"
+    elif PATH="$sbin_path" command -v update-grub &> /dev/null \
+        && grub_mkconfig_path=$(PATH="$sbin_path" command -v grub-mkconfig) \
+        && grep -qs 'default/grub.d' "$grub_mkconfig_path"; then
+        sudo mkdir -p /etc/default/grub.d
+        printf '# Added by the Green Metrics Tool install script (%s)\n# To revert delete this file and run: sudo update-grub\nGRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT} %s"\n' "$switch" "$params" | sudo tee "/etc/default/grub.d/99-green-metrics-tool-${name}.cfg"
+        sudo update-grub
+    else
+        print_message "Could not find a supported tool to change the kernel command line (grubby or update-grub with /etc/default/grub.d support)." >&2
+        print_message "Please add '${params}' to your kernel command line manually and re-run the install without ${switch}. See https://docs.green-coding.io/docs/cluster/installation/" >&2
+        exit 1
+    fi
+
+    kernel_cmdline_changed=true
+}
+
 prepare_config
 
 checkout_submodules
@@ -196,6 +227,18 @@ if ! findmnt -n -o FSTYPE /tmp | grep tmpfs && [[ $ask_tmpfs == true ]]; then
         fi
         reboot_echo_flag=true
     fi
+fi
+
+if [[ $kernel_fixed_frequency == true ]]; then
+    add_kernel_cmdline_params 'fixed-frequency' '--kernel-fixed-frequency' 'intel_pstate=disable acpi=force'
+    print_message "Note: This only disables intel_pstate so that the acpi-cpufreq driver with the userspace governor can be used. To actually fix the frequency set the governor and frequency after boot, e.g. via a systemd service. See https://docs.green-coding.io/docs/cluster/installation/#benchmarking-machines"
+fi
+
+if [[ $kernel_int_pln_enable == true ]]; then
+    if ! grep -qw pln /proc/cpuinfo || ! grep -qw pts /proc/cpuinfo; then
+        print_message "Warning: Your CPU does not report both the 'pln' and 'pts' flags in /proc/cpuinfo. int_pln_enable will have no effect on this machine."
+    fi
+    add_kernel_cmdline_params 'int-pln-enable' '--kernel-int-pln-enable' 'int_pln_enable'
 fi
 
 # Creates or updates the GMT cgroup delegation drop-in from the template.

@@ -47,6 +47,9 @@ ee_branch=''
 ask_elephant=true
 skip_submodules=false
 add_ssh_login_banner=false
+kernel_fixed_frequency=false
+kernel_int_pln_enable=false
+kernel_cmdline_changed=false
 ask_cgroup_delegation=true
 setup_cgroup_delegation=false
 cgroup_delegation_reboot_echo_flag=false
@@ -487,6 +490,10 @@ function finalize() {
         echo -e "${GREEN}If you have newly requested to mount /tmp as tmpfs please reboot your system now.${NC}"
     fi
 
+    if $kernel_cmdline_changed; then
+        echo -e "${GREEN}The kernel command line was changed. Please reboot your system now to apply it. Afterwards you can verify it with 'cat /proc/cmdline'.${NC}"
+    fi
+
     if $cgroup_delegation_reboot_echo_flag; then
         echo -e "${GREEN}cgroup controller delegation was newly set up. Please log out and back in (or better reboot) for it to take effect.${NC}"
     fi
@@ -570,6 +577,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --disable-path-security)
             disable_path_security_checks=true
+            shift
+            ;;
+        --kernel-fixed-frequency)
+            kernel_fixed_frequency=true
+            shift
+            ;;
+        --kernel-int-pln-enable)
+            kernel_int_pln_enable=true
             shift
             ;;
         --ai) # This is not documented in the help, as it is only for GCS internal use
@@ -743,6 +758,8 @@ while [[ $# -gt 0 ]]; do
             echo -e '  --no-cgroup-delegation:\tDo not ask for and do not set up cgroup controller delegation (Linux only)'
             echo -e '  --cluster-client-service:\tInstall and enable the green-coding-client systemd user service for cluster mode (Linux only)'
             echo -e '  --disable-path-security:\tDisable path security checks'
+            echo -e '  --kernel-fixed-frequency:\tAdd intel_pstate=disable acpi=force to kernel command line to allow fixing CPU frequency (Linux only, reboot needed)'
+            echo -e '  --kernel-int-pln-enable:\tAdd int_pln_enable to kernel command line for power limit notifications (Linux only, reboot needed)'
             echo -e '  --elephant-url URL:\tSupply Elephant URL'
             echo -e '  --no-elephant:\t\tDo not configure Elephant'
             echo -e '  --skip-submodules:\tDo not check out git submodules'
