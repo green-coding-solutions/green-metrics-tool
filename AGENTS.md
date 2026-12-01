@@ -78,6 +78,17 @@ syntax, metric providers, API behavior) must also be reflected in the sibling do
 `/home/node/documentation` (Hugo, pages under `content/en/docs/`). Update the matching page in
 the same change and mention it to the user.
 
+### Install process changes
+
+When changing `install_linux.sh`, `install_mac.sh`, `lib/install_shared.sh` or `uninstall.sh`, also check whether the
+non-interactive installs need an update:
+
+- GitHub pipelines: `.github/actions/gmt-pytest/action.yml` and the bare-metal test scenarios in `tests/data/bare-metal/`
+- GitHub Codespace: `.devcontainer/codespace-setup.sh`
+
+These run without a TTY, so every new interactive prompt must be answered by a switch there, otherwise `read` hits EOF and
+the install aborts under `set -e`. They should typically run with minimal switches, with as much as possible turned off.
+
 ## Quick Commands
 
 - Run a quick CLI measurement to check if the runner code is working:
