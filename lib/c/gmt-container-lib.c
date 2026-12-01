@@ -24,6 +24,26 @@ bool is_croup_system_provider(void) {
     return false;
 }
 
+/*
+ * Some providers using this lib are installed setuid root. The container ID / cgroup name ends up in
+ * /sys/fs/cgroup paths and in the Docker API URL, so it must not be able to escape these.
+ * Slashes are allowed, as the full cgroup name mode needs them (e.g. system.slice/foo.service),
+ * but no absolute paths, no '..' segments and no characters that alter the URL.
+ */
+static bool is_safe_container_id(const char* id) {
+    if (id[0] == '\0' || id[0] == '/') return false;
+    if (strpbrk(id, "?#%\\") != NULL) return false;
+
+    const char* segment = id;
+    while (segment != NULL) {
+        const char* next = strchr(segment, '/');
+        size_t len = next ? (size_t)(next - segment) : strlen(segment);
+        if (len == 2 && segment[0] == '.' && segment[1] == '.') return false;
+        segment = next ? next + 1 : NULL;
+    }
+    return true;
+}
+
 int parse_containers(const char* cgroup_controller, int user_id, container_t** containers, char* containers_string, bool get_container_pid) {
     if(containers_string == NULL) {
         fprintf(stderr, "Please supply at least one container id or cgroup name with -s XXXX\n");
@@ -40,6 +60,11 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
 
     for (; id != NULL; id = strtok(NULL, ",")) {
         //printf("Token: %s\n", id);
+        if (!is_safe_container_id(id)) {
+            fprintf(stderr, "Invalid container ID or cgroup name. Must be a relative path without '..' segments and without the characters ?#%%\\\n");
+            exit(1);
+        }
+
         length++;
         *containers = realloc(*containers, length * sizeof(container_t));
         if (!containers) {
