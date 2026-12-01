@@ -309,6 +309,92 @@ def check_kernel_watchdog(*_, **__):
     return True if found_any else None
 
 
+# Rows of /proc/interrupts that must stay at 0 on an undisturbed measurement machine.
+# Routinely firing rows (LOC, RES, CAL, TLB, IWI, MCP, device IRQs ...) are deliberately not included.
+NOISE_INTERRUPTS = (
+    'NMI', # Non-maskable interrupts (NMI watchdog, perf sampling, BMC / hardware NMIs)
+    'PMI', # Performance monitoring interrupts (perf sampling)
+    'SPU', # Spurious interrupts
+    'TRM', # Thermal event interrupts (thermal throttling, thresholds, HWP, HFI, power limit notifications)
+    'THR', # Threshold APIC interrupts (corrected hardware errors: Intel CMCI / AMD MCE threshold)
+    'DFR', # Deferred error APIC interrupts (AMD)
+    'MCE', # Machine check exceptions (hardware errors)
+    'HYP', # Hypervisor callback interrupts
+    'HRE', # Hyper-V reenlightenment interrupts
+    'HVS', # Hyper-V stimer0 interrupts
+    'PIN', # Posted-interrupt notification event (KVM)
+    'NPI', # Nested posted-interrupt event (KVM)
+    'PIW', # Posted-interrupt wakeup event (KVM)
+    'ERR', # PIC/APIC error interrupts
+    'MIS', # Misrouted IO/APIC interrupts
+)
+PROC_INTERRUPTS_PATH = '/proc/interrupts'
+CPU_SYSFS_PATH = '/sys/devices/system/cpu'
+
+def _read_interrupt_counts():
+    # Returns {row_label: summed count over all CPUs}. Rows are either per-CPU columns or, on older
+    # kernels for ERR / MIS, a single total. The trailing description text is not numeric and ends the count.
+    counts = {}
+    with open(PROC_INTERRUPTS_PATH, 'r', encoding='utf-8') as f:
+        for line in f:
+            label, sep, rest = line.partition(':')
+            if not sep:
+                continue # header line with the CPU names
+            total = 0
+            for token in rest.split():
+                if not token.isdigit():
+                    break
+                total += int(token)
+            counts[label.strip()] = total
+    return counts
+
+def check_noise_interrupts(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    try:
+        counts = _read_interrupt_counts()
+    except OSError as exc:
+        # Must not return None here, as system_check() would print that as OK although nothing was checked
+        return f"{PROC_INTERRUPTS_PATH} not readable ({exc.__class__.__name__})"
+
+    # Newer kernels hide rows that never fired or do not apply to the hardware, so a missing row counts as 0
+    offending = [f"{label}={counts[label]}" for label in NOISE_INTERRUPTS if counts.get(label, 0) != 0]
+    if not offending:
+        return True
+    return ', '.join(offending)
+
+def _check_thermal_throttle_counter(counter_name):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+
+    counter_files = sorted(Path(CPU_SYSFS_PATH).glob(f"cpu[0-9]*/thermal_throttle/{counter_name}"))
+    if not counter_files:
+        return f"{counter_name} not present"
+
+    non_zero = {}
+    read_count = 0
+    for counter_file in counter_files:
+        try:
+            value = int(counter_file.read_text(encoding='utf-8').strip())
+        except (OSError, ValueError):
+            continue # CPU went offline while reading — skip it
+        read_count += 1
+        if value != 0:
+            non_zero[counter_file.parent.parent.name] = value
+
+    if read_count == 0:
+        return f"{counter_name} not readable on any CPU"
+    if not non_zero:
+        return True
+    return f"{counter_name} non-zero on {len(non_zero)}/{len(counter_files)} CPUs (max={max(non_zero.values())})"
+
+def check_package_throttle_count(*_, **__):
+    return _check_thermal_throttle_counter('package_throttle_count')
+
+def check_package_power_limit_count(*_, **__):
+    return _check_thermal_throttle_counter('package_power_limit_count')
+
+
 def check_suspend(*, run_duration):
     run_duration = math.ceil(run_duration/1e6)
 
@@ -715,6 +801,11 @@ def check_temperature(*_, **__):
 
 ######## END CHECK FUNCTIONS ########
 
+# Shared between start_checks and end_checks
+NOISE_INTERRUPTS_MESSAGE = f"At least one interrupt counter in /proc/interrupts that should be 0 on an undisturbed measurement machine has fired since boot ({', '.join(NOISE_INTERRUPTS)}). These indicate hardware errors (MCE/THR/DFR), thermal or power events (TRM), perf sampling / NMIs (NMI/PMI), virtualization (HYP/HRE/HVS/PIN/NPI/PIW) or APIC problems (SPU/ERR/MIS) and can create noise in measurements. Counters only reset on reboot"
+PACKAGE_THROTTLE_COUNT_MESSAGE = 'The CPU package was thermally throttled since boot (kernel counter thermal_throttle/package_throttle_count). Measurements may be affected. If the counter is not present the kernel does not support package thermal throttle reporting on this CPU and throttling cannot be verified. Counters only reset on reboot'
+PACKAGE_POWER_LIMIT_COUNT_MESSAGE = 'The CPU package hit a power limit since boot (kernel counter thermal_throttle/package_power_limit_count). Measurements may be affected. If the counter is not present boot the kernel with the int_pln_enable parameter (requires a CPU with the pln and pts flags), otherwise power limit throttling cannot be verified. Counters only reset on reboot'
+
 start_checks = (
     (check_temperature, Status.WARN, 'base temperature', 'Machine temperature is out of range. Waiting for temperature to stabilize'),
     (check_db, Status.ERROR, 'db online', 'This text will never be triggered, please look in the function itself'),
@@ -753,6 +844,9 @@ start_checks = (
     (check_utf_encoding, Status.ERROR, 'utf file encoding', 'Your system encoding is not set to utf-8. This is needed as we need to parse console output'),
     (check_swap_disabled, Status.WARN, 'swap disabled', 'Your system uses a swap filesystem. This can lead to very instable measurements. Please disable swap'),
     (check_kernel_watchdog, Status.WARN, 'kernel watchdog disabled', 'A kernel lockup watchdog (kernel.watchdog / nmi_watchdog / soft_watchdog) is active. These periodically fire NMIs/interrupts and can create noise in measurements. Disable via sysctl for reliable benchmarking'),
+    (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
+    (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
+    (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
     (check_tty_attached, Status.WARN, 'tty attached', 'GMT runs with a TTY attached. This will create relevant overhead. This is usually what you want in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
 )
@@ -762,7 +856,9 @@ end_checks = (
     (check_steal_time, Status.ERROR, 'cpu steal time', 'The CPU has accounted steal time. This means the measurement could have been interrupted and / or the VM that you are running in halted. This will lead to broken measurement data as time jumps can occur'),
     (check_guest_time, Status.ERROR, 'cpu guest time', 'The CPU has accounted guest time. This means this machine itself ran a virtual CPU for a guest OS during the measurement, which can steal CPU cycles from GMT and lead to broken measurement data as time jumps can occur'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
-
+    (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
+    (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
+    (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
 )
 
 
