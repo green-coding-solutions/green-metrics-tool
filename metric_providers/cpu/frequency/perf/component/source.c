@@ -68,6 +68,7 @@ struct core {
 
 struct uncore_domain {
     int cpu;
+    int package_id;
     int fd;
     char label[MAX_LABEL];
     uint64_t last_value;
@@ -362,7 +363,9 @@ static void resolve_uncore_event(void) {
     if (encode_event(uncore_pmu_name, uncore_event_str, &uncore_event) != 0) exit(1);
 }
 
-static void build_uncore_label(int cpu, char *label, size_t len) {
+// Raw sysfs IDs, only used for the label. die_id is not necessarily package local (e.g. Linux 6.12 derives it from
+// the APIC ID without removing the package bits), so it does not tell if a package has more than one die
+static int build_uncore_label(int cpu, char *label, size_t len) {
     char path[PATH_MAX];
     int package = -1, die = -1;
 
@@ -372,6 +375,7 @@ static void build_uncore_label(int cpu, char *label, size_t len) {
     read_int_file(path, &die);
 
     snprintf(label, len, "Uncore_Package_%d_Die_%d", package, die < 0 ? 0 : die);
+    return package;
 }
 
 // the uncore PMU's cpumask has one CPU per uncore domain (package or die), e.g. "0,56" or "0-1"
@@ -403,7 +407,7 @@ static void detect_uncore_domains(void) {
             }
             domains[total_domains].cpu = cpu;
             domains[total_domains].fd = -1;
-            build_uncore_label(cpu, domains[total_domains].label, MAX_LABEL);
+            domains[total_domains].package_id = build_uncore_label(cpu, domains[total_domains].label, MAX_LABEL);
             total_domains++;
         }
     }
@@ -413,10 +417,16 @@ static void detect_uncore_domains(void) {
         exit(1);
     }
 
-    // Shorten label to Uncore_Package_X if there is only one die per package
+    // Shorten label to Uncore_Package_X if there is only one die per package. Decided by counting domains per
+    // package and not by die_id != 0, as raw die IDs need not start at 0 per package
     bool multi_die = false;
-    for (int i = 0; i < total_domains; i++) {
-        if (strstr(domains[i].label, "_Die_0") == NULL) multi_die = true;
+    for (int a = 0; a < total_domains && !multi_die; a++) {
+        for (int b = a + 1; b < total_domains; b++) {
+            if (domains[a].package_id == domains[b].package_id) {
+                multi_die = true;
+                break;
+            }
+        }
     }
     if (!multi_die) {
         for (int i = 0; i < total_domains; i++) {

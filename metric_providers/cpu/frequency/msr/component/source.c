@@ -19,8 +19,7 @@
  */
 
 #define MAX_CPUS 1024
-#define MAX_PACKAGES 16
-#define MAX_DIES 16
+#define MAX_UNCORE_DOMAINS 256
 
 #define MSR_APERF 0xE8
 #define MSR_MPERF 0xE7
@@ -35,14 +34,53 @@ static bool uncore_flag = false;
 static int total_cores = 0;
 static int *cpu_map = NULL;
 
-// (package id, die id) -> first cpu in that uncore domain, -1 if none. die_id is relative to the package.
-static int uncore_map[MAX_PACKAGES][MAX_DIES];
-static bool multi_die = false;
+/*
+ * One entry per discovered (package, die) pair, densely stored. The raw sysfs IDs are only kept for the labels and
+ * must never be used as array indices: depending on the kernel (e.g. Linux 6.12 derives die_id from the APIC ID
+ * without removing the package bits) die_id is not package local and package 4 with four dies can expose die_id 16.
+ */
+struct uncore_domain {
+    int package_id;
+    int die_id;
+    int cpu; // first cpu found in that domain, used to read the MSR
+    char label[48];
+};
+static struct uncore_domain uncore_domains[MAX_UNCORE_DOMAINS];
+static int total_uncore_domains = 0;
 
-static void uncore_label(char *buf, size_t len, int package, int die) {
-    // Same scheme as cpu.frequency.perf.component: only add the die if any package has more than one
-    if (multi_die) snprintf(buf, len, "Uncore_Package_%d_Die_%d", package, die);
-    else snprintf(buf, len, "Uncore_Package_%d", package);
+static void add_uncore_domain(int package_id, int die_id, int cpu) {
+    for (int d = 0; d < total_uncore_domains; d++) {
+        if (uncore_domains[d].package_id == package_id && uncore_domains[d].die_id == die_id) return;
+    }
+    if (total_uncore_domains >= MAX_UNCORE_DOMAINS) {
+        fprintf(stderr, "More than %d uncore domains (package/die pairs) found. Not supported.\n", MAX_UNCORE_DOMAINS);
+        exit(127);
+    }
+    uncore_domains[total_uncore_domains].package_id = package_id;
+    uncore_domains[total_uncore_domains].die_id = die_id;
+    uncore_domains[total_uncore_domains].cpu = cpu;
+    total_uncore_domains++;
+}
+
+static void build_uncore_labels(void) {
+    // Same scheme as cpu.frequency.perf.component: only add the die if any package has more than one.
+    // Decided by counting domains per package and not by die_id > 0, as raw die IDs need not start at 0 per package
+    bool multi_die = false;
+    for (int a = 0; a < total_uncore_domains && !multi_die; a++) {
+        for (int b = a + 1; b < total_uncore_domains; b++) {
+            if (uncore_domains[a].package_id == uncore_domains[b].package_id) {
+                multi_die = true;
+                break;
+            }
+        }
+    }
+    for (int d = 0; d < total_uncore_domains; d++) {
+        if (multi_die) {
+            snprintf(uncore_domains[d].label, sizeof(uncore_domains[d].label), "Uncore_Package_%d_Die_%d", uncore_domains[d].package_id, uncore_domains[d].die_id);
+        } else {
+            snprintf(uncore_domains[d].label, sizeof(uncore_domains[d].label), "Uncore_Package_%d", uncore_domains[d].package_id);
+        }
+    }
 }
 
 static int open_msr(int core) {
@@ -80,8 +118,6 @@ static void detect_cores(void) {
     int id, die;
     char path[PATH_MAX];
 
-    for (int p = 0; p < MAX_PACKAGES; p++) for (int d = 0; d < MAX_DIES; d++) uncore_map[p][d] = -1;
-
     for (int i = 0; i < MAX_CPUS; i++) {
         snprintf(path, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/core_id", i);
 
@@ -108,11 +144,6 @@ static void detect_cores(void) {
         }
         fclose(f);
 
-        if (id < 0 || id >= MAX_PACKAGES) {
-            fprintf(stderr, "Package ID %d exceeds maximum supported packages (%d)\n", id, MAX_PACKAGES);
-            exit(127);
-        }
-
         // die_id exists since Linux 5.3. Older kernels do not know dies, so treat the package as a single die
         die = 0;
         snprintf(path, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/die_id", i);
@@ -125,16 +156,11 @@ static void detect_cores(void) {
             }
             fclose(f);
         }
-        if (die < 0 || die >= MAX_DIES) {
-            fprintf(stderr, "Die ID %d exceeds maximum supported dies per package (%d)\n", die, MAX_DIES);
-            exit(127);
-        }
-        if (die > 0) multi_die = true;
 
-        if (uncore_map[id][die] == -1) {
-            uncore_map[id][die] = i;
-        }
+        add_uncore_domain(id, die, i);
     }
+
+    if (uncore_flag) build_uncore_labels();
 
     if (total_cores == 0) {
         fprintf(stderr, "No CPU cores detected\n");
@@ -144,18 +170,14 @@ static void detect_cores(void) {
 }
 
 static int test_uncore_msr(void) {
-    for (int p = 0; p < MAX_PACKAGES; p++) {
-        for (int d = 0; d < MAX_DIES; d++) {
-            if (uncore_map[p][d] == -1) continue;
+    for (int d = 0; d < total_uncore_domains; d++) {
+        int fd = open_msr(uncore_domains[d].cpu);
+        long long ratio = read_msr(fd, MSR_UNCORE_PERF_STATUS) & UNCORE_RATIO_MASK;
+        close(fd);
 
-            int fd = open_msr(uncore_map[p][d]);
-            long long ratio = read_msr(fd, MSR_UNCORE_PERF_STATUS) & UNCORE_RATIO_MASK;
-            close(fd);
-
-            if (ratio == 0) {
-                fprintf(stderr, "MSR_UNCORE_PERF_STATUS (0x%x) returned ratio 0 on package %d die %d. Uncore frequency via MSR is not supported on this CPU. Disable uncore reporting.\n", MSR_UNCORE_PERF_STATUS, p, d);
-                return -1;
-            }
+        if (ratio == 0) {
+            fprintf(stderr, "MSR_UNCORE_PERF_STATUS (0x%x) returned ratio 0 on package %d die %d. Uncore frequency via MSR is not supported on this CPU. Disable uncore reporting.\n", MSR_UNCORE_PERF_STATUS, uncore_domains[d].package_id, uncore_domains[d].die_id);
+            return -1;
         }
     }
     return 0;
@@ -188,14 +210,10 @@ static int test_msr(void) {
 
 static void measure_freq(void) {
     int fd[total_cores];
-    int uncore_fd[MAX_PACKAGES][MAX_DIES];
-    char uncore_labels[MAX_PACKAGES][MAX_DIES][48];
+    int uncore_fd[MAX_UNCORE_DOMAINS];
 
-    for (int p = 0; p < MAX_PACKAGES; p++) {
-        for (int d = 0; d < MAX_DIES; d++) {
-            uncore_fd[p][d] = (uncore_map[p][d] == -1) ? -1 : open_msr(uncore_map[p][d]);
-            uncore_label(uncore_labels[p][d], sizeof(uncore_labels[p][d]), p, d);
-        }
+    for (int d = 0; d < total_uncore_domains; d++) {
+        uncore_fd[d] = open_msr(uncore_domains[d].cpu);
     }
 
     uint64_t last_aperf[MAX_CPUS];
@@ -237,20 +255,16 @@ static void measure_freq(void) {
                    cpu_map[i]);
         }
 
-        for (int p = 0; p < MAX_PACKAGES; p++) {
-            for (int d = 0; d < MAX_DIES; d++) {
-                if (uncore_fd[p][d] == -1) continue;
+        for (int d = 0; d < total_uncore_domains; d++) {
+            uint64_t ratio = read_msr(uncore_fd[d], MSR_UNCORE_PERF_STATUS) & UNCORE_RATIO_MASK;
 
-                uint64_t ratio = read_msr(uncore_fd[p][d], MSR_UNCORE_PERF_STATUS) & UNCORE_RATIO_MASK;
+            struct timeval now;
+            get_time(&now);
 
-                struct timeval now;
-                get_time(&now);
-
-                printf("%llu %llu %s\n",
-                       (unsigned long long)now.tv_sec * 1000000ULL + (unsigned long long)now.tv_usec,
-                       (unsigned long long)(ratio * UNCORE_RATIO_HZ),
-                       uncore_labels[p][d]);
-            }
+            printf("%llu %llu %s\n",
+                   (unsigned long long)now.tv_sec * 1000000ULL + (unsigned long long)now.tv_usec,
+                   (unsigned long long)(ratio * UNCORE_RATIO_HZ),
+                   uncore_domains[d].label);
         }
     }
 }
