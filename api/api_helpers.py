@@ -688,6 +688,12 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
     seen_phase_stats = set()
     seen_keys = OrderedDict() # used as ordered set
 
+    # Phases are inserted in the order of their first occurrence. A phase that only exists in a later run (e.g. an
+    # additional runtime sub phase) would otherwise be appended after [REMOVE] of the earlier runs. So it is inserted
+    # right after the phase that precedes it in its own run
+    phase_order = []
+    last_phase_per_run = {}
+
     for phase_stat in phase_stats:
         [
             phase, metric_name, detail_name, value, metric_type, max_value, min_value,
@@ -725,8 +731,11 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
 
         if phase not in phase_stats_object['data']:
             phase_stats_object['data'][phase] = OrderedDict({'hidden': hidden, 'data': {}})
+            previous_phase = last_phase_per_run.get(run_id)
+            phase_order.insert(phase_order.index(previous_phase) + 1 if previous_phase is not None else 0, phase)
         elif not hidden: # a phase is only hidden if it is hidden in all runs
             phase_stats_object['data'][phase]['hidden'] = False
+        last_phase_per_run[run_id] = phase
 
         if metric_name not in phase_stats_object['data'][phase]['data']:
             phase_stats_object['data'][phase]['data'][metric_name] = {
@@ -793,6 +802,8 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         # all other statistics are derived later in add_phase_stats_statistics()
         detail_data[key]['max'] = max((x for x in [max_value, detail_data[key]['max']] if x is not None), default=max_value)
         detail_data[key]['min'] = min((x for x in [min_value, detail_data[key]['min']] if x is not None), default=min_value)
+
+    phase_stats_object['data'] = OrderedDict((phase, phase_stats_object['data'][phase]) for phase in phase_order)
 
     # Without comparison_details and comparison_identifiers the identifiers would stay None and
     # add_phase_stats_statistics() would fail on len(None). So we use the keys that actually occur in the data

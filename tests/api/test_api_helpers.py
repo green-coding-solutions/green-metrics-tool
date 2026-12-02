@@ -80,3 +80,21 @@ def test_get_phase_stats_object_without_comparison_identifiers():
 
     phase_stats_object = api_helpers.add_phase_stats_statistics(phase_stats_object) # must not fail on len(None)
     assert phase_stats_object['data']['[BASELINE]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data'][run_2]['mean'] == 30
+
+def test_get_phase_stats_object_phase_order_with_phases_only_in_later_run():
+    run_1 = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'
+    run_2 = 'f6167993-260e-41db-ab72-d9c3832f211d'
+    # run_2 has an additional runtime sub phase. Rows come ordered by run and then by phase like in get_phase_stats()
+    phase_stats = [
+        _phase_stat_row(run_1, '000_[BASELINE]', 1), _phase_stat_row(run_1, '001_[RUNTIME]', 1),
+        _phase_stat_row(run_1, '002_Stress', 1), _phase_stat_row(run_1, '003_[REMOVE]', 1),
+        _phase_stat_row(run_2, '000_[BASELINE]', 1), _phase_stat_row(run_2, '001_[RUNTIME]', 1),
+        _phase_stat_row(run_2, '002_Warmup', 1), _phase_stat_row(run_2, '003_Stress', 1),
+        _phase_stat_row(run_2, '004_Download', 1), _phase_stat_row(run_2, '005_[REMOVE]', 1),
+    ]
+    comparison_details = {'test-commit': {run_1: {'index': 0}, run_2: {'index': 1}}}
+
+    phase_stats_object = api_helpers.get_phase_stats_object(phase_stats, 'Repeated Run on same Commit Hash', comparison_details)
+
+    assert list(phase_stats_object['data'].keys()) == ['[BASELINE]', '[RUNTIME]', 'Warmup', 'Stress', 'Download', '[REMOVE]']
+    assert phase_stats_object['data']['Download']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']['test-commit']['values'] == [None, 1]
