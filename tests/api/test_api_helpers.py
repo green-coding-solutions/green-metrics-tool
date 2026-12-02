@@ -69,3 +69,14 @@ def test_get_phase_stats_object_same_metric_in_different_phases_and_runs():
 
     assert phase_stats_object['data']['[BASELINE]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']['test-commit']['values'] == [10, 30]
     assert phase_stats_object['data']['[INSTALLATION]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']['test-commit']['values'] == [20, None]
+
+def test_get_phase_stats_object_without_comparison_identifiers():
+    run_1 = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'
+    run_2 = 'f6167993-260e-41db-ab72-d9c3832f211d'
+    phase_stats = [_phase_stat_row(run_1, '000_[BASELINE]', 10), _phase_stat_row(run_2, '000_[BASELINE]', 30)]
+
+    phase_stats_object = api_helpers.get_phase_stats_object(phase_stats)
+    assert phase_stats_object['comparison_identifiers'] == [run_1, run_2]
+
+    phase_stats_object = api_helpers.add_phase_stats_statistics(phase_stats_object) # must not fail on len(None)
+    assert phase_stats_object['data']['[BASELINE]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data'][run_2]['mean'] == 30

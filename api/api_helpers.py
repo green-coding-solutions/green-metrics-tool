@@ -686,6 +686,7 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         phase_stats_object['comparison_identifiers'] = list(comparison_details.keys())
 
     seen_phase_stats = set()
+    seen_keys = OrderedDict() # used as ordered set
 
     for phase_stat in phase_stats:
         [
@@ -719,6 +720,8 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
             key = str(usage_scenario_variables) # Case E: Quick Development Case
         else:
             key = run_id # Single view (no comparison case) or DUO mode comparison (only ID)
+
+        seen_keys[key] = None
 
         if phase not in phase_stats_object['data']:
             phase_stats_object['data'][phase] = OrderedDict({'hidden': hidden, 'data': {}})
@@ -790,6 +793,11 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         # all other statistics are derived later in add_phase_stats_statistics()
         detail_data[key]['max'] = max((x for x in [max_value, detail_data[key]['max']] if x is not None), default=max_value)
         detail_data[key]['min'] = min((x for x in [min_value, detail_data[key]['min']] if x is not None), default=min_value)
+
+    # Without comparison_details and comparison_identifiers the identifiers would stay None and
+    # add_phase_stats_statistics() would fail on len(None). So we use the keys that actually occur in the data
+    if phase_stats_object['comparison_identifiers'] is None:
+        phase_stats_object['comparison_identifiers'] = list(seen_keys)
 
     return phase_stats_object
 
