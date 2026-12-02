@@ -1,4 +1,5 @@
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,8 +9,11 @@ from lib.configuration_check_error import ConfigurationCheckError
 
 def _mock_rdmsr(monkeypatch, stdout='', stderr='', returncode=0, amd=False):
     monkeypatch.setattr(utils.host_platform, 'is_amd_cpu', lambda: amd)
-    monkeypatch.setattr(utils.subprocess, 'run',
-        lambda *args, **kwargs: subprocess.CompletedProcess(args, returncode, stdout=stdout, stderr=stderr))
+    # Replace only the subprocess reference inside lib.utils. Patching utils.subprocess.run would patch the
+    # global module and also hit Tests.reset_db() in the conftest teardown, which runs before monkeypatch is undone
+    monkeypatch.setattr(utils, 'subprocess', SimpleNamespace(
+        PIPE=subprocess.PIPE,
+        run=lambda *args, **kwargs: subprocess.CompletedProcess(args, returncode, stdout=stdout, stderr=stderr)))
 
 def test_all_zero_passes(monkeypatch):
     _mock_rdmsr(monkeypatch, stdout='0\n0\n0\n0\n')
