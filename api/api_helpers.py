@@ -752,6 +752,9 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
             }
         elif phase_stats_object['data'][phase]['data'][metric_name]['unit'] != unit:
             raise ValueError(f"Metric cannot be compared as units have changed: {unit} vs. {phase_stats_object['data'][phase]['data'][metric_name]['unit']}")
+        elif phase_stats_object['data'][phase]['data'][metric_name]['type'] != metric_type:
+            # a MEAN and a TOTAL value cannot be compared, even if the unit is the same
+            raise ValueError(f"Metric {metric_name} cannot be compared as types have changed: {metric_type} vs. {phase_stats_object['data'][phase]['data'][metric_name]['type']}")
 
 
         if detail_name not in phase_stats_object['data'][phase]['data'][metric_name]['data']:

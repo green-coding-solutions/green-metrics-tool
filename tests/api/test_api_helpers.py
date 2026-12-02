@@ -98,3 +98,14 @@ def test_get_phase_stats_object_phase_order_with_phases_only_in_later_run():
 
     assert list(phase_stats_object['data'].keys()) == ['[BASELINE]', '[RUNTIME]', 'Warmup', 'Stress', 'Download', '[REMOVE]']
     assert phase_stats_object['data']['Download']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']['test-commit']['values'] == [None, 1]
+
+def test_get_phase_stats_object_rejects_changed_metric_type():
+    run_1 = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'
+    run_2 = 'f6167993-260e-41db-ab72-d9c3832f211d'
+    row_mean = _phase_stat_row(run_2, '000_[BASELINE]', 30)
+    row_mean[4] = 'MEAN' # same metric and unit, but aggregated differently
+    phase_stats = [_phase_stat_row(run_1, '000_[BASELINE]', 10), row_mean]
+    comparison_details = {'test-commit': {run_1: {'index': 0}, run_2: {'index': 1}}}
+
+    with pytest.raises(ValueError, match='types have changed: MEAN vs. TOTAL'):
+        api_helpers.get_phase_stats_object(phase_stats, 'Repeated Run on same Commit Hash', comparison_details)
