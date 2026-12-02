@@ -437,6 +437,8 @@ def determine_comparison_case(user, ids, force_mode=None):
 
     ### AUTO MODE ####
 
+    # The RuntimeErrors in this block are only control flow and their messages are internal. They are never shown to
+    # the user, as every RuntimeError is caught below and turned into the IDs or Table fallback
     try:
 
         #pylint: disable=no-else-raise,no-else-return
@@ -530,7 +532,7 @@ def determine_comparison_case(user, ids, force_mode=None):
 
         raise RuntimeError('Could not determine comparison case after checking all conditions')
 
-    except RuntimeError:
+    except RuntimeError: # message intentionally discarded, see comment at start of AUTO MODE
         # Although the check appears also couple of lines above we need it here again
         # Reason being is that two scenarios with two repos and two machines for instance will get into here
         # We then want to show this fallback
