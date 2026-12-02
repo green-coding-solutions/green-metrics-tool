@@ -89,6 +89,14 @@ non-interactive installs need an update:
 These run without a TTY, so every new interactive prompt must be answered by a switch there, otherwise `read` hits EOF and
 the install aborts under `set -e`. They should typically run with minimal switches, with as much as possible turned off.
 
+## Testing and verification
+
+- Verify changes with the real test suite (see `tests/AGENTS.md`). Never create a throwaway test setup on your own (e.g. an ad-hoc
+  postgres container, a scratch venv or stubbed routes to replace the test stack). Always ask the user first.
+- If the test environment is not present or not working (e.g. empty `tests/test-config.yml` / `docker/test-compose.yml`, test
+  containers not running, missing dependencies), tell the user that it should be set up and wait until they confirm it is ready,
+  instead of working around it.
+
 ## Quick Commands
 
 - Run a quick CLI measurement to check if the runner code is working:
