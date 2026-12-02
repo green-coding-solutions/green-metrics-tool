@@ -1,7 +1,7 @@
 import os
 
-from metric_providers.base import BaseMetricProvider, MetricProviderConfigurationError
-from lib.utils import is_rapl_energy_filtering_deactivated
+from metric_providers.base import BaseMetricProvider
+from lib.utils import check_rapl_energy_filtering_deactivated
 
 class CpuEnergyRaplMsrComponentProvider(BaseMetricProvider):
     def __init__(self, sampling_rate, folder, skip_check=False):
@@ -17,8 +17,7 @@ class CpuEnergyRaplMsrComponentProvider(BaseMetricProvider):
 
     def check_system(self, check_command="default", check_error_message=None, check_parallel_provider=True):
         super().check_system()
-        if not is_rapl_energy_filtering_deactivated():
-            raise MetricProviderConfigurationError('RAPL energy filtering is active and might skew results!')
+        check_rapl_energy_filtering_deactivated()
 
     def _parse_metrics(self, df):
 

@@ -6,9 +6,9 @@ import os
 import requests
 from urllib.parse import urlparse, urlunparse, quote
 from functools import cache
-from pathlib import Path
 
 from lib.global_config import GlobalConfig
+from lib.configuration_check_error import ConfigurationCheckError
 from lib.encryption import encrypt_data, decrypt_data, is_encrypted_value, EncryptionConfigurationError
 
 # Matches the userinfo part of a URI that uses HTTP-AUTH, e.g. https://user:pass@host/path
@@ -634,14 +634,28 @@ def get_architecture():
     return host_platform.get_architecture_name()
 
 
-def is_rapl_energy_filtering_deactivated():
-    python_realpath = Path('/usr/bin/python3').resolve(strict=True) # bc typically symlinked to python3.12 or similar
-    result = subprocess.run(['sudo', python_realpath.as_posix(), '-I', '-B', '-S', Path('/usr/local/bin/green-metrics-tool/hardware_info_root.py').resolve(strict=True).as_posix(), '--read-rapl-energy-filtering'],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            cwd=os.path.abspath(os.path.join(CURRENT_DIR, '..')),
-                            check=True, encoding='UTF-8', errors='replace')
-    return '1' != result.stdout.strip()
+# IA32_MISC_PACKAGE_CTLS (MSR 0xBC): bit 0 is ENERGY_FILTERING_ENABLE, bits 63:1 are reserved.
+# The whole register must read 0 on every CPU (thus all packages) so that also future additions are caught.
+# AMD does not implement this MSR.
+def check_rapl_energy_filtering_deactivated():
+    if host_platform.is_amd_cpu():
+        return
+
+    result = subprocess.run(['sudo', '/usr/sbin/rdmsr', '-a', '-d', '0xbc'],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            check=False, encoding='UTF-8', errors='replace')
+    values = result.stdout.split()
+    if result.returncode != 0 or not values or not all(v.isdigit() for v in values):
+        raise ConfigurationCheckError(f"Could not read IA32_MISC_PACKAGE_CTLS (MSR 0xBC) to check for RAPL energy filtering. msr-tools and the msr kernel module are required for RAPL MSR providers. Output: {result.stdout.strip()} {result.stderr.strip()}")
+
+    values = [int(v) for v in values]
+    read = ', '.join(f"{v} on {values.count(v)}/{len(values)} CPUs" for v in sorted(set(values)))
+
+    if set(values) == {0}:
+        return
+    if set(values) <= {0, 1}:
+        raise ConfigurationCheckError(f"RAPL energy filtering is active (MSR 0xBC bit 0) and will skew results! Read: {read}")
+    raise ConfigurationCheckError(f"IA32_MISC_PACKAGE_CTLS (MSR 0xBC) must read 0 but has reserved / unknown bits set, which might alter RAPL readings. Read: {read}")
 
 def normalize_timestamp(time_str):
     # we use microsecond timestamps internally
