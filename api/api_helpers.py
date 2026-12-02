@@ -685,6 +685,8 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         phase_stats_object['comparison_details'] = transform_dict_to_list_two_level(comparison_details) # list, becase better parseable in echarts and lower overhead in JSON
         phase_stats_object['comparison_identifiers'] = list(comparison_details.keys())
 
+    seen_phase_stats = set()
+
     for phase_stat in phase_stats:
         [
             phase, metric_name, detail_name, value, metric_type, max_value, min_value,
@@ -694,6 +696,12 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         ] = phase_stat
 
         run_id = str(run_id)
+
+        # phase_stats has no unique constraint. A second row for the same run, phase, metric and detail would silently
+        # overwrite the value in comparison mode, be dropped in single mode and still be merged into max and min
+        if (run_id, phase, metric_name, detail_name) in seen_phase_stats:
+            raise ValueError(f"Run {run_id} contains duplicate phase stats for {metric_name} [{detail_name}] in phase {phase}. Please rebuild them with tools/phase_stats.py")
+        seen_phase_stats.add((run_id, phase, metric_name, detail_name))
 
         phase = phase.split('_', maxsplit=1)[-1] # remove the 001_ prepended stuff again, which is only for ordering. [-1] keeps the name intact if no prefix is present
 

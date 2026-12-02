@@ -1,4 +1,5 @@
 import math
+import pytest
 
 from api import api_helpers
 
@@ -39,3 +40,32 @@ def test_convert_value():
     assert api_helpers.convert_value(100, 'xJ') == [100, 'xJ']
 
     assert api_helpers.convert_value(100, 'uj') == [100, 'uj']
+
+def _phase_stat_row(run_id, phase, value):
+    return [
+        phase, 'psu_energy_ac_mcp_machine', '[MACHINE]', value, 'TOTAL', value, value,
+        None, None, None, 'uJ', False,
+        'test-uri', 1, 'test-filename', 'test-commit', 'test-branch',
+        run_id, {}
+    ]
+
+def test_get_phase_stats_object_rejects_duplicate_phase_stats():
+    run_id = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'
+    phase_stats = [_phase_stat_row(run_id, '000_[BASELINE]', 10), _phase_stat_row(run_id, '000_[BASELINE]', 20)]
+
+    with pytest.raises(ValueError, match='duplicate phase stats'):
+        api_helpers.get_phase_stats_object(phase_stats, None, None, [run_id])
+
+def test_get_phase_stats_object_same_metric_in_different_phases_and_runs():
+    run_1 = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'
+    run_2 = 'f6167993-260e-41db-ab72-d9c3832f211d'
+    phase_stats = [
+        _phase_stat_row(run_1, '000_[BASELINE]', 10), _phase_stat_row(run_1, '001_[INSTALLATION]', 20),
+        _phase_stat_row(run_2, '000_[BASELINE]', 30),
+    ]
+    comparison_details = {'test-commit': {run_1: {'index': 0}, run_2: {'index': 1}}}
+
+    phase_stats_object = api_helpers.get_phase_stats_object(phase_stats, 'Repeated Run on same Commit Hash', comparison_details)
+
+    assert phase_stats_object['data']['[BASELINE]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']['test-commit']['values'] == [10, 30]
+    assert phase_stats_object['data']['[INSTALLATION]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']['test-commit']['values'] == [20, None]
