@@ -1,6 +1,9 @@
+import platform
+import shutil
 import subprocess
 from collections import namedtuple
 from pathlib import Path
+from types import SimpleNamespace
 
 from lib import system_checks
 
@@ -90,9 +93,12 @@ def test_system_check_end_reports_kernel_taint(monkeypatch):
     assert warnings[0].endswith('(Value: tainted=4, flags=S)')
 
 def _patch_snap(monkeypatch, returncode, output, installed=True):
-    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
-    monkeypatch.setattr(system_checks.shutil, 'which', lambda _: '/usr/bin/snap' if installed else None)
-    monkeypatch.setattr(system_checks.subprocess, 'run', lambda *_, **__: subprocess.CompletedProcess([], returncode, stdout=output))
+    # Replace the module references inside system_checks only, instead of patching attributes on the shared
+    # subprocess / shutil / platform modules. Those patches would be process wide and the conftest autouse fixture
+    # shares this monkeypatch, so they would still be active when Tests.reset_db() runs psql in teardown
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'shutil', SimpleNamespace(**{**vars(shutil), 'which': lambda _: '/usr/bin/snap' if installed else None}))
+    monkeypatch.setattr(system_checks, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': lambda *_, **__: subprocess.CompletedProcess([], returncode, stdout=output)}))
 
 def test_snap_not_installed_passes(monkeypatch):
     _patch_snap(monkeypatch, 0, '', installed=False)

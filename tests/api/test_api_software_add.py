@@ -222,7 +222,7 @@ def test_post_run_add_non_existent_repo():
     response = requests.post(f"{API_URL}/v1/runs/add", json=run.model_dump(), timeout=15)
     assert response.status_code == 422, Tests.assertion_info('success', response.text)
 
-    assert json.loads(response.text)['err'] == 'Could not find repository https://github.com/no-company-here/and-no-repo/ and branch main. Is the repo publicly accessible, not empty and does the branch main exist? If this is a private repository, use the SSH URL (e.g. git@github.com:owner/repo.git) instead of the HTTPS URL, and configure an SSH key in your account settings.'
+    assert json.loads(response.text)['err'] == 'Could not find repository https://github.com/no-company-here/and-no-repo and branch main. Is the repo publicly accessible, not empty and does the branch main exist? If this is a private repository, use the SSH URL (e.g. git@github.com:owner/repo.git) instead of the HTTPS URL, and configure an SSH key in your account settings.'
 
 def test_post_repo_with_auth():
     run_name = 'test_' + utils.randomword(12)
@@ -325,7 +325,7 @@ def test_category_insertion():
         data = response.json()
 
         assert data['data'][0][0] == job_ids[0]
-        assert data['data'][0][3] == 'git@github.com:green-coding-solutions/green-metrics-tool.git'
+        assert data['data'][0][3] == 'git@github.com:green-coding-solutions/green-metrics-tool'
         assert data['data'][0][11] == category_ids
 
 def test_category_insertion_missing():
