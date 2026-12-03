@@ -278,6 +278,10 @@ int main(int argc, char *argv[]) {
         /* The list of Output_Mappings that we then iterate when we output */
         GList *chip_feature_output = NULL;
 
+        /* The feature filters that matched at least once. A filter can match features on multiple chips (e.g. one
+           coretemp chip per socket) and multiple features (e.g. 'Core' matches 'Core 0', 'Core 1' ...) */
+        GList *matched_features = NULL;
+
         /* Find the chips and features depending on the filters supplied on the command line */
         while ((chip_name = sensors_get_detected_chips(NULL, &chip_nr))) {
             for (chip_iterator = chips_name_filter; chip_iterator; chip_iterator = chip_iterator->next) {
@@ -296,34 +300,46 @@ int main(int argc, char *argv[]) {
                             continue;
                         }
 
+                        bool feature_matched = false;
                         for (feature_iterator = features_to_filter; feature_iterator;
                              feature_iterator = feature_iterator->next) {
                             if (g_ascii_strncasecmp(feature_iterator->data, label, strlen(feature_iterator->data)) ==
                                 0) {
-                                Output_Mapping *to_add_to_list = malloc(sizeof(Output_Mapping));
-                                if (!to_add_to_list) {
-                                    fprintf(stderr, "Could not allocate memory\n");
-                                    exit(1);
+                                feature_matched = true;
+                                if (!g_list_find(matched_features, feature_iterator->data)) {
+                                    matched_features = g_list_prepend(matched_features, feature_iterator->data);
                                 }
-                                to_add_to_list->chip_name = chip_name;
-                                to_add_to_list->feature = feature;
-
-                                chip_feature_output = g_list_append(chip_feature_output, to_add_to_list);
-                                features_to_filter = g_list_remove_link(features_to_filter, feature_iterator);
                             }
+                        }
+
+                        /* Only add once, even if multiple filters match, as duplicates would have the same name */
+                        if (feature_matched) {
+                            Output_Mapping *to_add_to_list = malloc(sizeof(Output_Mapping));
+                            if (!to_add_to_list) {
+                                fprintf(stderr, "Could not allocate memory\n");
+                                exit(1);
+                            }
+                            to_add_to_list->chip_name = chip_name;
+                            to_add_to_list->feature = feature;
+
+                            chip_feature_output = g_list_append(chip_feature_output, to_add_to_list);
                         }
                         free(label);
                     }
+                    break; /* Chip already added. Do not add it again if another chip filter also matches */
                 }
             }
         }
 
-        if (g_list_length(features_to_filter) > 0) {
-            for (feature_iterator = features_to_filter; feature_iterator; feature_iterator = feature_iterator->next) {
+        bool feature_missing = false;
+        for (feature_iterator = features_to_filter; feature_iterator; feature_iterator = feature_iterator->next) {
+            if (!g_list_find(matched_features, feature_iterator->data)) {
                 fprintf(stderr, "Feature '%s' specified but can not be found!\n", ((char *) feature_iterator->data));
+                feature_missing = true;
             }
-            exit(1);
         }
+        g_list_free(matched_features);
+        if (feature_missing) exit(1);
 
         /* The main loop */
         while (keep_running) {
