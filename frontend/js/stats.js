@@ -151,6 +151,83 @@ const loadRunLogs = async (run_id) => {
     }
 };
 
+const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+
+// Defaults of the runner.py switches, keyed by their runner_arguments name. A switch is only put
+// into the CLI command when the run deviated from its default.
+// Kept in sync with runner.py by tests/frontend/test_stats_cli_command.py
+const CLI_ARGUMENT_DEFAULTS = {
+    skip_unsafe: false,
+    allow_unsafe: false,
+    docker_prune: false,
+    full_docker_prune: false,
+    dev_no_system_checks: false,
+    dev_flow_timetravel: false,
+    dev_no_metrics: false,
+    dev_no_sleeps: false,
+    dev_no_phase_stats: false,
+    dev_cache_build: false,
+    dev_no_save: false,
+    dev_stream_outputs: false,
+    dev_cache_repos: false,
+    dev_no_container_dependency_collection: false,
+    dev_no_resource_limits: false,
+    measurement_system_check_threshold: 3,
+    measurement_pre_test_sleep: 5,
+    measurement_idle_duration: 60,
+    measurement_baseline_duration: 60,
+    measurement_post_test_sleep: 5,
+    measurement_phase_transition_time: 1,
+    measurement_wait_time_dependencies: 60,
+    measurement_flow_process_duration: 86400,
+    measurement_total_duration: 86400,
+};
+
+const toCliSwitch = (key) => `--${key.replaceAll('_', '-')}`;
+
+const buildCliCommand = (run_data) => {
+    const args = run_data.runner_arguments || {};
+    const parts = ['python3 runner.py'];
+
+    parts.push(`--uri ${shellQuote(run_data.uri)}`);
+    if (run_data.branch) parts.push(`--branch ${shellQuote(run_data.branch)}`);
+
+    const filenames = Array.isArray(args.filename) ? args.filename : [run_data.filename];
+    filenames.filter(Boolean).forEach(f => parts.push(`--filename ${shellQuote(f)}`));
+
+    parts.push(`--name ${shellQuote(`${run_data.name} (cli re-run)`)}`);
+
+    Object.entries(run_data.usage_scenario_variables || {}).forEach(([key, value]) => {
+        // encrypted secrets cannot be decrypted on another installation. User must fill them in
+        const cli_value = isSecretUsageScenarioVariable(key) ? '<PLEASE_FILL_IN_SECRET>' : value;
+        parts.push(`--variable ${shellQuote(`${key}=${cli_value}`)}`);
+    });
+
+    (args.category_ids || []).forEach(id => parts.push(`--category ${shellQuote(id)}`));
+
+    Object.entries(CLI_ARGUMENT_DEFAULTS).forEach(([key, default_value]) => {
+        const value = args[key];
+        if (value == null || value === default_value) return;
+
+        if (key === 'dev_no_system_checks') {
+            // can be True / 'ALL' (all checks), a comma-separated string or a list of check names
+            if (value === true || value === 'ALL') {
+                parts.push(toCliSwitch(key));
+            } else if (Array.isArray(value) && value.length > 0) {
+                parts.push(`${toCliSwitch(key)} ${shellQuote(value.join(','))}`);
+            } else if (typeof value === 'string' && value !== '') {
+                parts.push(`${toCliSwitch(key)} ${shellQuote(value)}`);
+            }
+        } else if (typeof default_value === 'boolean') {
+            if (value === true) parts.push(toCliSwitch(key));
+        } else {
+            parts.push(`${toCliSwitch(key)} ${shellQuote(value)}`);
+        }
+    });
+
+    return parts.join(' ');
+};
+
 const fetchAndFillRunData = async (run_id) => {
 
     let run = null;
@@ -373,6 +450,11 @@ const fetchAndFillRunData = async (run_id) => {
             window.open(`request.html?${params.toString()}`, '_blank');
         });
     })
+
+    document.querySelector('#copy-cli-command').addEventListener('click', () => {
+        copyTextToClipboard(buildCliCommand(run_data));
+        showNotification('Command copied', 'The CLI command has been copied to the clipboard.', 'success');
+    });
     // create new custom field
     // start / end can be null if the run is still running or failed before. Otherwise null would be treated as 0
     if (run_data.start_measurement == null || run_data.end_measurement == null) {
