@@ -121,7 +121,12 @@ static net_io_t read_net_dev(int fd, container_t *container) {
     return net_io;
 }
 
-static void output_stats(container_t *containers, int *net_dev_fds, int length) {
+/*
+ * When a container exits Docker removes its interfaces. Our open net/dev fd keeps the now empty network namespace
+ * alive though, so the summed counters would drop. As the counters only ever increase, a smaller value than in the
+ * previous sample means an interface is gone, which we treat as container exit.
+ */
+static void output_stats(container_t *containers, int *net_dev_fds, net_io_t *last_net_io, int length) {
 
     struct timeval now;
     int i;
@@ -130,6 +135,11 @@ static void output_stats(container_t *containers, int *net_dev_fds, int length) 
 
     for(i=0; i<length; i++) {
         net_io_t net_io = read_net_dev(net_dev_fds[i], &containers[i]);
+        if (net_io.r_bytes < last_net_io[i].r_bytes || net_io.t_bytes < last_net_io[i].t_bytes) {
+            fprintf(stderr, "Error - Network counters of container %s (%s) decreased. Maybe the container is not running anymore?\n", containers[i].name, containers[i].id);
+            exit(1);
+        }
+        last_net_io[i] = net_io;
         printf("%ld%06ld %llu %llu %s\n", now.tv_sec, now.tv_usec, net_io.r_bytes, net_io.t_bytes, containers[i].id);
     }
     usleep(msleep_time*1000);
@@ -195,18 +205,19 @@ int main(int argc, char **argv) {
     int length = parse_containers("cgroup.procs", user_id, &containers, containers_string, true);
 
     int *net_dev_fds = malloc(length * sizeof(int));
-    if (!net_dev_fds) {
-        fprintf(stderr, "Could not allocate memory for net dev fds\n");
+    net_io_t *last_net_io = malloc(length * sizeof(net_io_t));
+    if (!net_dev_fds || !last_net_io) {
+        fprintf(stderr, "Could not allocate memory for file descriptors\n");
         exit(1);
     }
     // Open and read every file once before sampling starts, so permission or format problems fail at startup
     for (int i = 0; i < length; i++) {
         net_dev_fds[i] = open_net_dev(&containers[i]);
-        read_net_dev(net_dev_fds[i], &containers[i]);
+        last_net_io[i] = read_net_dev(net_dev_fds[i], &containers[i]);
     }
 
     while(1) {
-        output_stats(containers, net_dev_fds, length);
+        output_stats(containers, net_dev_fds, last_net_io, length);
     }
 
     free(containers); // since tools is only aborted by CTRL+C this is never called, but memory is freed on program end
