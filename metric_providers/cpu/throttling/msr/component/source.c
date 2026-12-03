@@ -58,18 +58,19 @@ static long long read_msr(int fd, unsigned int which) {
 }
 
 #define MAX_CPUS 1024
-#define MAX_PACKAGES 16
+#define MAX_PACKAGES 256 // capacity of the dense package storage, not a limit on the package IDs
 
 static int total_packages = 0;
-static int package_map[MAX_PACKAGES];
+// Packages are stored densely in discovery order. The raw physical_package_id from sysfs is only kept for the
+// output label and never used as array index, as it is not guaranteed to be contiguous or below MAX_PACKAGES
+static int package_cpu[MAX_PACKAGES]; // first cpu found in that package, used to read the MSR
+static int package_id[MAX_PACKAGES];
 
 static void detect_packages(void) {
     char filename[PATH_MAX];
     FILE *fff;
     int package;
     int i;
-
-    for (i = 0; i < MAX_PACKAGES; i++) package_map[i] = -1;
 
     for (i = 0; i < MAX_CPUS; i++) {
         snprintf(filename, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", i);
@@ -81,14 +82,21 @@ static void detect_packages(void) {
         }
         fclose(fff);
 
-        if (package >= MAX_PACKAGES) {
-            fprintf(stderr, "Package ID %d exceeds maximum supported packages (%d)\n", package, MAX_PACKAGES);
-            exit(127);
+        bool known = false;
+        for (int p = 0; p < total_packages; p++) {
+            if (package_id[p] == package) {
+                known = true;
+                break;
+            }
         }
-
-        if (package_map[package] == -1) {
+        if (!known) {
+            if (total_packages >= MAX_PACKAGES) {
+                fprintf(stderr, "More than %d CPU packages found. Not supported.\n", MAX_PACKAGES);
+                exit(127);
+            }
+            package_id[total_packages] = package;
+            package_cpu[total_packages] = i;
             total_packages++;
-            package_map[package] = i;
         }
     }
 
@@ -118,7 +126,7 @@ static void measure_throttling() {
     int power_limit_throttling_status;
 
     for (int i = 0; i < total_packages; i++) {
-        fd[i] = open_msr(package_map[i]);
+        fd[i] = open_msr(package_cpu[i]);
     }
 
     while (1) {
@@ -135,7 +143,7 @@ static void measure_throttling() {
             }
 
             get_time(&now);
-            printf("%ld%06ld %d %d Package_%d\n", now.tv_sec, now.tv_usec, thermal_throttling_status, power_limit_throttling_status, j);
+            printf("%ld%06ld %d %d Package_%d\n", now.tv_sec, now.tv_usec, thermal_throttling_status, power_limit_throttling_status, package_id[j]);
         }
         usleep(msleep_time * 1000);
     }
