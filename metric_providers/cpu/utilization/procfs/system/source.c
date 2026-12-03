@@ -20,10 +20,6 @@ typedef struct procfs_time_t { // struct is a specification and this static make
     // but they are zero in our non-virtualized setups anyway
     // and if you are in a virtualized environment we make the case, that this is not time we see as the utilization of the looked at system. It happended outside
     // gmt reporters are to capture the work done. Not all time executed somewhere out of scope
-
-
-    unsigned long compute_time; // custom attr by us not in standard /proc/stat format
-    unsigned long non_compute_time; // custom attr by us not in standard /proc/stat format
 } procfs_time_t;
 
 
@@ -34,6 +30,14 @@ typedef struct procfs_time_t { // struct is a specification and this static make
 // not pollute another threads state
 static unsigned int msleep_time=1000;
 static unsigned int min_msleep_time_ms = 0;
+
+// Delta of a single /proc/stat field. Counters can decrease (e.g. iowait, see the kernel proc docs).
+// Negative deltas are set to 0 like top does, so that the utilization always stays in 0-100%.
+// See https://github.com/thlorenz/procps/blob/faa41f864a599854ceafa4ea634b29a6924bbbe6/deps/procps/top/top.c#L5017
+// and https://github.com/giampaolo/psutil/issues/1210
+static long int clamped_delta(unsigned long after, unsigned long before) {
+    return after > before ? (long int)(after - before) : 0;
+}
 
 static void read_cpu_proc(procfs_time_t* procfs_time_struct) {
 
@@ -54,10 +58,6 @@ static void read_cpu_proc(procfs_time_t* procfs_time_struct) {
     // printf("Read: cpu %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", procfs_time_struct->user_time, procfs_time_struct->nice_time, procfs_time_struct->system_time, procfs_time_struct->idle_time, procfs_time_struct->iowait_time, procfs_time_struct->irq_time, procfs_time_struct->softirq_time);
 
     fclose(fd);
-
-    procfs_time_struct->non_compute_time = procfs_time_struct->idle_time + procfs_time_struct->iowait_time + procfs_time_struct->irq_time + procfs_time_struct->softirq_time;
-    // in /proc/stat nice time is NOT included in the user time! (it is in cgroups however though)
-    procfs_time_struct->compute_time = procfs_time_struct->user_time + procfs_time_struct->system_time + procfs_time_struct->nice_time;
 }
 
 
@@ -76,8 +76,16 @@ static void output_stats() {
 
     read_cpu_proc(&main_cpu_reading_after); // will set main_cpu_reading_before
 
-    non_compute_reading = main_cpu_reading_after.non_compute_time - main_cpu_reading_before.non_compute_time;
-    compute_time_reading = main_cpu_reading_after.compute_time - main_cpu_reading_before.compute_time;
+    // idle and iowait are non compute time. During iowait the CPU does nothing but wait for IO to complete (same as psutil and htop)
+    non_compute_reading = clamped_delta(main_cpu_reading_after.idle_time, main_cpu_reading_before.idle_time)
+        + clamped_delta(main_cpu_reading_after.iowait_time, main_cpu_reading_before.iowait_time);
+    // user, nice, system, irq and softirq are compute time. The CPU does work when handling interrupts (same as psutil, htop and top)
+    // in /proc/stat nice time is NOT included in the user time! (it is in cgroups however though)
+    compute_time_reading = clamped_delta(main_cpu_reading_after.user_time, main_cpu_reading_before.user_time)
+        + clamped_delta(main_cpu_reading_after.nice_time, main_cpu_reading_before.nice_time)
+        + clamped_delta(main_cpu_reading_after.system_time, main_cpu_reading_before.system_time)
+        + clamped_delta(main_cpu_reading_after.irq_time, main_cpu_reading_before.irq_time)
+        + clamped_delta(main_cpu_reading_after.softirq_time, main_cpu_reading_before.softirq_time);
 
     // debug
     // printf("Main CPU Idle Reading: %ld\nMain CPU Compute Time Reading: %ld\n", idle_reading, compute_time_reading);
