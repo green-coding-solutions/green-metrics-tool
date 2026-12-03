@@ -371,7 +371,7 @@ int chip_temp_raw(const sensors_chip_name *name, const sensors_feature *feature)
         sf = sensors_get_subfeature(name, feature, SENSORS_SUBFEATURE_TEMP_INPUT);
         if (sf && get_input_value(name, sf, &val) == 0) {
             if (fahrenheit) val = deg_ctof(val);
-            return (int)val * 100;
+            return (int)lround(val * 100);  // centi degrees. Round before the cast to keep the decimals
         } else {
             return -1;
         }
