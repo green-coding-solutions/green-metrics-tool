@@ -5,10 +5,6 @@ inputs:
     description: 'Task to be executed (setup, run, or all). "all" runs setup and run in one call - the original, single-step behavior. Call this action twice, once with "setup" and once with "run", to see them as separate steps in the GitHub Actions log.'
     required: false
     default: 'all'
-  metrics-to-turn-off:
-    description: 'a list of metrics to turn off that is passed to the disable metrics script'
-    required: false
-    default: ''
   gmt-directory:
     description: 'The root directory of the gmt repository'
     required: false
