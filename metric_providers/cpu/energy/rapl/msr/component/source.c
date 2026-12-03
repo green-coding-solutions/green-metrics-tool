@@ -461,9 +461,10 @@ static int check_system() {
 static void rapl_msr(int measurement_mode) {
     int fd[total_packages];
     struct timeval now;
-    long long result[total_packages];
+    // The energy status counters are 32 bit wide (bits 32-63 are reserved) and wrap around
+    uint32_t counter_before[total_packages];
+    uint32_t counter_after;
     double energy_output = 0.0;
-    double package_before[total_packages],package_after[total_packages];
 
 
     for(int i=0;i<total_packages;i++) {
@@ -472,42 +473,28 @@ static void rapl_msr(int measurement_mode) {
 
     while(1) {
         for(int j=0;j<total_packages;j++) {
-            result[j]=read_msr(fd[j],energy_status);
-            /*
-            if(result[j]<0){
-                fprintf(stderr,"Negative Energy Reading: %lld\n", result[j]);
-                exit(-1);
-            }*/
-            package_before[j]=(double)result[j]*energy_units[j];
+            counter_before[j]=(uint32_t)read_msr(fd[j],energy_status);
         }
 
         usleep(msleep_time*1000);
 
         for(int k=0;k<total_packages;k++) {
-            result[k]=read_msr(fd[k],energy_status);
+            counter_after=(uint32_t)read_msr(fd[k],energy_status);
 
-            package_after[k]=(double)result[k]*energy_units[k];
-            energy_output = package_after[k]-package_before[k];
+            // Unsigned 32 bit subtraction also yields the correct delta when the counter wrapped around in between.
+            // A double wrap within one interval is not possible: With the smallest unit in use (15.3 uJ) the counter needs
+            // more than 60 s to wrap even at 1000 W.
+            energy_output = (double)(uint32_t)(counter_after-counter_before[k])*energy_units[k];
 
-            // The register can overflow at some point, leading to the subtraction giving an incorrect value (negative)
-            // For now, skip reporting this value. in the future, we can use a branchless alternative
-            if(energy_output>=0) {
+            get_time(&now);
 
-                get_time(&now);
-
-                if (measurement_mode == MEASURE_ENERGY_PKG) {
-                    printf("%ld%06ld %lld Package_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
-                } else if (measurement_mode == MEASURE_DRAM) {
-                    printf("%ld%06ld %lld DRAM_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
-                } else if (measurement_mode == MEASURE_PSYS) {
-                    printf("%ld%06ld %lld PSYS_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
-                }
+            if (measurement_mode == MEASURE_ENERGY_PKG) {
+                printf("%ld%06ld %lld Package_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
+            } else if (measurement_mode == MEASURE_DRAM) {
+                printf("%ld%06ld %lld DRAM_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
+            } else if (measurement_mode == MEASURE_PSYS) {
+                printf("%ld%06ld %lld PSYS_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
             }
-            /*
-            else {
-                fprintf(stderr, "Energy reading had unexpected value: %f", energy_output);
-                exit(-1);
-            }*/
 
         }
 
