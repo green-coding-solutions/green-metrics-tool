@@ -65,7 +65,7 @@ class CarbonIntensityElephantMachineProvider(BaseMetricProvider):
             if response is not None:
                 response.close()
 
-        self._get_current_intensity() # Also check if at least one provider / selected provider is active in Elephant
+        self._get_current_intensity(is_check=True) # Also check if at least one provider / selected provider is active in Elephant
 
     def get_stderr(self):
         return None
@@ -78,7 +78,7 @@ class CarbonIntensityElephantMachineProvider(BaseMetricProvider):
         self._end_time = datetime.now(timezone.utc)
         self._has_started = False
 
-    def _get_current_intensity(self):
+    def _get_current_intensity(self, is_check=False):
 
         # As the providers take quite some time to provide data (5 min to 1 hour) it can happen that short running
         # jobs don't have any data. So we just get the most current data point as a fallback.
@@ -102,7 +102,8 @@ class CarbonIntensityElephantMachineProvider(BaseMetricProvider):
 
             if isinstance(data, dict) and self.simulation_uuid:
                 data = [{
-                    'time': self._format_time(self._end_time),
+                    # check_system runs before start_profiling / stop_profiling, so there is no _end_time yet
+                    'time': self._format_time(datetime.now(timezone.utc) if is_check else self._end_time),
                     'carbon_intensity': data.get('carbon_intensity'),
                     'provider': data.get('simulationId', str(self.simulation_uuid)),
                 }]
@@ -114,7 +115,9 @@ class CarbonIntensityElephantMachineProvider(BaseMetricProvider):
                 data = [d for d in data if d.get('provider') == f"{self.provider_filter.lower()}_{self.region.lower()}"]
 
             if not data:
-                raise RuntimeError(f"Filtering for your selected carbon intensity provider ({self.provider_filter.lower()}_{self.region.lower()}) resulted in no matches. Are you sure there is no typo in the name and the provider is active on {self._elephant_base_url}?")
+                if self.provider_filter:
+                    raise RuntimeError(f"Filtering for your selected carbon intensity provider ({self.provider_filter.lower()}_{self.region.lower()}) resulted in no matches. Are you sure there is no typo in the name and the provider is active on {self._elephant_base_url}?")
+                raise RuntimeError(f"Elephant at {self._elephant_base_url} returned no current carbon intensity for region {self.region}")
 
         except requests.RequestException as exc:
             raise RuntimeError(f"Failed to query Elephant carbon intensity service: {exc}\n") from exc
