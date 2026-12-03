@@ -190,7 +190,18 @@ const buildCliCommand = (run_data) => {
     const parts = ['python3 runner.py'];
 
     parts.push(`--uri ${shellQuote(run_data.uri)}`);
-    if (run_data.branch) parts.push(`--branch ${shellQuote(run_data.branch)}`);
+
+    // runner.py rejects --branch / --commit-hash for local folders. Only remote repositories can be checked out
+    if (args.uri_type === 'URL') {
+        if (args.commit_hash) {
+            parts.push(`--commit-hash ${shellQuote(args.commit_hash)}`);
+            // run_data.branch is "(HEAD detached at ...)" for pinned commits, so only the requested branch is usable
+            if (args.branch) parts.push(`--branch ${shellQuote(args.branch)}`);
+        } else {
+            const branch = args.branch || run_data.branch;
+            if (branch) parts.push(`--branch ${shellQuote(branch)}`);
+        }
+    }
 
     const filenames = Array.isArray(args.filename) ? args.filename : [run_data.filename];
     filenames.filter(Boolean).forEach(f => parts.push(`--filename ${shellQuote(f)}`));
@@ -451,9 +462,13 @@ const fetchAndFillRunData = async (run_id) => {
         });
     })
 
-    document.querySelector('#copy-cli-command').addEventListener('click', () => {
-        copyTextToClipboard(buildCliCommand(run_data));
-        showNotification('Command copied', 'The CLI command has been copied to the clipboard.', 'success');
+    document.querySelector('#copy-cli-command').addEventListener('click', async () => {
+        try {
+            await copyTextToClipboard(buildCliCommand(run_data));
+            showNotification('Command copied', 'The CLI command has been copied to the clipboard.', 'success');
+        } catch (err) {
+            showNotification('Copy failed', `Could not copy the CLI command to the clipboard: ${err}`);
+        }
     });
     // create new custom field
     // start / end can be null if the run is still running or failed before. Otherwise null would be treated as 0
@@ -1206,28 +1221,35 @@ const fetchAndFillAIData = async (run_id) => {
 
     $('#ai_progress').progress();
 
-    $('body').on('click', '.copy-button', function() {
+    $('body').on('click', '.copy-button', async function() {
         var code = $(this).closest('.content').find('pre').text();
-        copyTextToClipboard('You are a world class programmer. Please improve:' + code); // TODO: Refactor to use central function in main.js
-        showNotification('Code copied', 'The code has been copied to the clipboard.', 'success')
+        try {
+            await copyTextToClipboard('You are a world class programmer. Please improve:' + code); // TODO: Refactor to use central function in main.js
+            showNotification('Code copied', 'The code has been copied to the clipboard.', 'success')
+        } catch (err) {
+            showNotification('Copy failed', `Could not copy the code to the clipboard: ${err}`);
+        }
     });
 
 }
 
-function copyTextToClipboard(text) {
+// Resolves once the text is in the clipboard and rejects otherwise, so callers can report the real outcome
+async function copyTextToClipboard(text) {
     if (navigator.clipboard) {
-        navigator.clipboard.writeText(text).then(function() {
-            console.log("Text successfully copied to clipboard");
-        }, function(err) {
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch (err) {
             console.error("Failed to copy text: ", err);
-        });
+            throw err;
+        }
     } else {
         // Fallback for older browsers
         var textArea = $('<textarea>');
         $('body').append(textArea);
         textArea.val(text).select();
-        document.execCommand('copy');
+        const copied = document.execCommand('copy');
         textArea.remove();
+        if (!copied) throw new Error('document.execCommand("copy") was rejected by the browser');
     }
 }
 
