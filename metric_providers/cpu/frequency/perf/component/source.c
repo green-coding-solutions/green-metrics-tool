@@ -19,6 +19,11 @@
  * Core (always):
  *   Per CPU APERF / MPERF from the kernel's "msr" PMU (free running, works on Intel and AMD,
  *   does not occupy general purpose counters).
+ *   Both are opened as one event group (aperf leader, mperf sibling) and read with PERF_FORMAT_GROUP.
+ *   The kernel then reads both MSRs back to back in the same IPI on the target CPU. Two separate
+ *   read() calls would be two IPIs microseconds apart, so the aperf and mperf windows would be offset.
+ *   On mostly idle cores (tiny delta(mperf)) that offset alone yields ratios > 1, i.e. frequencies
+ *   above the possible maximum.
  *   frequency [Hz] = base_ghz * 1e9 * delta(aperf) / delta(mperf)
  *
  * Uncore (-u):
@@ -60,8 +65,8 @@ static const struct uncore_candidate uncore_candidates[] = {
 
 struct core {
     int cpu;
-    int aperf_fd;
-    int mperf_fd;
+    int aperf_fd; // group leader
+    int mperf_fd; // group sibling, only kept open
     uint64_t last_aperf;
     uint64_t last_mperf;
 };
@@ -73,6 +78,13 @@ struct uncore_domain {
     char label[MAX_LABEL];
     uint64_t last_value;
     uint64_t last_running;
+};
+
+// PERF_FORMAT_GROUP layout without other read_format flags. Order is leader, then siblings in creation order
+struct core_group_read_format {
+    uint64_t nr;
+    uint64_t aperf;
+    uint64_t mperf;
 };
 
 struct uncore_read_format {
@@ -237,7 +249,7 @@ static int encode_named_event(const char *pmu, const char *name, struct pmu_even
     return encode_event(pmu, event, out);
 }
 
-static int open_event(const struct pmu_event *ev, int cpu, uint64_t read_format, const char *what) {
+static int open_event(const struct pmu_event *ev, int cpu, uint64_t read_format, int group_fd, const char *what) {
     struct perf_event_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.size = sizeof(attr);
@@ -246,7 +258,7 @@ static int open_event(const struct pmu_event *ev, int cpu, uint64_t read_format,
     attr.read_format = read_format;
     // msr and uncore PMUs do not support sampling or exclude_* flags
 
-    int fd = (int)perf_event_open(&attr, -1, cpu, -1, 0);
+    int fd = (int)perf_event_open(&attr, -1, cpu, group_fd, 0);
     if (fd < 0) {
         fprintf(stderr, "perf_event_open failed for %s (type %d, config 0x%llx) on CPU %d: %s\n",
                 what, ev->type, (unsigned long long)ev->config, cpu, strerror(errno));
@@ -258,13 +270,19 @@ static int open_event(const struct pmu_event *ev, int cpu, uint64_t read_format,
     return fd;
 }
 
-static uint64_t read_u64(int fd) {
-    uint64_t v;
-    if (read(fd, &v, sizeof(v)) != sizeof(v)) {
-        perror("perf counter read");
+// reads aperf and mperf of one core in a single read() on the group leader
+static void read_core_group(const struct core *c, uint64_t *aperf, uint64_t *mperf) {
+    struct core_group_read_format rf;
+    if (read(c->aperf_fd, &rf, sizeof(rf)) != sizeof(rf)) {
+        perror("perf counter group read");
         exit(1);
     }
-    return v;
+    if (rf.nr != 2) {
+        fprintf(stderr, "perf group read on CPU %d returned %llu events. Expected 2 (aperf, mperf)\n", c->cpu, (unsigned long long)rf.nr);
+        exit(1);
+    }
+    *aperf = rf.aperf;
+    *mperf = rf.mperf;
 }
 
 /* ---------------- core ---------------- */
@@ -300,16 +318,15 @@ static void resolve_core_events(void) {
 
 static void open_cores(void) {
     for (int i = 0; i < total_cores; i++) {
-        cores[i].aperf_fd = open_event(&aperf_event, cores[i].cpu, 0, "msr/aperf");
-        cores[i].mperf_fd = open_event(&mperf_event, cores[i].cpu, 0, "msr/mperf");
-        cores[i].last_aperf = read_u64(cores[i].aperf_fd);
-        cores[i].last_mperf = read_u64(cores[i].mperf_fd);
+        cores[i].aperf_fd = open_event(&aperf_event, cores[i].cpu, PERF_FORMAT_GROUP, -1, "msr/aperf");
+        cores[i].mperf_fd = open_event(&mperf_event, cores[i].cpu, PERF_FORMAT_GROUP, cores[i].aperf_fd, "msr/mperf");
+        read_core_group(&cores[i], &cores[i].last_aperf, &cores[i].last_mperf);
     }
 }
 
 static double sample_core(struct core *c) {
-    uint64_t a = read_u64(c->aperf_fd);
-    uint64_t m = read_u64(c->mperf_fd);
+    uint64_t a, m;
+    read_core_group(c, &a, &m);
 
     uint64_t da = a - c->last_aperf;
     uint64_t dm = m - c->last_mperf;
@@ -446,7 +463,7 @@ static void read_uncore(struct uncore_domain *d, struct uncore_read_format *rf) 
 static void open_uncore(void) {
     for (int i = 0; i < total_domains; i++) {
         domains[i].fd = open_event(&uncore_event, domains[i].cpu,
-                                   PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
+                                   PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING, -1,
                                    uncore_pmu_name);
         struct uncore_read_format rf;
         read_uncore(&domains[i], &rf);

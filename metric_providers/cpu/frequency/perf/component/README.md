@@ -11,6 +11,9 @@ Reports CPU frequencies in Hz via the `perf_event_open()` interface. Same metric
 - Set `base_ghz` to the nominal (non-turbo) base clock of your CPU.
 - The `msr` PMU counters are free running: they work on Intel and AMD and do not occupy
   general purpose PMU counters. No `msr` kernel module needed.
+- `aperf` and `mperf` are opened as one perf event group and read together, so the kernel reads both
+  MSRs back to back on the target CPU. `cpu_frequency_msr_component` reads them with two separate
+  `pread()` calls, so on mostly idle cores it can report values slightly above the maximum clock.
 - Uncore is Intel only. AMD has no public uncore clock counter.
 - Because `time_running` comes from the kernel, uncore counter multiplexing is handled automatically.
   If an uncore counter did not run at all in an interval, no value is emitted for that interval.
