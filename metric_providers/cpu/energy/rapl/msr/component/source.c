@@ -159,6 +159,12 @@ static long long read_msr(int fd, unsigned int which) {
 #define CPU_ATOM_GEMINI_LAKE    122
 #define CPU_ATOM_DENVERTON    95
 #define CPU_TIGER_LAKE        140
+#define CPU_ICELAKE_X        106
+#define CPU_ICELAKE_D        108
+#define CPU_SAPPHIRERAPIDS_X    143
+#define CPU_EMERALDRAPIDS_X    207
+#define CPU_GRANITERAPIDS_X    173
+#define CPU_GRANITERAPIDS_D    174
 
 #define CPU_AMD_FAM17H        0xc000
 
@@ -176,7 +182,7 @@ static int detect_cpu(void) {
     FILE *fff;
 
     int vendor = -1;
-    int family,model = -1;
+    int family = -1, model = -1;
     int match_result = 0;
     char buffer[BUFSIZ],*result;
     char vendor_string[1024];
@@ -234,7 +240,7 @@ static int detect_cpu(void) {
         msr_pkg_energy_status=MSR_AMD_PKG_ENERGY_STATUS;
         msr_pp0_energy_status=MSR_AMD_PP0_ENERGY_STATUS;
 
-        if (family!=23 && family!=25) {
+        if (family!=23 && family!=25 && family!=26) { // Zen / Zen 2 (17h), Zen 3 / Zen 4 (19h), Zen 5 (1Ah)
             fprintf(stderr, "Maybe unsupported CPU family (%d). Please check vendor documentation and make a Pull-Request if wrong.\n",family);
             return -1;
         }
@@ -327,6 +333,13 @@ static int check_availability(int cpu_model, int measurement_mode) {
             case CPU_HASWELL_EP:
             case CPU_BROADWELL_EP:
             case CPU_SKYLAKE_X:
+            // Same server DRAM domain with fixed 15.3 uJ unit as in the Linux kernel intel_rapl driver
+            case CPU_ICELAKE_X:
+            case CPU_ICELAKE_D:
+            case CPU_SAPPHIRERAPIDS_X:
+            case CPU_EMERALDRAPIDS_X:
+            case CPU_GRANITERAPIDS_X:
+            case CPU_GRANITERAPIDS_D:
                 dram_avail=1;
                 different_units=1;
                 break;
