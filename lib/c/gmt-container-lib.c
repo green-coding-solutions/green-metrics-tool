@@ -60,15 +60,18 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
 
         (*containers)[length-1].name = get_container_name(id);
         (*containers)[length-1].path = detect_cgroup_path(cgroup_controller, user_id, (*containers)[length-1]);
+        (*containers)[length-1].pid = 0;
         if (get_container_pid) {
             FILE* fd = fopen((*containers)[length-1].path, "r");
-            if (fd != NULL) {
-                int match_result = fscanf(fd, "%u", &(*containers)[length-1].pid);
-                if (match_result != 1) {
-                    fprintf(stderr, "Could not match container PID\n");
-                    exit(1);
-                }
-                fclose(fd);
+            if (fd == NULL) {
+                fprintf(stderr, "Could not open %s to read the PID of container %s: %s\n", (*containers)[length-1].path, (*containers)[length-1].name, strerror(errno));
+                exit(1);
+            }
+            int match_result = fscanf(fd, "%u", &(*containers)[length-1].pid);
+            fclose(fd);
+            if (match_result != 1 || (*containers)[length-1].pid == 0) {
+                fprintf(stderr, "Could not match container PID for container %s. Maybe the container has no running processes anymore?\n", (*containers)[length-1].name);
+                exit(1);
             }
         }
     }
