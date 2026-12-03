@@ -1,14 +1,11 @@
-#define _GNU_SOURCE // important, cause otherwise setns is undefined
 #include <errno.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h> // for strtok
+#include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include <time.h>
-#include <ctype.h>
 #include <getopt.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -27,85 +24,104 @@ typedef struct net_io_t {
 static int user_id = -1;
 static unsigned int msleep_time=1000;
 
-static char *trimwhitespace(char *str) {
-  char *end;
+// /proc/net/dev has ~130 bytes per interface. 64 KiB fits several hundred interfaces
+#define NET_DEV_BUFFER_SIZE 65536
+static char net_dev_buffer[NET_DEV_BUFFER_SIZE];
 
-  // Trim leading space
-  while(isspace((unsigned char)*str)) str++;
+/*
+ * /proc/<pid>/net/dev shows the network namespace of <pid>, so we do not need to setns() into it.
+ * The file is opened once at startup and the fd is kept. A pread() at offset 0 makes the kernel
+ * generate fresh content on every call. The open file holds a reference to the network namespace,
+ * so it stays readable even if <pid> itself exits during the measurement.
+ */
+static int open_net_dev(container_t *container) {
+    char path[PATH_MAX];
 
-  if(*str == 0)  // All spaces?
-    return str;
+    if (container->pid == 0) {
+        fprintf(stderr, "Error - No PID found for container %s (%s). Maybe the container is not running anymore?\n", container->name, container->id);
+        exit(1);
+    }
 
-  // Trim trailing space
-  end = str + strlen(str) - 1;
-  while(end > str && isspace((unsigned char)*end)) end--;
-
-  // Write new null terminator character
-  end[1] = '\0';
-
-  return str;
+    snprintf(path, PATH_MAX, "/proc/%u/net/dev", container->pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd == -1) {
+        fprintf(stderr, "Error - Could not open %s for container %s (%s): %s. Maybe the container is not running anymore or /proc is mounted with hidepid?\n", path, container->name, container->id, strerror(errno));
+        exit(1);
+    }
+    return fd;
 }
 
-static net_io_t get_network_cgroup(unsigned int pid, char* container_name) {
-    char buf[200], ifname[20];
-    unsigned long long int r_bytes, t_bytes, r_packets, t_packets;
+static net_io_t read_net_dev(int fd, container_t *container) {
     net_io_t net_io = {0};
+    size_t total = 0;
+    ssize_t bytes_read;
 
-    char ns_path[PATH_MAX];
-    snprintf(ns_path, PATH_MAX, "/proc/%u/ns/net", pid);
-
-    int fd_ns = open(ns_path, O_RDONLY);   /* Get descriptor for namespace */
-    if (fd_ns == -1) {
-        fprintf(stderr, "Error: open namespace failed for pid %u in container %s\n", pid, container_name);
+    // A single pread usually returns the whole file, but the kernel does not guarantee that. Read until EOF
+    while ((bytes_read = pread(fd, net_dev_buffer + total, NET_DEV_BUFFER_SIZE - 1 - total, total)) > 0) {
+        total += bytes_read;
+        if (total >= NET_DEV_BUFFER_SIZE - 1) {
+            fprintf(stderr, "Error - /proc/%u/net/dev of container %s is larger than %d bytes\n", container->pid, container->name, NET_DEV_BUFFER_SIZE - 1);
+            exit(1);
+        }
+    }
+    if (bytes_read == -1) {
+        fprintf(stderr, "Error - Could not read /proc/%u/net/dev of container %s (%s): %s\n", container->pid, container->name, container->id, strerror(errno));
         exit(1);
     }
+    net_dev_buffer[total] = '\0';
 
-    // printf("Entering namespace /proc/%u/ns/net \n", pid);
-
-   if (setns(fd_ns, 0) == -1) { // argument 0 means that any type of NS (IPC, Network, UTS) is allowed
-        fprintf(stderr, "Error: setns failed for pid %u in container %s\n", pid, container_name);
+    // skip the two header lines
+    char *line = strchr(net_dev_buffer, '\n');
+    if (line != NULL) line = strchr(line + 1, '\n');
+    if (line == NULL) {
+        fprintf(stderr, "Error - Unexpected format of /proc/%u/net/dev of container %s. Header not found\n", container->pid, container->name);
         exit(1);
     }
+    line++;
 
-    // instead we could also read from ip -s link, but this might not be as consistent: https://serverfault.com/questions/448768/cat-proc-net-dev-and-ip-s-link-show-different-statistics-which-one-is-lyi
-    // The web-link is very old though
-    // by testing on our machine though ip link also returned significantly smaller values (~50% less)
-    FILE * fd = fopen("/proc/net/dev", "r");
-    if ( fd == NULL) {
-        fprintf(stderr, "Error - Could not open path %s (%s) for reading. Maybe the container is not running anymore? Errno: %d\n", "/proc/net/dev", container_name, errno);
-        exit(1);
-    }
-
-    if (fgets(buf, 200, fd) == NULL || fgets(buf, 200, fd) == NULL) {
-        fprintf(stderr, "Error or EOF encountered while reading input.\n");
-        exit(1);
-    }
-
-    int match_result = 0;
-
-    while (fgets(buf, 200, fd)) {
-        // We are not counting dropped packets, as we believe they will at least show up in the
-        // sender side as not dropped.
-        // Since we are iterating over all relevant docker containers we should catch these packets at least in one /proc/net/dev file
-        match_result = sscanf(buf, "%[^:]: %llu %llu %*u %*u %*u %*u %*u %*u %llu %llu", ifname, &r_bytes, &r_packets, &t_bytes, &t_packets);
-        if (match_result != 5) {
+    // Format per line: "  <ifname>: <16 counters>". Interface names cannot contain ':' or whitespace
+    // We are not counting dropped packets, as we believe they will at least show up in the
+    // sender side as not dropped.
+    // Since we are iterating over all relevant docker containers we should catch these packets at least in one /proc/net/dev file
+    while (*line != '\0') {
+        char *colon = strchr(line, ':');
+        char *line_end = strchr(line, '\n');
+        if (colon == NULL || (line_end != NULL && colon > line_end)) {
             fprintf(stderr, "Could not match network interface pattern\n");
             exit(1);
         }
-        // printf("%s: rbytes: %llu rpackets: %llu tbytes: %llu tpackets: %llu\n", ifname, r_bytes, r_packets, t_bytes, t_packets);
-        if (strcmp(trimwhitespace(ifname), "lo") == 0) continue;
-        net_io.r_bytes += r_bytes;
-        net_io.t_bytes += t_bytes;
+
+        char *ifname = line;
+        while (*ifname == ' ') ifname++;
+        bool is_lo = (colon - ifname == 2 && ifname[0] == 'l' && ifname[1] == 'o');
+
+        // fields: 0 = rx bytes, 8 = tx bytes
+        unsigned long long int fields[9];
+        char *pos = colon + 1;
+        for (int i = 0; i < 9; i++) {
+            char *endptr;
+            errno = 0;
+            fields[i] = strtoull(pos, &endptr, 10);
+            if (endptr == pos || errno != 0) {
+                fprintf(stderr, "Could not match network interface pattern\n");
+                exit(1);
+            }
+            pos = endptr;
+        }
+
+        if (!is_lo) {
+            net_io.r_bytes += fields[0];
+            net_io.t_bytes += fields[8];
+        }
+
+        if (line_end == NULL) break;
+        line = line_end + 1;
     }
 
-    fclose(fd);
-    close(fd_ns);
-
     return net_io;
-
 }
 
-static void output_stats(container_t *containers, int length) {
+static void output_stats(container_t *containers, int *net_dev_fds, int length) {
 
     struct timeval now;
     int i;
@@ -113,7 +129,7 @@ static void output_stats(container_t *containers, int length) {
     get_time(&now);
 
     for(i=0; i<length; i++) {
-        net_io_t net_io = get_network_cgroup(containers[i].pid, containers[i].name);
+        net_io_t net_io = read_net_dev(net_dev_fds[i], &containers[i]);
         printf("%ld%06ld %llu %llu %s\n", now.tv_sec, now.tv_usec, net_io.r_bytes, net_io.t_bytes, containers[i].id);
     }
     usleep(msleep_time*1000);
@@ -128,7 +144,7 @@ int main(int argc, char **argv) {
     container_t *containers = NULL;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    user_id = getuid(); // because the file is run without sudo but has the suid bit set we only need getuid and not geteuid
+    user_id = getuid(); // used to find the cgroup path of rootless docker containers
 
     static struct option long_options[] =
     {
@@ -172,14 +188,25 @@ int main(int argc, char **argv) {
     }
 
     if(check_system_flag){
-        check_path("/proc/net/dev");
+        check_path("/proc/self/net/dev");
         exit(check_path("/sys/fs/cgroup/cgroup.procs"));
     }
 
     int length = parse_containers("cgroup.procs", user_id, &containers, containers_string, true);
 
+    int *net_dev_fds = malloc(length * sizeof(int));
+    if (!net_dev_fds) {
+        fprintf(stderr, "Could not allocate memory for net dev fds\n");
+        exit(1);
+    }
+    // Open and read every file once before sampling starts, so permission or format problems fail at startup
+    for (int i = 0; i < length; i++) {
+        net_dev_fds[i] = open_net_dev(&containers[i]);
+        read_net_dev(net_dev_fds[i], &containers[i]);
+    }
+
     while(1) {
-        output_stats(containers, length);
+        output_stats(containers, net_dev_fds, length);
     }
 
     free(containers); // since tools is only aborted by CTRL+C this is never called, but memory is freed on program end
