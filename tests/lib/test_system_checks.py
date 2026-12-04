@@ -272,42 +272,71 @@ def test_package_throttle_count_partial_read_still_checks_rest(monkeypatch, tmp_
     _patch_cpu_sysfs(monkeypatch, tmp_path)
     assert system_checks.check_package_throttle_count() is True
 
-def _patch_displays(monkeypatch, displays, xdpyinfo_results=None, installed=True):
-    # xdpyinfo_results maps the display to (returncode, stdout, stderr)
+def _patch_display(monkeypatch, display_config, xdpyinfo_result=None, installed=True):
+    # xdpyinfo_result is (returncode, stdout, stderr)
     calls = []
     def fake_run(*_, env=None, **__):
         calls.append(env)
-        returncode, stdout, stderr = xdpyinfo_results[env['DISPLAY']]
+        returncode, stdout, stderr = xdpyinfo_result
         return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
     monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
     monkeypatch.setattr(system_checks, 'shutil', SimpleNamespace(**{**vars(shutil), 'which': lambda _: '/usr/bin/xdpyinfo' if installed else None}))
     monkeypatch.setattr(system_checks, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
-    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'displays': displays}}))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'display': display_config}}))
     return calls
 
-XDPYINFO_1024 = 'name of display:    :0\nscreen #0:\n  dimensions:    1024x768 pixels (270x203 millimeters)\n'
+def _xdpyinfo(default_screen, screens):
+    # Shortened xdpyinfo output. screens is a list of resolutions, index = screen number
+    output = f"name of display:    :0.{default_screen}\nversion number:    11.0\ndefault screen number:    {default_screen}\nnumber of screens:    {len(screens)}\n"
+    for number, resolution in enumerate(screens):
+        output += f"\nscreen #{number}:\n  dimensions:    {resolution} pixels (270x203 millimeters)\n  resolution:    96x96 dots per inch\n  depth of root window:    24 planes\n"
+    return output
 
-def test_displays_not_configured(monkeypatch):
-    _patch_displays(monkeypatch, None)
-    assert system_checks.check_displays() == system_checks.NOT_CONFIGURED
+def test_display_not_configured(monkeypatch):
+    _patch_display(monkeypatch, None)
+    assert system_checks.check_display() == system_checks.NOT_CONFIGURED
 
-def test_displays_expected_resolution_passes(monkeypatch):
-    calls = _patch_displays(monkeypatch, {':0': '1024x768'}, {':0': (0, XDPYINFO_1024, '')})
-    assert system_checks.check_displays() is True
-    assert calls[0]['DISPLAY'] == ':0'
+def test_display_matches_passes(monkeypatch):
+    calls = _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() is True
+    assert calls[0]['DISPLAY'] == ':0.0'
 
-def test_displays_wrong_resolution_fails(monkeypatch):
-    _patch_displays(monkeypatch, {':0': '1920x1080'}, {':0': (0, XDPYINFO_1024, '')})
-    assert system_checks.check_displays() == ':0=1024x768 (expected 1920x1080)'
+def test_display_without_screen_number_expects_screen_0(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() is True
 
-def test_displays_not_available_fails(monkeypatch):
+def test_display_multiple_screens_passes(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.1', 'screens': {0: '1024x768', '1': '1920x1080'}}, (0, _xdpyinfo(1, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() is True
+
+def test_display_wrong_default_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.1', 'screens': {0: '1024x768', 1: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() == 'default screen=0 (expected 1)'
+
+def test_display_changed_resolution_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() == 'screen 0=1024x768 (expected 1920x1080)'
+
+def test_display_missing_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768', 1: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() == 'screen 1 missing'
+
+def test_display_unknown_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() == 'unknown screen 1=1920x1080'
+
+def test_display_not_available_fails(monkeypatch):
     # e.g. automatic login failed after reboot and only the display manager login screen owns the X server
-    _patch_displays(monkeypatch, {':0': '1024x768'}, {':0': (1, '', 'xdpyinfo:  unable to open display ":0".')})
-    assert system_checks.check_displays() == ':0=not available (xdpyinfo:  unable to open display ":0".)'
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (1, '', 'xdpyinfo:  unable to open display ":0.0".'))
+    assert system_checks.check_display() == ':0.0 not available (xdpyinfo:  unable to open display ":0.0".)'
 
-def test_displays_xdpyinfo_missing_fails(monkeypatch):
-    _patch_displays(monkeypatch, {':0': '1024x768'}, installed=False)
-    assert system_checks.check_displays() == 'xdpyinfo not installed (package x11-utils)'
+def test_display_invalid_name_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': '0', 'screens': {0: '1024x768'}})
+    assert system_checks.check_display() == "invalid machine.display.name '0' (expected e.g. ':0.0')"
 
-def test_displays_check_runs_at_end():
-    assert system_checks.check_displays in [check[0] for check in system_checks.end_checks]
+def test_display_xdpyinfo_missing_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, installed=False)
+    assert system_checks.check_display() == 'xdpyinfo not installed (package x11-utils)'
+
+def test_display_check_runs_at_end():
+    assert system_checks.check_display in [check[0] for check in system_checks.end_checks]

@@ -144,11 +144,15 @@ machine:
   #   - "Network controller"  # (example substring)
   #   - "SATA controller"     # (example substring)
 
-  # Optional: if set, system_checks warns when an X11 display is not available or its resolution differs.
-  # Maps the display (as in $DISPLAY) to the expected resolution reported by `xdpyinfo | grep dimensions`.
+  # Optional: if set, system_checks warns when this X11 display cannot be opened, its default screen differs
+  # or its screens do not match. name is the display GMT opens; the part after the dot is the expected default screen.
+  # screens must list every screen with the resolution reported by `DISPLAY=:0.0 xdpyinfo | grep -A1 "^screen #"`.
+  # Missing, changed and unknown screens fail the check.
   # Useful for GUI benchmarking machines, where the GMT user must be logged into a graphical session after every reboot.
-  # displays:
-  #   ":0": "1024x768"
+  # display:
+  #   name: ":0.0"
+  #   screens:
+  #     0: "1024x768"
 
   # Optional: expected CPU scaling governor for all cores (e.g. "performance").
   # Warns if any core deviates. Common silent drift after reboots.
