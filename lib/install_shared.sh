@@ -509,9 +509,17 @@ function start_build_containers() {
     fi
     build_containers_log=$(mktemp -t gmt-docker-build.XXXXXX)
     print_message "Building / Updating docker containers in the background. Log: ${build_containers_log}"
-    build_containers > "$build_containers_log" 2>&1 &
+    # set -m starts the job in its own process group (PGID = PID). So Ctrl+C in the terminal does not hit the docker CLI
+    # directly, and stop_build_containers can terminate the whole tree (docker CLI and compose plugin) at once.
+    # stdin from /dev/null, as a process outside of the terminal's foreground group would be stopped when reading from it
+    set -m
+    build_containers < /dev/null > "$build_containers_log" 2>&1 &
     build_containers_pid=$!
+    set +m
     trap stop_build_containers EXIT
+    trap 'stop_build_containers; exit 129' HUP
+    trap 'stop_build_containers; exit 130' INT
+    trap 'stop_build_containers; exit 143' TERM
 }
 
 # Must be called before finalize. Exits the install if the build failed
@@ -521,7 +529,7 @@ function wait_for_build_containers() {
     fi
     print_message "Waiting for docker containers build to finish ..."
     local pid=$build_containers_pid
-    build_containers_pid='' # so the EXIT trap does not try to stop it anymore
+    build_containers_pid='' # so the traps do not try to stop it anymore
     if ! wait "$pid"; then
         cat "$build_containers_log" >&2
         print_message "Building / Updating docker containers failed. See output above or ${build_containers_log}" >&2
@@ -531,13 +539,16 @@ function wait_for_build_containers() {
     print_message "Docker containers built"
 }
 
-# EXIT trap: if the install aborts while the build still runs, do not leave an orphaned docker build behind
+# EXIT / HUP / INT / TERM trap: if the install aborts while the build still runs, do not leave an orphaned docker build
+# behind. Otherwise it would continue with pull and down and stop an already running GMT stack after the install was aborted.
+# SIGTERM to the docker CLI also makes the docker daemon cancel the build.
 function stop_build_containers() {
     if [[ -n $build_containers_pid ]] && kill -0 "$build_containers_pid" 2> /dev/null; then
-        pkill -P "$build_containers_pid" 2> /dev/null || true
-        kill "$build_containers_pid" 2> /dev/null || true
+        kill -TERM -- "-${build_containers_pid}" 2> /dev/null || true # negative PID: the whole process group
+        wait "$build_containers_pid" 2> /dev/null || true
         echo "Install aborted: stopped background docker build. Log: ${build_containers_log}" >&2
     fi
+    build_containers_pid=''
 }
 
 function finalize() {
