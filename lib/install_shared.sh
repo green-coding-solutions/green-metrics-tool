@@ -370,8 +370,6 @@ function setup_python() {
     # using chown with UID:GID as names could be remapped and 0 is safe and also cross-platform (wheel in macos)
     sudo chown 0:0 "${gmt_root_bin_dir}/hardware_info_root.py"
     sudo chmod 755 "${gmt_root_bin_dir}/hardware_info_root.py"
-    # delete old unsafe file from GMT v2.5
-    sudo rm -f "${PWD}/lib/hardware_info_root.py"
 
     # It must only use python root installed packages and no venv packages
     # furthermore it may only use an absolute path
@@ -380,8 +378,6 @@ function setup_python() {
     # RAPL energy filtering check (IA32_MISC_PACKAGE_CTLS) for the RAPL MSR providers. Fixed arguments only
     echo "${USER} ALL=(ALL) NOPASSWD:/usr/sbin/rdmsr -a -d 0xbc" | sudo tee -a /etc/sudoers.d/green-coding-hardware-info
     sudo chmod 400 /etc/sudoers.d/green-coding-hardware-info
-    # remove old file name
-    sudo rm -f /etc/sudoers.d/green_coding_hardware_info
 
     print_message "Making system_checks_root.py to be owned by root"
     sudo cp -f "${PWD}/lib/system_checks_root.py" "${gmt_root_bin_dir}/system_checks_root.py"

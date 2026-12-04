@@ -214,8 +214,6 @@ if [[ $activate_scenario_runner == true ]] ; then
     # using chown with UID:GID as names could be remapped and 0 is safe and also cross-platform (wheel in macos)
     sudo chown 0:0 "${gmt_root_bin_dir}/maintenance.py"
     sudo chmod 755 "${gmt_root_bin_dir}/maintenance.py"
-    # delete old unsafe file from GMT v2.5
-    sudo rm -f "${PWD}/tools/cluster/maintenance.py"
 
     # msr-tools and the IPMI packages are installed together with all other OS packages above
     if [[ $install_ipmi == true ]] ; then
@@ -225,8 +223,6 @@ if [[ $activate_scenario_runner == true ]] ; then
             check_file_permissions "$ipmi_dcmi_path"
             echo "${USER} ALL=(ALL) NOPASSWD:${ipmi_dcmi_path} --get-system-power-statistics" | sudo tee /etc/sudoers.d/green-coding-ipmi-get-machine-energy-stat
             sudo chmod 400 /etc/sudoers.d/green-coding-ipmi-get-machine-energy-stat
-            # remove old file name
-            sudo rm -f /etc/sudoers.d/ipmi_get_machine_energy_stat
         } || {
             print_message "Failed to configure IPMI tools. Please try to configure manually ..." >&2
             print_message "If you do not plan to use IPMI you can skip the installation by appending '-i'" >&2
