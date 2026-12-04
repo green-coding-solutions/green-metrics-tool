@@ -271,3 +271,43 @@ def test_package_throttle_count_partial_read_still_checks_rest(monkeypatch, tmp_
     _write_throttle_counters(tmp_path, 'package_throttle_count', ['garbage', 0])
     _patch_cpu_sysfs(monkeypatch, tmp_path)
     assert system_checks.check_package_throttle_count() is True
+
+def _patch_displays(monkeypatch, displays, xdpyinfo_results=None, installed=True):
+    # xdpyinfo_results maps the display to (returncode, stdout, stderr)
+    calls = []
+    def fake_run(*_, env=None, **__):
+        calls.append(env)
+        returncode, stdout, stderr = xdpyinfo_results[env['DISPLAY']]
+        return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'shutil', SimpleNamespace(**{**vars(shutil), 'which': lambda _: '/usr/bin/xdpyinfo' if installed else None}))
+    monkeypatch.setattr(system_checks, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'displays': displays}}))
+    return calls
+
+XDPYINFO_1024 = 'name of display:    :0\nscreen #0:\n  dimensions:    1024x768 pixels (270x203 millimeters)\n'
+
+def test_displays_not_configured(monkeypatch):
+    _patch_displays(monkeypatch, None)
+    assert system_checks.check_displays() == system_checks.NOT_CONFIGURED
+
+def test_displays_expected_resolution_passes(monkeypatch):
+    calls = _patch_displays(monkeypatch, {':0': '1024x768'}, {':0': (0, XDPYINFO_1024, '')})
+    assert system_checks.check_displays() is True
+    assert calls[0]['DISPLAY'] == ':0'
+
+def test_displays_wrong_resolution_fails(monkeypatch):
+    _patch_displays(monkeypatch, {':0': '1920x1080'}, {':0': (0, XDPYINFO_1024, '')})
+    assert system_checks.check_displays() == ':0=1024x768 (expected 1920x1080)'
+
+def test_displays_not_available_fails(monkeypatch):
+    # e.g. automatic login failed after reboot and only the display manager login screen owns the X server
+    _patch_displays(monkeypatch, {':0': '1024x768'}, {':0': (1, '', 'xdpyinfo:  unable to open display ":0".')})
+    assert system_checks.check_displays() == ':0=not available (xdpyinfo:  unable to open display ":0".)'
+
+def test_displays_xdpyinfo_missing_fails(monkeypatch):
+    _patch_displays(monkeypatch, {':0': '1024x768'}, installed=False)
+    assert system_checks.check_displays() == 'xdpyinfo not installed (package x11-utils)'
+
+def test_displays_check_runs_at_end():
+    assert system_checks.check_displays in [check[0] for check in system_checks.end_checks]

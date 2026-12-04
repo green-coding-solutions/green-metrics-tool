@@ -144,6 +144,12 @@ machine:
   #   - "Network controller"  # (example substring)
   #   - "SATA controller"     # (example substring)
 
+  # Optional: if set, system_checks warns when an X11 display is not available or its resolution differs.
+  # Maps the display (as in $DISPLAY) to the expected resolution reported by `xdpyinfo | grep dimensions`.
+  # Useful for GUI benchmarking machines, where the GMT user must be logged into a graphical session after every reboot.
+  # displays:
+  #   ":0": "1024x768"
+
   # Optional: expected CPU scaling governor for all cores (e.g. "performance").
   # Warns if any core deviates. Common silent drift after reboots.
   # cpu_governor: null

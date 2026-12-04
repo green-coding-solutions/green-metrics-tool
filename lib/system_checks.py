@@ -783,6 +783,37 @@ def check_pci_devices(*_, **__):
     return True
 
 
+def check_displays(*_, **__):
+    # machine.displays maps an X11 display to its expected resolution, e.g. {':0': '1024x768'}
+    # The display can only be opened if a graphical session owns it. If e.g. the automatic login failed after a
+    # reboot only the login screen of the display manager runs and the display is missing.
+    # Works for X.org and for Wayland through XWayland
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    expected_displays = GlobalConfig().config.get('machine', {}).get('displays')
+    if not expected_displays:
+        return NOT_CONFIGURED
+    if not shutil.which('xdpyinfo'):
+        return "xdpyinfo not installed (package x11-utils)"
+
+    mismatches = []
+    for display, expected_resolution in expected_displays.items():
+        result = subprocess.run(
+            ['xdpyinfo'],
+            env={**os.environ, 'DISPLAY': str(display)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='UTF-8', errors='replace', check=False, timeout=10,
+        )
+        if result.returncode != 0:
+            mismatches.append(f"{display}=not available ({result.stderr.strip()})")
+            continue
+        resolutions = re.findall(r'dimensions:\s+(\d+x\d+) pixels', result.stdout)
+        if resolutions != [str(expected_resolution)]:
+            mismatches.append(f"{display}={','.join(resolutions) or 'unknown'} (expected {expected_resolution})")
+
+    return ', '.join(mismatches) if mismatches else True
+
+
 def check_cpu_governor(*_, **__):
     if platform.system() in ('Darwin', 'Windows'):
         return NOT_IMPLEMENTED
@@ -961,6 +992,7 @@ start_checks = (
     (check_dram, Status.WARN, 'dram size', 'Total RAM does not match machine.dram_gb. A DIMM may have failed or been removed/added'),
     (check_usb_devices, Status.WARN, 'usb devices', 'An unexpected USB device is connected. Review the machine.usb_devices allowlist and remove or account for the new device'),
     (check_pci_devices, Status.WARN, 'pci devices', 'An unexpected PCI device is present. Review the machine.pci_devices allowlist and remove or account for the new card'),
+    (check_displays, Status.WARN, 'displays', 'A display configured in machine.displays is not available or has an unexpected resolution. Make sure the GMT user is automatically logged into a graphical session after every reboot and check the screen settings'),
     (check_cpu_governor, Status.WARN, 'cpu governor', 'At least one CPU core is not using the expected scaling governor set in machine.cpu_governor (set to false to require that no scaling governor is active). This can cause significant measurement variance'),
     (check_cpu_smt, Status.WARN, 'cpu smt', 'Hyper-Threading / SMT state does not match machine.cpu_smt. This affects core count and benchmark reproducibility'),
     (check_cpu_turbo_boost, Status.WARN, 'cpu turbo boost', 'CPU turbo boost state does not match machine.cpu_turbo_boost. Unexpected boost can cause power and timing variance in measurements'),
@@ -1005,6 +1037,7 @@ end_checks = (
         check_kernel_tainted,
         check_usb_devices,
         check_pci_devices,
+        check_displays,
     )
 )
 
