@@ -447,9 +447,10 @@ function build_binaries() {
     local metrics_subdir="metric_providers"
     local parent_dir="./$metrics_subdir"
     local make_file="Makefile"
-    find "$parent_dir" -type d |
+    local subdirs=()
+    local subdir make_path
     while IFS= read -r subdir; do
-        local make_path="$subdir/$make_file"
+        make_path="$subdir/$make_file"
         if [[ -f "$make_path" ]]; then
             if [[ $(uname) == "Darwin" ]] && [[ ! "$make_path" == *"/mach/"* ]]; then
                 continue
@@ -464,10 +465,24 @@ function build_binaries() {
                 continue
             fi
             echo "Installing $subdir/metric-provider-binary ..."
-            rm -f $subdir/metric-provider-binary 2> /dev/null
-            make -B -C $subdir
+            rm -f "$subdir/metric-provider-binary" 2> /dev/null
+            subdirs+=("$subdir")
         fi
-    done
+    done < <(find "$parent_dir" -type d)
+
+    # Every provider is a single independent gcc call that only reads the prebuilt lib/c objects,
+    # so we build them in parallel. xargs exits non-zero if any make fails, which aborts the install via set -e.
+    # The "Entering directory" lines of make -C tell which provider an error belongs to.
+    # No -B here: the binary was deleted above, so it is always rebuilt anyway, and lib/c was just force rebuilt.
+    # -B would make every provider recompile the shared lib/c objects, and in parallel they would overwrite each other.
+    if [[ ${#subdirs[@]} -gt 0 ]]; then
+        printf '%s\0' "${subdirs[@]}" | xargs -0 -n 1 -P "$(cpu_count)" make -C
+    fi
+}
+
+# Number of online CPUs. Works on Linux and macOS
+function cpu_count() {
+    getconf _NPROCESSORS_ONLN 2> /dev/null || echo 2
 }
 
 build_containers_pid=''
