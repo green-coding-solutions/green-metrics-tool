@@ -73,11 +73,11 @@ function add_kernel_cmdline_params() {
 
 prepare_config
 
+start_build_containers # runs in the background, see wait_for_build_containers
+
 checkout_submodules
 
 setup_python
-
-build_containers
 
 if [[ $activate_scenario_runner == true ]] ; then
     # All OS packages are collected first and then installed in a single package manager call, as every call
@@ -374,5 +374,7 @@ EOF
     systemctl --user daemon-reload
     systemctl --user enable green-coding-client
 fi
+
+wait_for_build_containers
 
 finalize

@@ -470,13 +470,54 @@ function build_binaries() {
     done
 }
 
-function build_containers() {
+build_containers_pid=''
+build_containers_log=''
 
-    if [[ $build_docker_containers == true ]] ; then
-        print_message "Building / Updating docker containers"
-        docker compose -f docker/compose.yml down
-        docker compose -f docker/compose.yml build
-        docker compose -f docker/compose.yml pull
+function build_containers() {
+    docker compose -f docker/compose.yml build
+    docker compose -f docker/compose.yml pull
+    # Stopping only after build and pull keeps the downtime of an already running stack minimal
+    docker compose -f docker/compose.yml down
+}
+
+# Building the containers is the slowest part of the install, but nothing else depends on it.
+# So we run it in the background while python packages, OS packages and binaries are installed.
+# The output goes to a log file, so it neither clutters the console nor buries sudo password prompts.
+# Must be called after prepare_config, as that writes docker/compose.yml and the nginx configs.
+function start_build_containers() {
+    if [[ $build_docker_containers != true ]] ; then
+        return
+    fi
+    build_containers_log=$(mktemp -t gmt-docker-build.XXXXXX)
+    print_message "Building / Updating docker containers in the background. Log: ${build_containers_log}"
+    build_containers > "$build_containers_log" 2>&1 &
+    build_containers_pid=$!
+    trap stop_build_containers EXIT
+}
+
+# Must be called before finalize. Exits the install if the build failed
+function wait_for_build_containers() {
+    if [[ -z $build_containers_pid ]] ; then
+        return
+    fi
+    print_message "Waiting for docker containers build to finish ..."
+    local pid=$build_containers_pid
+    build_containers_pid='' # so the EXIT trap does not try to stop it anymore
+    if ! wait "$pid"; then
+        cat "$build_containers_log" >&2
+        print_message "Building / Updating docker containers failed. See output above or ${build_containers_log}" >&2
+        exit 1
+    fi
+    rm -f "$build_containers_log"
+    print_message "Docker containers built"
+}
+
+# EXIT trap: if the install aborts while the build still runs, do not leave an orphaned docker build behind
+function stop_build_containers() {
+    if [[ -n $build_containers_pid ]] && kill -0 "$build_containers_pid" 2> /dev/null; then
+        pkill -P "$build_containers_pid" 2> /dev/null || true
+        kill "$build_containers_pid" 2> /dev/null || true
+        echo "Install aborted: stopped background docker build. Log: ${build_containers_log}" >&2
     fi
 }
 
