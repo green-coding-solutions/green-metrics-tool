@@ -783,6 +783,58 @@ def check_pci_devices(*_, **__):
     return True
 
 
+DISPLAY_NAME_REGEX = re.compile(r'^[^:]*:\d+(?:\.(\d+))?$') # [host]:display[.screen]
+
+def check_display(*_, **__):
+    # machine.display.name is the X11 display GMT opens (e.g. ':0.0'). The part after the dot is the expected
+    # default screen (0 if omitted, as in Xlib). machine.display.screens must list every screen of that display
+    # with its resolution. Missing, changed and unknown screens fail the check.
+    # The display can only be opened if a graphical session owns it. If e.g. the automatic login failed after a
+    # reboot only the login screen of the display manager runs and the display is missing.
+    # Works for X.org and for Wayland through XWayland
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    config = GlobalConfig().config.get('machine', {}).get('display')
+    if not config:
+        return NOT_CONFIGURED
+    name = str(config.get('name', ''))
+    name_match = DISPLAY_NAME_REGEX.match(name)
+    if not name_match:
+        return f"invalid machine.display.name '{name}' (expected e.g. ':0.0')"
+    if not shutil.which('xdpyinfo'):
+        return "xdpyinfo not installed (package x11-utils)"
+
+    result = subprocess.run(
+        ['xdpyinfo'],
+        env={**os.environ, 'DISPLAY': name},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding='UTF-8', errors='replace', check=False, timeout=10,
+    )
+    if result.returncode != 0:
+        return f"{name} not available ({result.stderr.strip()})"
+
+    problems = []
+
+    expected_default_screen = name_match.group(1) or '0'
+    default_screen = re.search(r'^default screen number:\s+(\d+)', result.stdout, re.MULTILINE)
+    if not default_screen or default_screen.group(1) != expected_default_screen:
+        problems.append(f"default screen={default_screen.group(1) if default_screen else 'unknown'} (expected {expected_default_screen})")
+
+    # xdpyinfo prints a 'screen #N:' section with its dimensions for every screen of the server
+    found_screens = dict(re.findall(r'^screen #(\d+):\n\s+dimensions:\s+(\d+x\d+) pixels', result.stdout, re.MULTILINE))
+    expected_screens = {str(screen): str(resolution) for screen, resolution in (config.get('screens') or {}).items()}
+    for screen, resolution in expected_screens.items():
+        if screen not in found_screens:
+            problems.append(f"screen {screen} missing")
+        elif found_screens[screen] != resolution:
+            problems.append(f"screen {screen}={found_screens[screen]} (expected {resolution})")
+    for screen, resolution in found_screens.items():
+        if screen not in expected_screens:
+            problems.append(f"unknown screen {screen}={resolution}")
+
+    return ', '.join(problems) if problems else True
+
+
 def check_cpu_governor(*_, **__):
     if platform.system() in ('Darwin', 'Windows'):
         return NOT_IMPLEMENTED
@@ -961,6 +1013,7 @@ start_checks = (
     (check_dram, Status.WARN, 'dram size', 'Total RAM does not match machine.dram_gb. A DIMM may have failed or been removed/added'),
     (check_usb_devices, Status.WARN, 'usb devices', 'An unexpected USB device is connected. Review the machine.usb_devices allowlist and remove or account for the new device'),
     (check_pci_devices, Status.WARN, 'pci devices', 'An unexpected PCI device is present. Review the machine.pci_devices allowlist and remove or account for the new card'),
+    (check_display, Status.WARN, 'display', 'The display in machine.display is not available, has a different default screen or its screens do not match machine.display.screens (missing, changed resolution or unknown screen). Make sure the GMT user is automatically logged into a graphical session after every reboot and check the screen settings'),
     (check_cpu_governor, Status.WARN, 'cpu governor', 'At least one CPU core is not using the expected scaling governor set in machine.cpu_governor (set to false to require that no scaling governor is active). This can cause significant measurement variance'),
     (check_cpu_smt, Status.WARN, 'cpu smt', 'Hyper-Threading / SMT state does not match machine.cpu_smt. This affects core count and benchmark reproducibility'),
     (check_cpu_turbo_boost, Status.WARN, 'cpu turbo boost', 'CPU turbo boost state does not match machine.cpu_turbo_boost. Unexpected boost can cause power and timing variance in measurements'),
@@ -1005,6 +1058,7 @@ end_checks = (
         check_kernel_tainted,
         check_usb_devices,
         check_pci_devices,
+        check_display,
     )
 )
 
