@@ -420,10 +420,10 @@ function checkout_submodules() {
 
     # these are small repos, so an overall timeout (rather than just a connect timeout) is fine here
     if [[ $(uname) != "Darwin" ]]; then
-        timeout 120 git submodule update --init lib/sgx-software-enable
+        timeout 120 git submodule update --init --depth 1 lib/sgx-software-enable
     fi
 
-    timeout 120 git submodule update --init --recursive metric_providers/psu/energy/ac/xgboost/machine/model
+    timeout 120 git submodule update --init --recursive --depth 1 metric_providers/psu/energy/ac/xgboost/machine/model
 
     if [[ $enterprise == true ]] ; then
         if [[ ! -d "ee" ]]; then
