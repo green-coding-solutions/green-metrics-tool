@@ -395,9 +395,17 @@ function setup_python() {
     if [[ $install_python_packages == true ]] ; then
         print_message "Updating python requirements"
         python3 -m pip install --timeout 100 --retries 10 --upgrade pip
-        python3 -m pip install --timeout 100 --retries 10 -r requirements.txt
-        python3 -m pip install --timeout 100 --retries 10 -r docker/requirements.txt
-        python3 -m pip install --timeout 100 --retries 10 -r metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt
+        # A single call resolves and fetches everything at once instead of three times, and pip
+        # also detects conflicting pins between the files instead of silently overwriting packages
+        local requirement_files=(-r requirements.txt -r docker/requirements.txt)
+        # Lives in a git submodule, which is not checked out with --skip-submodules or without the ScenarioRunner
+        local xgboost_requirements='metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt'
+        if [[ -f "$xgboost_requirements" ]]; then
+            requirement_files+=(-r "$xgboost_requirements")
+        else
+            print_message "Skipping ${xgboost_requirements} as the submodule is not checked out. The XGBoost metric provider will not work."
+        fi
+        python3 -m pip install --timeout 100 --retries 10 "${requirement_files[@]}"
     fi
 
 }
