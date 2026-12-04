@@ -3232,7 +3232,6 @@ class ScenarioRunner:
             self._log_free_memory()
             self._create_folders()
             self._start_measurement() # we start as early as possible to include initialization overhead
-            self._clear_caches()
             self._check_system('start')
             self._checkout_repository()
             self._load_yml_file()
@@ -3253,6 +3252,8 @@ class ScenarioRunner:
             self._initialize_run() # have this as close to the start of measurement
             if self._debugger.active:
                 self._debugger.pause('Initial load complete. Waiting to start metric providers')
+
+            self._clear_caches()
 
             self._start_metric_providers(allow_other=True, allow_container=False)
             if self._debugger.active:
