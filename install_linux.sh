@@ -241,6 +241,10 @@ if [[ $kernel_int_pln_enable == true ]]; then
     add_kernel_cmdline_params 'int-pln-enable' '--kernel-int-pln-enable' 'int_pln_enable'
 fi
 
+if [[ $kernel_no_smt == true ]]; then
+    add_kernel_cmdline_params 'no-smt' '--kernel-no-smt' 'nosmt'
+fi
+
 # Creates or updates the GMT cgroup delegation drop-in from the template.
 # The file name is GMT specific, so we fully own it and overwrite any existing (e.g. outdated) version
 function write_cgroup_delegation_file() {

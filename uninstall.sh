@@ -10,7 +10,7 @@ function uninstall_python() {
     python3 -m pip uninstall -y -r metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt
 }
 
-# The install switches --kernel-fixed-frequency and --kernel-int-pln-enable add parameters to the kernel
+# The install switches --kernel-fixed-frequency, --kernel-int-pln-enable and --kernel-no-smt add parameters to the kernel
 # command line. These might be wanted independently of GMT, so we never revert them without confirmation.
 # Usage: revert_kernel_cmdline_params NAME SWITCH "PARAM1 PARAM2 ..."
 function revert_kernel_cmdline_params() {
@@ -125,6 +125,7 @@ if [[ $(uname) == "Linux" ]]; then
 
     revert_kernel_cmdline_params 'fixed-frequency' '--kernel-fixed-frequency' 'intel_pstate=disable acpi=force'
     revert_kernel_cmdline_params 'int-pln-enable' '--kernel-int-pln-enable' 'int_pln_enable'
+    revert_kernel_cmdline_params 'no-smt' '--kernel-no-smt' 'nosmt'
 
     if cat /etc/os-release | grep -q "Fedora"; then
         sudo dnf -y remove msr-tools lm_sensors lm_sensors-devel glib2 glib2-devel tinyproxy stress-ng lshw ipmitool

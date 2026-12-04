@@ -49,6 +49,7 @@ skip_submodules=false
 add_ssh_login_banner=false
 kernel_fixed_frequency=false
 kernel_int_pln_enable=false
+kernel_no_smt=false
 kernel_cmdline_changed=false
 ask_cgroup_delegation=true
 setup_cgroup_delegation=false
@@ -588,6 +589,10 @@ while [[ $# -gt 0 ]]; do
             kernel_int_pln_enable=true
             shift
             ;;
+        --kernel-no-smt)
+            kernel_no_smt=true
+            shift
+            ;;
         --ai) # This is not documented in the help, as it is only for GCS internal use
             ask_ai_optimisations=false
             activate_ai_optimisations=true
@@ -761,6 +766,7 @@ while [[ $# -gt 0 ]]; do
             echo -e '  --disable-path-security:\tDisable path security checks'
             echo -e '  --kernel-fixed-frequency:\tAdd intel_pstate=disable acpi=force to kernel command line to allow fixing CPU frequency (Linux only, reboot needed)'
             echo -e '  --kernel-int-pln-enable:\tAdd int_pln_enable to kernel command line for power limit notifications (Linux only, reboot needed)'
+            echo -e '  --kernel-no-smt:\t\tAdd nosmt to kernel command line to disable SMT / Hyper Threading (Linux only, reboot needed)'
             echo -e '  --elephant-url URL:\tSupply Elephant URL'
             echo -e '  --no-elephant:\t\tDo not configure Elephant'
             echo -e '  --skip-submodules:\tDo not check out git submodules'
