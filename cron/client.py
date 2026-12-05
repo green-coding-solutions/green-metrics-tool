@@ -147,28 +147,49 @@ def do_maintenance(force_os_update=False):
     else:
         print("history.log is still newer than 24 hours. Skipping OS updates in maintenance ...")
 
-    ps = subprocess.run(
+    with subprocess.Popen(
         maintenance_cmd,
-        check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, # put both in one stream
         encoding='UTF-8',
         errors='replace',
-    )
+    ) as ps:
+        try:
+            stdout, _ = ps.communicate()
+        except BaseException: # KeyboardInterrupt (systemd KillSignal=SIGINT) or ClientEnd (SIGTERM)
+            # maintenance.py runs as root, so systemd --user cannot signal it when the service is stopped and it would
+            # outlive the unit. The sudo process however keeps our real uid, so we may signal it and it relays SIGTERM to
+            # maintenance.py, which then aborts its current step. We must wait for that, because systemd SIGKILLs all
+            # remaining processes of the unit as soon as we exit, and a SIGKILLed sudo would orphan maintenance.py.
+            print('Stop requested. Aborting maintenance ...')
+            ps.send_signal(signal.SIGTERM)
+            stdout, _ = ps.communicate()
+            # An OS package upgrade is never aborted halfway, so it may have completed in the meantime
+            if record_updated_apt_packages(stdout):
+                DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
+            raise
+
     if ps.returncode != 0:
         set_status('maintenance_error')
-        error_helpers.log_error('Cluster maintenance failed', stdout=ps.stdout, machine=config['machine']['description'])
+        error_helpers.log_error('Cluster maintenance failed', stdout=stdout, machine=config['machine']['description'])
         return False # caller handles back-off and retry
 
-    set_status('maintenance_end', data=ps.stdout)
+    set_status('maintenance_end', data=stdout)
 
-    if updated_apt_packages := re.findall(r'<<<< UPDATED APT PACKAGES >>>>\n(.*)\n<<<< END UPDATED APT PACKAGES >>>>', ps.stdout, re.DOTALL):
-        updated_apt_packages_list = updated_apt_packages[0].split('\n')
-        DB().query('INSERT INTO cluster_changelog (message, machine_id) VALUES (%s, %s)', params=(updated_apt_packages_list, config['machine']['id']))
-
+    if record_updated_apt_packages(stdout):
         return True # must run validation workload again. New packages installed
 
     return None
+
+def record_updated_apt_packages(maintenance_stdout):
+    config = GlobalConfig().config # pylint: disable=redefined-outer-name
+
+    if updated_apt_packages := re.findall(r'<<<< UPDATED APT PACKAGES >>>>\n(.*)\n<<<< END UPDATED APT PACKAGES >>>>', maintenance_stdout, re.DOTALL):
+        updated_apt_packages_list = updated_apt_packages[0].split('\n')
+        DB().query('INSERT INTO cluster_changelog (message, machine_id) VALUES (%s, %s)', params=(updated_apt_packages_list, config['machine']['id']))
+        return True
+
+    return False
 
 def do_measurement_control():
     config = GlobalConfig().config # pylint: disable=redefined-outer-name
@@ -363,7 +384,7 @@ if __name__ == '__main__':
 
                 finally:
                     # run periodic maintenance between every run, but not if we are shutting down anyway
-                    if not args.testing and not isinstance(sys.exc_info()[1], ClientEnd):
+                    if not args.testing and not isinstance(sys.exc_info()[1], (ClientEnd, KeyboardInterrupt)):
                         maintenance_result = do_maintenance(force_os_update=maintenance_failed)
                         maintenance_failed = maintenance_result is False
                         if maintenance_failed:
