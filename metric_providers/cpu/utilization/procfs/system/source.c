@@ -63,7 +63,6 @@ static void read_cpu_proc(procfs_time_t* procfs_time_struct) {
 
 static void output_stats() {
 
-    long int  non_compute_reading, compute_time_reading;
     procfs_time_t main_cpu_reading_before;
     procfs_time_t main_cpu_reading_after;
     struct timeval now;
@@ -74,33 +73,18 @@ static void output_stats() {
 
     usleep(msleep_time*1000);
 
-    read_cpu_proc(&main_cpu_reading_after); // will set main_cpu_reading_before
-
-    // idle and iowait are non compute time. During iowait the CPU does nothing but wait for IO to complete (same as psutil and htop)
-    non_compute_reading = clamped_delta(main_cpu_reading_after.idle_time, main_cpu_reading_before.idle_time)
-        + clamped_delta(main_cpu_reading_after.iowait_time, main_cpu_reading_before.iowait_time);
-    // user, nice, system, irq and softirq are compute time. The CPU does work when handling interrupts (same as psutil, htop and top)
-    // in /proc/stat nice time is NOT included in the user time! (it is in cgroups however though)
-    compute_time_reading = clamped_delta(main_cpu_reading_after.user_time, main_cpu_reading_before.user_time)
-        + clamped_delta(main_cpu_reading_after.nice_time, main_cpu_reading_before.nice_time)
-        + clamped_delta(main_cpu_reading_after.system_time, main_cpu_reading_before.system_time)
-        + clamped_delta(main_cpu_reading_after.irq_time, main_cpu_reading_before.irq_time)
-        + clamped_delta(main_cpu_reading_after.softirq_time, main_cpu_reading_before.softirq_time);
-
-    // debug
-    // printf("Main CPU Idle Reading: %ld\nMain CPU Compute Time Reading: %ld\n", idle_reading, compute_time_reading);
-    // printf("%ld%06ld %f\n", now.tv_sec, now.tv_usec, (double)compute_time_reading / (double)(compute_time_reading+idle_reading));
-
-    long int total_reading = compute_time_reading + non_compute_reading;
-    long int reading;
-    if(total_reading == 0) {
-        reading = 0;
-    } else {
-        reading = (compute_time_reading*10000) / total_reading; // Deliberate integer conversion. Precision with 0.01% is good enough
-    }
+    read_cpu_proc(&main_cpu_reading_after); // will set main_cpu_reading_after
 
     // main output to Stdout
-    printf("%ld%06ld %ld\n", now.tv_sec, now.tv_usec, reading);
+    // Every captured /proc/stat field is reported as its own line with the delta in ticks over the interval.
+    // No aggregation is done here. The utilization (and the share of every field) is calculated in the provider.py
+    printf("%ld%06ld %ld user\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.user_time, main_cpu_reading_before.user_time));
+    printf("%ld%06ld %ld nice\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.nice_time, main_cpu_reading_before.nice_time));
+    printf("%ld%06ld %ld system\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.system_time, main_cpu_reading_before.system_time));
+    printf("%ld%06ld %ld idle\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.idle_time, main_cpu_reading_before.idle_time));
+    printf("%ld%06ld %ld iowait\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.iowait_time, main_cpu_reading_before.iowait_time));
+    printf("%ld%06ld %ld irq\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.irq_time, main_cpu_reading_before.irq_time));
+    printf("%ld%06ld %ld softirq\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.softirq_time, main_cpu_reading_before.softirq_time));
 }
 
 int main(int argc, char **argv) {
