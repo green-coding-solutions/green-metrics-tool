@@ -147,27 +147,45 @@ def do_maintenance(force_os_update=False):
     else:
         print("history.log is still newer than 24 hours. Skipping OS updates in maintenance ...")
 
-    with subprocess.Popen(
-        maintenance_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, # put both in one stream
-        encoding='UTF-8',
-        errors='replace',
-    ) as ps:
-        try:
-            stdout, _ = ps.communicate()
-        except BaseException: # KeyboardInterrupt (systemd KillSignal=SIGINT) or ClientEnd (SIGTERM)
-            # maintenance.py runs as root, so systemd --user cannot signal it when the service is stopped and it would
-            # outlive the unit. The sudo process however keeps our real uid, so we may signal it and it relays SIGTERM to
-            # maintenance.py, which then aborts its current step. We must wait for that, because systemd SIGKILLs all
-            # remaining processes of the unit as soon as we exit, and a SIGKILLed sudo would orphan maintenance.py.
+    # maintenance.py runs as root, so systemd --user cannot signal it when the service is stopped and it would outlive
+    # the unit. The sudo process however keeps our real uid, so we may signal it and it relays SIGTERM to maintenance.py,
+    # which then aborts its current step. We must wait for that, because systemd SIGKILLs all remaining processes of
+    # the unit as soon as we exit, and a SIGKILLed sudo would orphan maintenance.py.
+    # Stop signals are therefore only recorded and forwarded here instead of raising. Raising would interrupt the read of
+    # the maintenance output and lose what was already consumed, incl. possibly the updated apt packages markers.
+    stop_signal = None
+    maintenance_process = None
+
+    def forward_stop_signal(signum, frame): # pylint: disable=unused-argument
+        nonlocal stop_signal
+        if stop_signal is None:
+            stop_signal = signum
             print('Stop requested. Aborting maintenance ...')
-            ps.send_signal(signal.SIGTERM)
+        if maintenance_process is not None:
+            maintenance_process.send_signal(signal.SIGTERM)
+
+    previous_handlers = {signum: signal.signal(signum, forward_stop_signal) for signum in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with subprocess.Popen(
+            maintenance_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, # put both in one stream
+            encoding='UTF-8',
+            errors='replace',
+        ) as ps:
+            maintenance_process = ps
+            if stop_signal is not None: # arrived while the process was being started
+                ps.send_signal(signal.SIGTERM)
             stdout, _ = ps.communicate()
-            # An OS package upgrade is never aborted halfway, so it may have completed in the meantime
-            if record_updated_apt_packages(stdout):
-                DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
-            raise
+    finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+
+    if stop_signal is not None:
+        # An OS package upgrade is never aborted halfway, so it may have completed in the meantime
+        if record_updated_apt_packages(stdout):
+            DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
+        raise ClientEnd(f"{signal.Signals(stop_signal).name} received during maintenance")
 
     if ps.returncode != 0:
         set_status('maintenance_error')

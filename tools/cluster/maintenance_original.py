@@ -34,7 +34,9 @@ def handle_stop_signal(signum, frame): # pylint: disable=unused-argument
 def run_command(command, timeout=None, env=None, interruptible=True, discard_stderr=False):
     # Each command runs in its own session so that on abort / timeout we can kill it with all its children as one process group
     global _defer_abort # pylint: disable=global-statement
-    _defer_abort = not interruptible
+    # Stop signals stay deferred until the child is started and we are inside the block that cleans it up. Otherwise a
+    # MaintenanceAbort raised while Popen is still constructing would skip the cleanup and leave the child running
+    _defer_abort = True
     try:
         with subprocess.Popen(
             command,
@@ -46,8 +48,12 @@ def run_command(command, timeout=None, env=None, interruptible=True, discard_std
             start_new_session=True,
         ) as ps:
             try:
+                if interruptible:
+                    _defer_abort = False
+                    check_deferred_abort() # a stop that arrived while the child was being started
                 stdout, _ = ps.communicate(timeout=timeout)
             except BaseException as exc: # timeout or MaintenanceAbort
+                _defer_abort = True # a stop arriving now must not skip the SIGKILL escalation below
                 os.killpg(ps.pid, signal.SIGTERM) # give the command the chance to clean up (e.g. apt partial lists)
                 try:
                     stdout, _ = ps.communicate(timeout=10)
@@ -144,6 +150,8 @@ def update_os_packages():
         print('<<<< END UPDATED APT PACKAGES >>>>')
     else:
         print('<<<< NO PACKAGES UPDATED - NO NEED TO RUN VALIDATION WORKLOAD >>>>')
+
+    check_deferred_abort() # honor a stop that arrived during the non-interruptible upgrade
 
 if __name__ == '__main__':
     signal.signal(signal.SIGTERM, handle_stop_signal)
