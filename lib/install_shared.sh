@@ -55,6 +55,11 @@ ask_cgroup_delegation=true
 setup_cgroup_delegation=false
 cgroup_delegation_reboot_echo_flag=false
 install_cluster_client_service=false
+allow_mixed_python_version=false
+# The host pip install fills this cache and the gunicorn docker build reads from it (see docker/Dockerfile-gunicorn).
+# This is the default pip cache location on Linux. On macOS pip defaults to ~/Library/Caches/pip, so we pass it
+# explicitly to the pip calls below to use the same location on all platforms.
+gmt_pip_cache_dir="${PIP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pip}"
 
 function print_message {
     echo ""
@@ -70,6 +75,31 @@ function generate_random_password() {
 function check_python_version() {
     if ! python3 -c "import sys; exit(1) if (sys.version_info.major, sys.version_info.minor) < (3, 12) else exit(0)"; then
         echo 'Python version is NOT greater than or equal to 3.12. GMT requires Python 3.12 at least. Please upgrade your Python version.'
+        exit 1
+    fi
+}
+
+# The gunicorn docker build reads the host pip cache. Compiled wheels are specific to the python version (e.g. cp315),
+# so this only works if the host python has the same major.minor version as the docker image.
+# Only checked when the containers are built (no -B), can be overridden with --allow-mixed-python-version
+function check_python_version_matches_docker() {
+    if [[ $build_docker_containers != true || $allow_mixed_python_version == true ]]; then
+        return
+    fi
+
+    local docker_python_version
+    docker_python_version=$(sed -n 's/^FROM python:\([0-9]*\.[0-9]*\).*/\1/p' docker/Dockerfile-gunicorn | head -n 1)
+    if [[ -z $docker_python_version ]]; then
+        echo 'Error: Could not determine the python version from the FROM line in docker/Dockerfile-gunicorn' >&2
+        exit 1
+    fi
+
+    local host_python_version
+    host_python_version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+    if [[ $host_python_version != "$docker_python_version" ]]; then
+        echo "Error: Your python3 is version ${host_python_version}, but the GMT docker containers use python ${docker_python_version}." >&2
+        echo "The docker build reuses the pip cache of the host, which only works if both versions match." >&2
+        echo "Please install python ${docker_python_version} or re-run the install with --allow-mixed-python-version to accept a slower docker build." >&2
         exit 1
     fi
 }
@@ -228,6 +258,9 @@ function prepare_config() {
     sed_inplace -e "s|PATH_TO_GREEN_METRICS_TOOL_REPO|$PWD|" docker/compose.yml
     sed_inplace -e "s|PLEASE_CHANGE_THIS|$db_pw|" docker/compose.yml
     sed_inplace -e "s|__TZ__|$tz|g" docker/compose.yml
+    # Must exist, otherwise docker compose build fails on the missing additional_contexts directory
+    mkdir -p "$gmt_pip_cache_dir"
+    sed_inplace -e "s|__GMT_PIP_CACHE_DIR__|$gmt_pip_cache_dir|" docker/compose.yml
 
     print_message "Updating config.yml with new password ..."
     copy_backup config.yml
@@ -390,7 +423,7 @@ function setup_python() {
 
     if [[ $install_python_packages == true ]] ; then
         print_message "Updating python requirements"
-        python3 -m pip install --timeout 100 --retries 10 --upgrade pip
+        python3 -m pip install --cache-dir "$gmt_pip_cache_dir" --timeout 100 --retries 10 --upgrade pip
         # A single call resolves and fetches everything at once instead of three times, and pip
         # also detects conflicting pins between the files instead of silently overwriting packages
         local requirement_files=(-r requirements.txt -r docker/requirements.txt)
@@ -401,7 +434,7 @@ function setup_python() {
         else
             print_message "Skipping ${xgboost_requirements} as the submodule is not checked out. The XGBoost metric provider will not work."
         fi
-        python3 -m pip install --timeout 100 --retries 10 "${requirement_files[@]}"
+        python3 -m pip install --cache-dir "$gmt_pip_cache_dir" --timeout 100 --retries 10 "${requirement_files[@]}"
     fi
 
 }
@@ -692,6 +725,10 @@ while [[ $# -gt 0 ]]; do
             skip_submodules=true
             shift
             ;;
+        --allow-mixed-python-version)
+            allow_mixed_python_version=true
+            shift
+            ;;
 
         -p)
             check_optarg 'p' "${2:-}"
@@ -841,6 +878,7 @@ while [[ $# -gt 0 ]]; do
             echo -e '  --elephant-url URL:\tSupply Elephant URL'
             echo -e '  --no-elephant:\t\tDo not configure Elephant'
             echo -e '  --skip-submodules:\tDo not check out git submodules'
+            echo -e '  --allow-mixed-python-version:\tAllow a host python version that differs from the one in the docker containers (slower docker build)'
 
             echo -e '  -p DB_PW:\t\t\tSupply DB password'
             echo -e '  -a API_URL:\t\tSupply API URL'
@@ -891,6 +929,8 @@ while [[ $# -gt 0 ]]; do
         ;;
     esac
 done
+
+check_python_version_matches_docker
 
 
 if [[ $enterprise == true ]] ; then

@@ -73,6 +73,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile-gunicorn
+      additional_contexts:
+        host_pip_cache: __GMT_PIP_CACHE_DIR__ # Host pip cache, only read by the build. See Dockerfile-gunicorn
     container_name: green-coding-gunicorn-container
     init: true
     depends_on:

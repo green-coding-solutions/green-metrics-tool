@@ -1,0 +1,71 @@
+name: Check Python version sync
+run-name: Scheduled - Python version sync check
+# The install script aborts if the host python has a different major.minor version than the gunicorn docker image
+# (see check_python_version_matches_docker in lib/install_shared.sh). Dependabot only bumps docker/Dockerfile-gunicorn,
+# so this checks that the python feature in .devcontainer/devcontainer.json was updated alongside.
+# The GitHub Actions pipeline reads the version from the Dockerfile itself and needs no check.
+on:
+  schedule:
+    - cron: '30 6 * * *'
+  workflow_dispatch:
+
+jobs:
+  check-python-version-sync:
+    if: github.repository_owner == 'green-coding-solutions'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - id: compare
+        name: Compare python versions
+        shell: python3 {0}
+        run: |
+          import os, re, sys
+
+          with open('docker/Dockerfile-gunicorn', encoding='utf-8') as f:
+              docker_match = re.search(r'^FROM python:(\d+\.\d+)', f.read(), re.MULTILINE)
+
+          # devcontainer.json is JSONC (comments allowed), so no json.load
+          with open('.devcontainer/devcontainer.json', encoding='utf-8') as f:
+              devcontainer_match = re.search(r'"ghcr\.io/devcontainers/features/python:\d+"\s*:\s*\{[^}]*?"version"\s*:\s*"([^"]+)"', f.read())
+
+          if not docker_match or not devcontainer_match:
+              message = f"Could not parse the python version. Dockerfile-gunicorn: {docker_match and docker_match.group(1)}, devcontainer.json: {devcontainer_match and devcontainer_match.group(1)}"
+          else:
+              docker_version = docker_match.group(1)
+              devcontainer_version = devcontainer_match.group(1)
+              if docker_version == devcontainer_version:
+                  print(f"Python versions are in sync: {docker_version}")
+                  sys.exit(0)
+              message = f"docker/Dockerfile-gunicorn uses python {docker_version}, but .devcontainer/devcontainer.json installs python {devcontainer_version}. The GitHub Codespace install will abort until the python feature version in devcontainer.json is updated to {docker_version}."
+
+          print(f"::error::{message}")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write(f"### Python version mismatch\n\n{message}\n")
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write(f"message={message}\n")
+          sys.exit(1)
+
+      # Opens an issue only once. While it is open, later runs only add a comment, so the issue is not duplicated daily
+      - name: Open or update issue
+        if: failure() && steps.compare.outputs.message != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MESSAGE: ${{ steps.compare.outputs.message }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title='Python version of Dockerfile-gunicorn and devcontainer.json out of sync'
+          body="${MESSAGE}"$'\n\n'"Detected by ${RUN_URL}"
+          issue_number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${title}\" in:title" --json number,title \
+            --jq "map(select(.title == \"${title}\")) | first | .number // empty")
+          if [[ -n $issue_number ]]; then
+            gh issue comment "$issue_number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
