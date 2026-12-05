@@ -55,6 +55,11 @@ ask_cgroup_delegation=true
 setup_cgroup_delegation=false
 cgroup_delegation_reboot_echo_flag=false
 install_cluster_client_service=false
+allow_mixed_python_version=false
+# The host pip install fills this cache and the gunicorn docker build reads from it (see docker/Dockerfile-gunicorn).
+# This is the default pip cache location on Linux. On macOS pip defaults to ~/Library/Caches/pip, so we pass it
+# explicitly to the pip calls below to use the same location on all platforms.
+gmt_pip_cache_dir="${PIP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pip}"
 
 function print_message {
     echo ""
@@ -70,6 +75,31 @@ function generate_random_password() {
 function check_python_version() {
     if ! python3 -c "import sys; exit(1) if (sys.version_info.major, sys.version_info.minor) < (3, 12) else exit(0)"; then
         echo 'Python version is NOT greater than or equal to 3.12. GMT requires Python 3.12 at least. Please upgrade your Python version.'
+        exit 1
+    fi
+}
+
+# The gunicorn docker build reads the host pip cache. Compiled wheels are specific to the python version (e.g. cp315),
+# so this only works if the host python has the same major.minor version as the docker image.
+# Only checked when the containers are built (no -B), can be overridden with --allow-mixed-python-version
+function check_python_version_matches_docker() {
+    if [[ $build_docker_containers != true || $allow_mixed_python_version == true ]]; then
+        return
+    fi
+
+    local docker_python_version
+    docker_python_version=$(sed -n 's/^FROM python:\([0-9]*\.[0-9]*\).*/\1/p' docker/Dockerfile-gunicorn | head -n 1)
+    if [[ -z $docker_python_version ]]; then
+        echo 'Error: Could not determine the python version from the FROM line in docker/Dockerfile-gunicorn' >&2
+        exit 1
+    fi
+
+    local host_python_version
+    host_python_version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+    if [[ $host_python_version != "$docker_python_version" ]]; then
+        echo "Error: Your python3 is version ${host_python_version}, but the GMT docker containers use python ${docker_python_version}." >&2
+        echo "The docker build reuses the pip cache of the host, which only works if both versions match." >&2
+        echo "Please install python ${docker_python_version} or re-run the install with --allow-mixed-python-version to accept a slower docker build." >&2
         exit 1
     fi
 }
@@ -228,6 +258,9 @@ function prepare_config() {
     sed_inplace -e "s|PATH_TO_GREEN_METRICS_TOOL_REPO|$PWD|" docker/compose.yml
     sed_inplace -e "s|PLEASE_CHANGE_THIS|$db_pw|" docker/compose.yml
     sed_inplace -e "s|__TZ__|$tz|g" docker/compose.yml
+    # Must exist, otherwise docker compose build fails on the missing additional_contexts directory
+    mkdir -p "$gmt_pip_cache_dir"
+    sed_inplace -e "s|__GMT_PIP_CACHE_DIR__|$gmt_pip_cache_dir|" docker/compose.yml
 
     print_message "Updating config.yml with new password ..."
     copy_backup config.yml
@@ -370,8 +403,6 @@ function setup_python() {
     # using chown with UID:GID as names could be remapped and 0 is safe and also cross-platform (wheel in macos)
     sudo chown 0:0 "${gmt_root_bin_dir}/hardware_info_root.py"
     sudo chmod 755 "${gmt_root_bin_dir}/hardware_info_root.py"
-    # delete old unsafe file from GMT v2.5
-    sudo rm -f "${PWD}/lib/hardware_info_root.py"
 
     # It must only use python root installed packages and no venv packages
     # furthermore it may only use an absolute path
@@ -380,8 +411,6 @@ function setup_python() {
     # RAPL energy filtering check (IA32_MISC_PACKAGE_CTLS) for the RAPL MSR providers. Fixed arguments only
     echo "${USER} ALL=(ALL) NOPASSWD:/usr/sbin/rdmsr -a -d 0xbc" | sudo tee -a /etc/sudoers.d/green-coding-hardware-info
     sudo chmod 400 /etc/sudoers.d/green-coding-hardware-info
-    # remove old file name
-    sudo rm -f /etc/sudoers.d/green_coding_hardware_info
 
     print_message "Making system_checks_root.py to be owned by root"
     sudo cp -f "${PWD}/lib/system_checks_root.py" "${gmt_root_bin_dir}/system_checks_root.py"
@@ -394,10 +423,18 @@ function setup_python() {
 
     if [[ $install_python_packages == true ]] ; then
         print_message "Updating python requirements"
-        python3 -m pip install --timeout 100 --retries 10 --upgrade pip
-        python3 -m pip install --timeout 100 --retries 10 -r requirements.txt
-        python3 -m pip install --timeout 100 --retries 10 -r docker/requirements.txt
-        python3 -m pip install --timeout 100 --retries 10 -r metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt
+        python3 -m pip install --cache-dir "$gmt_pip_cache_dir" --timeout 100 --retries 10 --upgrade pip
+        # A single call resolves and fetches everything at once instead of three times, and pip
+        # also detects conflicting pins between the files instead of silently overwriting packages
+        local requirement_files=(-r requirements.txt -r docker/requirements.txt)
+        # Lives in a git submodule, which is not checked out with --skip-submodules or without the ScenarioRunner
+        local xgboost_requirements='metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt'
+        if [[ -f "$xgboost_requirements" ]]; then
+            requirement_files+=(-r "$xgboost_requirements")
+        else
+            print_message "Skipping ${xgboost_requirements} as the submodule is not checked out. The XGBoost metric provider will not work."
+        fi
+        python3 -m pip install --cache-dir "$gmt_pip_cache_dir" --timeout 100 --retries 10 "${requirement_files[@]}"
     fi
 
 }
@@ -412,10 +449,10 @@ function checkout_submodules() {
 
     # these are small repos, so an overall timeout (rather than just a connect timeout) is fine here
     if [[ $(uname) != "Darwin" ]]; then
-        timeout 120 git submodule update --init lib/sgx-software-enable
+        timeout 120 git submodule update --init --depth 1 lib/sgx-software-enable
     fi
 
-    timeout 120 git submodule update --init --recursive metric_providers/psu/energy/ac/xgboost/machine/model
+    timeout 120 git submodule update --init --recursive --depth 1 metric_providers/psu/energy/ac/xgboost/machine/model
 
     if [[ $enterprise == true ]] ; then
         if [[ ! -d "ee" ]]; then
@@ -447,9 +484,10 @@ function build_binaries() {
     local metrics_subdir="metric_providers"
     local parent_dir="./$metrics_subdir"
     local make_file="Makefile"
-    find "$parent_dir" -type d |
+    local subdirs=()
+    local subdir make_path
     while IFS= read -r subdir; do
-        local make_path="$subdir/$make_file"
+        make_path="$subdir/$make_file"
         if [[ -f "$make_path" ]]; then
             if [[ $(uname) == "Darwin" ]] && [[ ! "$make_path" == *"/mach/"* ]]; then
                 continue
@@ -464,20 +502,86 @@ function build_binaries() {
                 continue
             fi
             echo "Installing $subdir/metric-provider-binary ..."
-            rm -f $subdir/metric-provider-binary 2> /dev/null
-            make -B -C $subdir
+            rm -f "$subdir/metric-provider-binary" 2> /dev/null
+            subdirs+=("$subdir")
         fi
-    done
+    done < <(find "$parent_dir" -type d)
+
+    # Every provider is a single independent gcc call that only reads the prebuilt lib/c objects,
+    # so we build them in parallel. xargs exits non-zero if any make fails, which aborts the install via set -e.
+    # The "Entering directory" lines of make -C tell which provider an error belongs to.
+    # No -B here: the binary was deleted above, so it is always rebuilt anyway, and lib/c was just force rebuilt.
+    # -B would make every provider recompile the shared lib/c objects, and in parallel they would overwrite each other.
+    if [[ ${#subdirs[@]} -gt 0 ]]; then
+        printf '%s\0' "${subdirs[@]}" | xargs -0 -n 1 -P "$(cpu_count)" make -C
+    fi
 }
 
-function build_containers() {
+# Number of online CPUs. Works on Linux and macOS
+function cpu_count() {
+    getconf _NPROCESSORS_ONLN 2> /dev/null || echo 2
+}
 
-    if [[ $build_docker_containers == true ]] ; then
-        print_message "Building / Updating docker containers"
-        docker compose -f docker/compose.yml down
-        docker compose -f docker/compose.yml build
-        docker compose -f docker/compose.yml pull
+build_containers_pid=''
+build_containers_log=''
+
+function build_containers() {
+    docker compose -f docker/compose.yml build
+    docker compose -f docker/compose.yml pull
+    # Stopping only after build and pull keeps the downtime of an already running stack minimal
+    docker compose -f docker/compose.yml down
+}
+
+# Building the containers is the slowest part of the install, but nothing else depends on it.
+# So we run it in the background while python packages, OS packages and binaries are installed.
+# The output goes to a log file, so it neither clutters the console nor buries sudo password prompts.
+# Must be called after prepare_config, as that writes docker/compose.yml and the nginx configs.
+function start_build_containers() {
+    if [[ $build_docker_containers != true ]] ; then
+        return
     fi
+    build_containers_log=$(mktemp -t gmt-docker-build.XXXXXX)
+    print_message "Building / Updating docker containers in the background. Log: ${build_containers_log}"
+    # set -m starts the job in its own process group (PGID = PID). So Ctrl+C in the terminal does not hit the docker CLI
+    # directly, and stop_build_containers can terminate the whole tree (docker CLI and compose plugin) at once.
+    # stdin from /dev/null, as a process outside of the terminal's foreground group would be stopped when reading from it
+    set -m
+    build_containers < /dev/null > "$build_containers_log" 2>&1 &
+    build_containers_pid=$!
+    set +m
+    trap stop_build_containers EXIT
+    trap 'stop_build_containers; exit 129' HUP
+    trap 'stop_build_containers; exit 130' INT
+    trap 'stop_build_containers; exit 143' TERM
+}
+
+# Must be called before finalize. Exits the install if the build failed
+function wait_for_build_containers() {
+    if [[ -z $build_containers_pid ]] ; then
+        return
+    fi
+    print_message "Waiting for docker containers build to finish ..."
+    local pid=$build_containers_pid
+    build_containers_pid='' # so the traps do not try to stop it anymore
+    if ! wait "$pid"; then
+        cat "$build_containers_log" >&2
+        print_message "Building / Updating docker containers failed. See output above or ${build_containers_log}" >&2
+        exit 1
+    fi
+    rm -f "$build_containers_log"
+    print_message "Docker containers built"
+}
+
+# EXIT / HUP / INT / TERM trap: if the install aborts while the build still runs, do not leave an orphaned docker build
+# behind. Otherwise it would continue with pull and down and stop an already running GMT stack after the install was aborted.
+# SIGTERM to the docker CLI also makes the docker daemon cancel the build.
+function stop_build_containers() {
+    if [[ -n $build_containers_pid ]] && kill -0 "$build_containers_pid" 2> /dev/null; then
+        kill -TERM -- "-${build_containers_pid}" 2> /dev/null || true # negative PID: the whole process group
+        wait "$build_containers_pid" 2> /dev/null || true
+        echo "Install aborted: stopped background docker build. Log: ${build_containers_log}" >&2
+    fi
+    build_containers_pid=''
 }
 
 function finalize() {
@@ -619,6 +723,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-submodules)
             skip_submodules=true
+            shift
+            ;;
+        --allow-mixed-python-version)
+            allow_mixed_python_version=true
             shift
             ;;
 
@@ -770,6 +878,7 @@ while [[ $# -gt 0 ]]; do
             echo -e '  --elephant-url URL:\tSupply Elephant URL'
             echo -e '  --no-elephant:\t\tDo not configure Elephant'
             echo -e '  --skip-submodules:\tDo not check out git submodules'
+            echo -e '  --allow-mixed-python-version:\tAllow a host python version that differs from the one in the docker containers (slower docker build)'
 
             echo -e '  -p DB_PW:\t\t\tSupply DB password'
             echo -e '  -a API_URL:\t\tSupply API URL'
@@ -820,6 +929,8 @@ while [[ $# -gt 0 ]]; do
         ;;
     esac
 done
+
+check_python_version_matches_docker
 
 
 if [[ $enterprise == true ]] ; then
