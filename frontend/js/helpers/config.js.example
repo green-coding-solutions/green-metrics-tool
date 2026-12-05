@@ -592,6 +592,11 @@ METRIC_MAPPINGS = {
         "source": "procfs",
         "explanation": "CPU Utilization of total system"
     },
+    "cpu_stats_procfs_system": {
+        "clean_name": "CPU time share",
+        "source": "procfs",
+        "explanation": "Share of the total CPU time per /proc/stat field (user, nice, system, idle, iowait, irq, softirq)"
+    },
     "cpu_utilization_mach_system": {
         "clean_name": "CPU %",
         "source": "mach",
