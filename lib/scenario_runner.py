@@ -2711,10 +2711,12 @@ class ScenarioRunner:
             if isinstance(df, list):
                 for i, dfi in enumerate(df):
                     metric_importer.import_measurements(dfi, metric_provider._sub_metrics_name[i], self._run_id)
+                imported_count = sum(len(dfi) for dfi in df)
             else:
                 metric_importer.import_measurements(df, metric_provider._metric_name, self._run_id)
+                imported_count = len(df)
 
-            print('Imported', TerminalColors.HEADER, len(df), TerminalColors.ENDC, 'metrics from ', metric_provider.__class__.__name__)
+            print('Imported', TerminalColors.HEADER, imported_count, TerminalColors.ENDC, 'metrics from ', metric_provider.__class__.__name__)
 
         self.__metric_providers.clear()
         if errors:

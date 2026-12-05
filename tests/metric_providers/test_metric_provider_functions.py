@@ -271,13 +271,13 @@ def test_cpu_utilization_procfs_system():
     assert df_utilization.metric.unique() == ['cpu_utilization_procfs_system']
     assert df_utilization.detail_name.unique() == ['[SYSTEM]']
     assert df_utilization.unit.unique() == ['Ratio']
-    assert len(df_utilization) == 199 # last line of log is always dropped as it might be broken. Thus the last sample is incomplete and dropped
-    assert math.isclose(df_utilization.value.mean(), 1109.3417, abs_tol=1e-3)
+    assert len(df_utilization) == 200
+    assert math.isclose(df_utilization.value.mean(), 1107.0, abs_tol=1e-3)
 
     assert df_stats.metric.unique() == ['cpu_stats_procfs_system']
     assert df_stats.unit.unique() == ['Ratio']
     assert sorted(df_stats.detail_name.unique()) == sorted(['user', 'nice', 'system', 'idle', 'iowait', 'irq', 'softirq'])
-    assert (df_stats.groupby('detail_name').size() == 199).all()
+    assert (df_stats.groupby('detail_name').size() == 200).all()
 
     per_time = df_stats.pivot(index='time', columns='detail_name', values='value')
     # fixture has exactly 10000 ticks per sample, so no rounding happens
@@ -314,7 +314,7 @@ def _utilization_reference_log(tmp_path):
     df = pandas.DataFrame([line.split(' ') for line in lines], columns=['time', 'value', 'detail_name']).astype({'time': int, 'value': int})
     utilization = calculate_cpu_utilization(df)
     reference = tmp_path / 'cpu_utilization_reference.log'
-    reference.write_text(''.join(f"{row.time} {row.value}\n" for row in utilization.itertuples()) + '0 0\n', encoding='utf-8') # last line is always dropped
+    reference.write_text(''.join(f"{row.time} {row.value}\n" for row in utilization.itertuples()), encoding='utf-8')
     return reference
 
 def test_cloud_energy_procfs(tmp_path):
@@ -329,7 +329,7 @@ def test_cloud_energy_procfs(tmp_path):
 
     assert df.metric.unique() == ['psu_energy_ac_xgboost_machine']
     assert df.detail_name.unique() == ['[MACHINE]']
-    assert len(df) == 198 # 199 complete samples and first value is dropped due to diff
+    assert len(df) == 199 # first value is dropped due to diff
     assert df[['time', 'value']].equals(df_ref[['time', 'value']])
 
 def test_sdia_procfs(tmp_path):
@@ -341,7 +341,7 @@ def test_sdia_procfs(tmp_path):
     df_ref = obj_ref.read_metrics()
 
     assert df.metric.unique() == ['psu_energy_ac_sdia_machine']
-    assert len(df) == 198 # 199 complete samples and first value is dropped due to diff
+    assert len(df) == 199 # first value is dropped due to diff
     assert df[['time', 'value']].equals(df_ref[['time', 'value']])
 
 def test_cgroup_system():
