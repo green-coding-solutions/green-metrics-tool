@@ -1,0 +1,342 @@
+import platform
+import shutil
+import subprocess
+from collections import namedtuple
+from pathlib import Path
+from types import SimpleNamespace
+
+from lib import system_checks
+
+Partition = namedtuple('Partition', ['device', 'mountpoint', 'fstype', 'opts'])
+
+def _patch(monkeypatch, tmp_root, partitions):
+    # get_filesystem_type() resolves the path. On macOS /var and /tmp are symlinks to /private/..., so the mountpoints must be resolved too
+    partitions = [partition._replace(mountpoint=str(Path(partition.mountpoint).resolve())) for partition in partitions]
+    monkeypatch.setattr(system_checks.host_platform, 'is_windows', lambda: False)
+    monkeypatch.setattr(system_checks.host_platform, 'get_repo_tmp_root', lambda: Path(tmp_root))
+    monkeypatch.setattr(system_checks.psutil, 'disk_partitions', lambda all=False: partitions) # pylint: disable=redefined-builtin
+
+def test_repo_tmp_folder_on_tmpfs_fails(monkeypatch):
+    _patch(monkeypatch, '/var/tmp', [
+        Partition('/dev/sda1', '/', 'ext4', 'rw'),
+        Partition('tmpfs', '/var/tmp', 'tmpfs', 'rw'),
+    ])
+    assert system_checks.check_repo_tmp_folder_not_tmpfs() == '/var/tmp is on tmpfs'
+
+def test_repo_tmp_folder_on_disk_passes(monkeypatch):
+    # /tmp is a tmpfs, which is fine. Only /var/tmp matters
+    _patch(monkeypatch, '/var/tmp', [
+        Partition('/dev/sda1', '/', 'ext4', 'rw'),
+        Partition('tmpfs', '/tmp', 'tmpfs', 'rw'),
+    ])
+    assert system_checks.check_repo_tmp_folder_not_tmpfs() is True
+
+def test_repo_tmp_folder_uses_most_specific_mount(monkeypatch):
+    # A disk mounted inside a tmpfs must win over the tmpfs it is mounted in
+    _patch(monkeypatch, '/tmp/disk/gmt', [
+        Partition('/dev/sda1', '/', 'ext4', 'rw'),
+        Partition('tmpfs', '/tmp', 'tmpfs', 'rw'),
+        Partition('/dev/sdb1', '/tmp/disk', 'xfs', 'rw'),
+    ])
+    assert system_checks.check_repo_tmp_folder_not_tmpfs() is True
+
+def test_repo_tmp_folder_prefix_is_not_a_mount_match(monkeypatch):
+    # /tmpfoo is not inside /tmp although the string starts with it
+    _patch(monkeypatch, '/tmpfoo', [
+        Partition('/dev/sda1', '/', 'ext4', 'rw'),
+        Partition('tmpfs', '/tmp', 'tmpfs', 'rw'),
+    ])
+    assert system_checks.check_repo_tmp_folder_not_tmpfs() is True
+
+def _patch_taint(monkeypatch, taint):
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, '_read_kernel_taint', lambda: taint)
+
+def test_kernel_tainted_ignores_module_flags(monkeypatch):
+    # P + O + E (e.g. NVIDIA driver) = 1 + 4096 + 8192
+    _patch_taint(monkeypatch, 12289)
+    assert system_checks.check_kernel_tainted() is True
+
+def test_kernel_tainted_ignores_boot_static_flags(monkeypatch):
+    # P/O/E modules + C (staging, 1024) + I (firmware workaround, 2048) + X (distro, 65536) + T (randstruct, 131072) + unknown bit 25
+    _patch_taint(monkeypatch, 12289 + 1024 + 2048 + 65536 + 131072 + (1 << 25))
+    assert system_checks.check_kernel_tainted() is True
+
+def test_kernel_tainted_reports_live_patch_and_kunit(monkeypatch):
+    # K (live patch, 32768) and N (KUnit, 262144) on top of the module flags
+    _patch_taint(monkeypatch, 12289 + 32768 + 262144)
+    assert system_checks.check_kernel_tainted() == 'tainted=294912, flags=KN'
+
+def test_kernel_tainted_reports_only_relevant_flags(monkeypatch):
+    # I (firmware workaround) is dropped, W (512) and L (16384) are reported
+    _patch_taint(monkeypatch, 2048 + 512 + 16384)
+    assert system_checks.check_kernel_tainted() == 'tainted=16896, flags=WL'
+
+def test_kernel_tainted_reports_msr_write(monkeypatch):
+    # S (bit 2) on top of the module flags
+    _patch_taint(monkeypatch, 12289 + 4)
+    assert system_checks.check_kernel_tainted() == 'tainted=4, flags=S'
+
+def test_kernel_tainted_unreadable_is_skipped(monkeypatch):
+    _patch_taint(monkeypatch, None)
+    assert system_checks.check_kernel_tainted() is None
+
+def test_kernel_taint_unknown_bit_is_formatted():
+    assert system_checks._format_kernel_taint((1 << 25) | 4) == 'tainted=33554436, flags=S[bit 25]' # pylint: disable=protected-access
+
+def test_system_check_end_reports_kernel_taint(monkeypatch):
+    _patch_taint(monkeypatch, 4)
+    monkeypatch.setattr(system_checks, 'end_checks', tuple(c for c in system_checks.end_checks if c[0] is system_checks.check_kernel_tainted))
+
+    warnings = system_checks.system_check(mode='end')
+    assert len(warnings) == 1
+    assert warnings[0].endswith('(Value: tainted=4, flags=S)')
+
+def _patch_snap(monkeypatch, returncode, output, installed=True):
+    # Replace the module references inside system_checks only, instead of patching attributes on the shared
+    # subprocess / shutil / platform modules. Those patches would be process wide and the conftest autouse fixture
+    # shares this monkeypatch, so they would still be active when Tests.reset_db() runs psql in teardown
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'shutil', SimpleNamespace(**{**vars(shutil), 'which': lambda _: '/usr/bin/snap' if installed else None}))
+    monkeypatch.setattr(system_checks, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': lambda *_, **__: subprocess.CompletedProcess([], returncode, stdout=output)}))
+
+def test_snap_not_installed_passes(monkeypatch):
+    _patch_snap(monkeypatch, 0, '', installed=False)
+    assert system_checks.check_snap_refresh_held() is True
+
+def test_snap_refresh_held_forever_passes(monkeypatch):
+    _patch_snap(monkeypatch, 0, 'forever\n')
+    assert system_checks.check_snap_refresh_held() is True
+
+def test_snap_refresh_hold_unset_warns(monkeypatch):
+    _patch_snap(monkeypatch, 1, 'error: snap "core" has no "refresh.hold" configuration option\n')
+    assert system_checks.check_snap_refresh_held() == 'refresh.hold=unset'
+
+def test_snap_refresh_hold_temporary_warns(monkeypatch):
+    _patch_snap(monkeypatch, 0, '2026-12-31T00:00:00Z\n')
+    assert system_checks.check_snap_refresh_held() == 'refresh.hold=2026-12-31T00:00:00Z'
+
+def test_snapd_not_running_passes(monkeypatch):
+    _patch_snap(monkeypatch, 1, 'error: cannot communicate with server: Get "http://localhost/v2/snaps/system/conf": dial unix /run/snapd.socket: connect: no such file or directory\n')
+    assert system_checks.check_snap_refresh_held() is True
+
+def test_snap_unknown_error_is_skipped(monkeypatch):
+    _patch_snap(monkeypatch, 1, 'error: something unexpected\n')
+    assert system_checks.check_snap_refresh_held() is None
+
+PROC_INTERRUPTS_CLEAN = """            CPU0       CPU1
+   0:         36          0   IO-APIC   2-edge      timer
+ NMI:          0          0   Non-maskable interrupts
+ LOC:     123456     654321   Local timer interrupts
+ IWI:         17          4   IRQ work interrupts
+ TRM:          0          0   Thermal event interrupts
+ MCP:         12         12   Machine check polls
+ ERR:          0
+ MIS:          0
+"""
+
+def _patch_interrupts(monkeypatch, tmp_path, content):
+    path = tmp_path / 'interrupts'
+    path.write_text(content, encoding='utf-8')
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'PROC_INTERRUPTS_PATH', str(path))
+
+def test_read_interrupt_counts_sums_cpus_and_single_column_rows(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN.replace(' MIS:          0', ' MIS:          3'))
+    counts = system_checks._read_interrupt_counts() # pylint: disable=protected-access
+    assert counts['LOC'] == 777777
+    assert counts['TRM'] == 0
+    assert counts['0'] == 36
+    assert counts['MIS'] == 3
+
+def test_noise_interrupts_clean_passes(monkeypatch, tmp_path):
+    # LOC, IWI and MCP fire routinely and must not trigger the check
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN)
+    assert system_checks.check_noise_interrupts() is True
+
+def test_noise_interrupts_missing_rows_count_as_zero(monkeypatch, tmp_path):
+    # Newer kernels hide rows that never fired (e.g. MCE, SPU) or do not apply (DFR on Intel)
+    _patch_interrupts(monkeypatch, tmp_path, '            CPU0\n LOC:     100   Local timer interrupts\n')
+    assert system_checks.check_noise_interrupts() is True
+
+def test_noise_interrupts_fired_warns_with_values(monkeypatch, tmp_path):
+    content = PROC_INTERRUPTS_CLEAN.replace(' TRM:          0          0', ' TRM:          2          5') + ' MCE:          0          1   Machine check exceptions\n'
+    _patch_interrupts(monkeypatch, tmp_path, content)
+    assert system_checks.check_noise_interrupts() == 'TRM=7, MCE=1'
+
+def test_noise_interrupts_err_below_tolerance_passes(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN.replace(' ERR:          0', ' ERR:          9'))
+    assert system_checks.check_noise_interrupts() is True
+
+def test_noise_interrupts_err_above_tolerance_warns(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN.replace(' ERR:          0', ' ERR:         10'))
+    assert system_checks.check_noise_interrupts() == 'ERR=10 (max 9)'
+
+def test_noise_interrupts_spu_below_tolerance_passes(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN + ' SPU:          4          5   Spurious interrupts\n')
+    assert system_checks.check_noise_interrupts() is True
+
+def test_noise_interrupts_new_rows_warn(monkeypatch, tmp_path):
+    # ARM64 spells the error row 'Err', which must be matched in addition to the x86 'ERR'
+    content = PROC_INTERRUPTS_CLEAN + ' RTR:          6          4   APIC ICR read retries\nErr:          2\n'
+    _patch_interrupts(monkeypatch, tmp_path, content)
+    assert system_checks.check_noise_interrupts() == 'Err=2, RTR=10 (max 9)'
+
+def test_noise_interrupts_rtr_below_tolerance_passes(monkeypatch, tmp_path):
+    _patch_interrupts(monkeypatch, tmp_path, PROC_INTERRUPTS_CLEAN + ' RTR:          3          0   APIC ICR read retries\n')
+    assert system_checks.check_noise_interrupts() is True
+
+def _write_edac_counters(tmp_path, controllers):
+    for name, counters in controllers.items():
+        mc_dir = tmp_path / name
+        mc_dir.mkdir(parents=True)
+        for counter_name, value in counters.items():
+            (mc_dir / counter_name).write_text(f"{value}\n", encoding='utf-8')
+
+def _patch_edac_sysfs(monkeypatch, tmp_path):
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'EDAC_MC_SYSFS_PATH', str(tmp_path))
+
+def test_edac_missing_is_skipped(monkeypatch, tmp_path):
+    # No EDAC driver loaded (no ECC RAM, VM, consumer board) -> nothing to check
+    _patch_edac_sysfs(monkeypatch, tmp_path / 'does_not_exist')
+    assert system_checks.check_edac_errors() is None
+
+def test_edac_clean_passes(monkeypatch, tmp_path):
+    _write_edac_counters(tmp_path, {'mc0': {'ue_count': 0, 'ce_count': 0}, 'mc1': {'ue_count': 0, 'ce_count': 0}})
+    _patch_edac_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_edac_errors() is True
+
+def test_edac_errors_warn_with_values(monkeypatch, tmp_path):
+    _write_edac_counters(tmp_path, {'mc0': {'ue_count': 0, 'ce_count': 3}, 'mc1': {'ue_count': 1, 'ce_count': 0}})
+    _patch_edac_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_edac_errors() == 'mc0/ce_count=3, mc1/ue_count=1'
+
+def test_edac_unreadable_warns(monkeypatch, tmp_path):
+    _write_edac_counters(tmp_path, {'mc0': {'ue_count': 'garbage'}})
+    _patch_edac_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_edac_errors() == f"EDAC counters not readable in {tmp_path}"
+
+def _write_throttle_counters(tmp_path, counter_name, values):
+    for cpu, value in enumerate(values):
+        counter_dir = tmp_path / f"cpu{cpu}" / 'thermal_throttle'
+        counter_dir.mkdir(parents=True)
+        (counter_dir / counter_name).write_text(f"{value}\n", encoding='utf-8')
+
+def _patch_cpu_sysfs(monkeypatch, tmp_path):
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'CPU_SYSFS_PATH', str(tmp_path))
+
+def test_package_throttle_count_zero_passes(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_throttle_count', [0, 0])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() is True
+
+def test_package_throttle_count_non_zero_warns(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_throttle_count', [0, 3, 1])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() == 'package_throttle_count non-zero on 2/3 CPUs (max=3)'
+
+def test_package_power_limit_count_missing_warns(monkeypatch, tmp_path):
+    # Without int_pln_enable the kernel does not create package_power_limit_count
+    _write_throttle_counters(tmp_path, 'package_throttle_count', [0, 0])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_power_limit_count() == 'package_power_limit_count not present'
+
+def test_package_power_limit_count_non_zero_warns(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_power_limit_count', [4, 4])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_power_limit_count() == 'package_power_limit_count non-zero on 2/2 CPUs (max=4)'
+
+def test_interrupt_and_throttle_checks_not_implemented_on_macos(monkeypatch):
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Darwin')
+    assert system_checks.check_noise_interrupts() == system_checks.NOT_IMPLEMENTED
+    assert system_checks.check_edac_errors() == system_checks.NOT_IMPLEMENTED
+    assert system_checks.check_package_throttle_count() == system_checks.NOT_IMPLEMENTED
+    assert system_checks.check_package_power_limit_count() == system_checks.NOT_IMPLEMENTED
+
+def test_noise_interrupts_unreadable_warns(monkeypatch, tmp_path):
+    # An unreadable file must not be reported as OK (None would be printed as OK by system_check())
+    monkeypatch.setattr(system_checks.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(system_checks, 'PROC_INTERRUPTS_PATH', str(tmp_path / 'missing'))
+    assert system_checks.check_noise_interrupts() == f"{tmp_path / 'missing'} not readable (FileNotFoundError)"
+
+def test_package_throttle_count_no_successful_read_warns(monkeypatch, tmp_path):
+    # Files exist but none can be parsed - must not be reported as OK
+    _write_throttle_counters(tmp_path, 'package_throttle_count', ['garbage', ''])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() == 'package_throttle_count not readable on any CPU'
+
+def test_package_throttle_count_partial_read_still_checks_rest(monkeypatch, tmp_path):
+    _write_throttle_counters(tmp_path, 'package_throttle_count', ['garbage', 0])
+    _patch_cpu_sysfs(monkeypatch, tmp_path)
+    assert system_checks.check_package_throttle_count() is True
+
+def _patch_display(monkeypatch, display_config, xdpyinfo_result=None, installed=True):
+    # xdpyinfo_result is (returncode, stdout, stderr)
+    calls = []
+    def fake_run(*_, env=None, **__):
+        calls.append(env)
+        returncode, stdout, stderr = xdpyinfo_result
+        return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'shutil', SimpleNamespace(**{**vars(shutil), 'which': lambda _: '/usr/bin/xdpyinfo' if installed else None}))
+    monkeypatch.setattr(system_checks, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'display': display_config}}))
+    return calls
+
+def _xdpyinfo(default_screen, screens):
+    # Shortened xdpyinfo output. screens is a list of resolutions, index = screen number
+    output = f"name of display:    :0.{default_screen}\nversion number:    11.0\ndefault screen number:    {default_screen}\nnumber of screens:    {len(screens)}\n"
+    for number, resolution in enumerate(screens):
+        output += f"\nscreen #{number}:\n  dimensions:    {resolution} pixels (270x203 millimeters)\n  resolution:    96x96 dots per inch\n  depth of root window:    24 planes\n"
+    return output
+
+def test_display_not_configured(monkeypatch):
+    _patch_display(monkeypatch, None)
+    assert system_checks.check_display() == system_checks.NOT_CONFIGURED
+
+def test_display_matches_passes(monkeypatch):
+    calls = _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() is True
+    assert calls[0]['DISPLAY'] == ':0.0'
+
+def test_display_without_screen_number_expects_screen_0(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() is True
+
+def test_display_multiple_screens_passes(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.1', 'screens': {0: '1024x768', '1': '1920x1080'}}, (0, _xdpyinfo(1, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() is True
+
+def test_display_wrong_default_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.1', 'screens': {0: '1024x768', 1: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() == 'default screen=0 (expected 1)'
+
+def test_display_changed_resolution_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() == 'screen 0=1024x768 (expected 1920x1080)'
+
+def test_display_missing_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768', 1: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() == 'screen 1 missing'
+
+def test_display_unknown_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() == 'unknown screen 1=1920x1080'
+
+def test_display_not_available_fails(monkeypatch):
+    # e.g. automatic login failed after reboot and only the display manager login screen owns the X server
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (1, '', 'xdpyinfo:  unable to open display ":0.0".'))
+    assert system_checks.check_display() == ':0.0 not available (xdpyinfo:  unable to open display ":0.0".)'
+
+def test_display_invalid_name_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': '0', 'screens': {0: '1024x768'}})
+    assert system_checks.check_display() == "invalid machine.display.name '0' (expected e.g. ':0.0')"
+
+def test_display_xdpyinfo_missing_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, installed=False)
+    assert system_checks.check_display() == 'xdpyinfo not installed (package x11-utils)'
+
+def test_display_check_runs_at_end():
+    assert system_checks.check_display in [check[0] for check in system_checks.end_checks]

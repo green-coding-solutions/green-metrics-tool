@@ -159,6 +159,12 @@ static long long read_msr(int fd, unsigned int which) {
 #define CPU_ATOM_GEMINI_LAKE    122
 #define CPU_ATOM_DENVERTON    95
 #define CPU_TIGER_LAKE        140
+#define CPU_ICELAKE_X        106
+#define CPU_ICELAKE_D        108
+#define CPU_SAPPHIRERAPIDS_X    143
+#define CPU_EMERALDRAPIDS_X    207
+#define CPU_GRANITERAPIDS_X    173
+#define CPU_GRANITERAPIDS_D    174
 
 #define CPU_AMD_FAM17H        0xc000
 
@@ -176,7 +182,7 @@ static int detect_cpu(void) {
     FILE *fff;
 
     int vendor = -1;
-    int family,model = -1;
+    int family = -1, model = -1;
     int match_result = 0;
     char buffer[BUFSIZ],*result;
     char vendor_string[1024];
@@ -234,7 +240,7 @@ static int detect_cpu(void) {
         msr_pkg_energy_status=MSR_AMD_PKG_ENERGY_STATUS;
         msr_pp0_energy_status=MSR_AMD_PP0_ENERGY_STATUS;
 
-        if (family!=23 && family!=25) {
+        if (family!=23 && family!=25 && family!=26) { // Zen / Zen 2 (17h), Zen 3 / Zen 4 (19h), Zen 5 (1Ah)
             fprintf(stderr, "Maybe unsupported CPU family (%d). Please check vendor documentation and make a Pull-Request if wrong.\n",family);
             return -1;
         }
@@ -251,10 +257,13 @@ static int detect_cpu(void) {
 
 
 #define MAX_CPUS    1024
-#define MAX_PACKAGES    16
+#define MAX_PACKAGES    256 // capacity of the dense package storage, not a limit on the package IDs
 
 static int total_cores=0,total_packages=0;
-static int package_map[MAX_PACKAGES];
+// Packages are stored densely in discovery order. The raw physical_package_id from sysfs is only kept for the
+// output label and never used as array index, as it is not guaranteed to be contiguous or below MAX_PACKAGES
+static int package_cpu[MAX_PACKAGES]; // first cpu found in that package, used to read the MSRs
+static int package_id[MAX_PACKAGES];
 
 static int detect_packages(void) {
 
@@ -262,8 +271,6 @@ static int detect_packages(void) {
     FILE *fff;
     int package;
     int i;
-
-    for(i=0;i<MAX_PACKAGES;i++) package_map[i]=-1;
 
     for(i=0;i<MAX_CPUS;i++) {
         snprintf(filename, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id",i);
@@ -276,9 +283,21 @@ static int detect_packages(void) {
             exit(127);
         }
 
-        if (package_map[package]==-1) {
+        bool known = false;
+        for (int p = 0; p < total_packages; p++) {
+            if (package_id[p] == package) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            if (total_packages >= MAX_PACKAGES) {
+                fprintf(stderr, "More than %d CPU packages found. Not supported.\n", MAX_PACKAGES);
+                exit(127);
+            }
+            package_id[total_packages] = package;
+            package_cpu[total_packages] = i;
             total_packages++;
-            package_map[package]=i;
         }
         total_cores++;
     }
@@ -314,6 +333,13 @@ static int check_availability(int cpu_model, int measurement_mode) {
             case CPU_HASWELL_EP:
             case CPU_BROADWELL_EP:
             case CPU_SKYLAKE_X:
+            // Same server DRAM domain with fixed 15.3 uJ unit as in the Linux kernel intel_rapl driver
+            case CPU_ICELAKE_X:
+            case CPU_ICELAKE_D:
+            case CPU_SAPPHIRERAPIDS_X:
+            case CPU_EMERALDRAPIDS_X:
+            case CPU_GRANITERAPIDS_X:
+            case CPU_GRANITERAPIDS_D:
                 dram_avail=1;
                 different_units=1;
                 break;
@@ -380,7 +406,7 @@ static int setup_measurement_units(int measurement_mode) {
     int j;
     long long result;
     for(j=0;j<total_packages;j++) {
-        fd=open_msr(package_map[j]);
+        fd=open_msr(package_cpu[j]);
 
         /* Calculate the units used */
         result=read_msr(fd,msr_rapl_units);
@@ -454,7 +480,7 @@ static void rapl_msr(int measurement_mode) {
 
 
     for(int i=0;i<total_packages;i++) {
-        fd[i]=open_msr(package_map[i]);
+        fd[i]=open_msr(package_cpu[i]);
     }
 
     while(1) {
@@ -483,11 +509,11 @@ static void rapl_msr(int measurement_mode) {
                 get_time(&now);
 
                 if (measurement_mode == MEASURE_ENERGY_PKG) {
-                    printf("%ld%06ld %lld Package_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), k);
+                    printf("%ld%06ld %lld Package_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
                 } else if (measurement_mode == MEASURE_DRAM) {
-                    printf("%ld%06ld %lld DRAM_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), k);
+                    printf("%ld%06ld %lld DRAM_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
                 } else if (measurement_mode == MEASURE_PSYS) {
-                    printf("%ld%06ld %lld PSYS_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), k);
+                    printf("%ld%06ld %lld PSYS_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
                 }
             }
             /*

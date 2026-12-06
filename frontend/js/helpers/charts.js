@@ -16,7 +16,8 @@ const getCompareChartOptions = (legend, series, chart_type='line', x_axis='time'
         max = Math.max(max, ...item)
     })
 
-    max = (Math.abs(max) < 1) ? parseFloat((max*1.2).toFixed(5)) : Math.ceil(max*1.2) // max 5 significant digits if < 1
+    // max 5 significant digits if < 1. toFixed(5) would round values below 0.00001 to an axis max of 0 and hide all bars
+    max = (Math.abs(max) < 1) ? parseFloat((max*1.2).toPrecision(5)) : Math.ceil(max*1.2)
 
     let options =  {
         tooltip: {
@@ -150,7 +151,7 @@ const calculateMA = (series, factor) => {
   factor = Math.round(factor)
 
   for (let i = 0, len = series.length; i < len; i++) {
-    if (i < factor) {
+    if (i < factor - 1) { // first full window of factor values ends at index factor - 1
       result.push('-');
       continue;
     }
@@ -356,7 +357,7 @@ const getChartGraphic = (text, top = 'center', left= 'center') => {
 
 function moveRight(e) {
     let el = e.currentTarget.closest(".statistics-chart-card")
-    const next = el.nextSibling;
+    const next = el.nextElementSibling; // nextSibling can be a whitespace text node, which made the move a no-op
     if (!next) return;
     next.after(el)
     window.dispatchEvent(new Event('resize'));
@@ -364,7 +365,7 @@ function moveRight(e) {
 
 function moveToLast(e) {
     let el = e.currentTarget.closest(".statistics-chart-card")
-    const last = el.parentNode.lastChild;
+    const last = el.parentNode.lastElementChild;
     last.after(el)
     window.dispatchEvent(new Event('resize'));
 }
@@ -379,7 +380,7 @@ function moveLeft(e) {
 
 function moveToFirst(e) {
     let el = e.currentTarget.closest(".statistics-chart-card")
-    const first = el.parentNode.childNodes[0];
+    const first = el.parentNode.firstElementChild;
     first.before(el)
     window.dispatchEvent(new Event('resize'));
 }

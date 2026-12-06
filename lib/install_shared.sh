@@ -46,6 +46,15 @@ disable_path_security_checks=false
 ee_branch=''
 ask_elephant=true
 skip_submodules=false
+add_ssh_login_banner=false
+kernel_fixed_frequency=false
+kernel_int_pln_enable=false
+kernel_no_smt=false
+kernel_cmdline_changed=false
+ask_cgroup_delegation=true
+setup_cgroup_delegation=false
+cgroup_delegation_reboot_echo_flag=false
+install_cluster_client_service=false
 
 function print_message {
     echo ""
@@ -368,7 +377,8 @@ function setup_python() {
     # furthermore it may only use an absolute path
     print_message "Setting hardware_info_root.py sudoers entry"
     echo "${USER} ALL=(ALL) NOPASSWD:${python_path} -I -B -S ${gmt_root_bin_dir}/hardware_info_root.py" | sudo tee /etc/sudoers.d/green-coding-hardware-info
-    echo "${USER} ALL=(ALL) NOPASSWD:${python_path} -I -B -S ${gmt_root_bin_dir}/hardware_info_root.py --read-rapl-energy-filtering" | sudo tee -a /etc/sudoers.d/green-coding-hardware-info
+    # RAPL energy filtering check (IA32_MISC_PACKAGE_CTLS) for the RAPL MSR providers. Fixed arguments only
+    echo "${USER} ALL=(ALL) NOPASSWD:/usr/sbin/rdmsr -a -d 0xbc" | sudo tee -a /etc/sudoers.d/green-coding-hardware-info
     sudo chmod 400 /etc/sudoers.d/green-coding-hardware-info
     # remove old file name
     sudo rm -f /etc/sudoers.d/green_coding_hardware_info
@@ -481,6 +491,18 @@ function finalize() {
     if $reboot_echo_flag; then
         echo -e "${GREEN}If you have newly requested to mount /tmp as tmpfs please reboot your system now.${NC}"
     fi
+
+    if $kernel_cmdline_changed; then
+        echo -e "${GREEN}The kernel command line was changed. Please reboot your system now to apply it. Afterwards you can verify it with 'cat /proc/cmdline'.${NC}"
+    fi
+
+    if $cgroup_delegation_reboot_echo_flag; then
+        echo -e "${GREEN}cgroup controller delegation was newly set up. Please log out and back in (or better reboot) for it to take effect.${NC}"
+    fi
+
+    if $install_cluster_client_service; then
+        echo -e "${GREEN}The green-coding-client systemd user service was installed and enabled, but not started. Please configure the cluster settings in config.yml and then run 'systemctl --user start green-coding-client'${NC}"
+    fi
 }
 
 function generate_unique_hash() {
@@ -537,8 +559,38 @@ while [[ $# -gt 0 ]]; do
             install_tinyproxy=false
             shift
             ;;
+        --add-ssh-login-banner)
+            add_ssh_login_banner=true
+            shift
+            ;;
+        --cgroup-delegation)
+            setup_cgroup_delegation=true
+            ask_cgroup_delegation=false
+            shift
+            ;;
+        --no-cgroup-delegation)
+            setup_cgroup_delegation=false
+            ask_cgroup_delegation=false
+            shift
+            ;;
+        --cluster-client-service)
+            install_cluster_client_service=true
+            shift
+            ;;
         --disable-path-security)
             disable_path_security_checks=true
+            shift
+            ;;
+        --kernel-fixed-frequency)
+            kernel_fixed_frequency=true
+            shift
+            ;;
+        --kernel-int-pln-enable)
+            kernel_int_pln_enable=true
+            shift
+            ;;
+        --kernel-no-smt)
+            kernel_no_smt=true
             shift
             ;;
         --ai) # This is not documented in the help, as it is only for GCS internal use
@@ -707,7 +759,14 @@ while [[ $# -gt 0 ]]; do
             echo -e '  --tz TZ:\t\t\tSet timezone'
             echo -e '  --nvidia-gpu:\t\tInstall NVIDIA container toolkit headers'
             echo -e '  --disable-tinyproxy:\tDo not install tinyproxy'
+            echo -e '  --add-ssh-login-banner:\tWarn on login shells when a measurement is running (Linux only)'
+            echo -e '  --cgroup-delegation:\t\tDelegate cpu, cpuset and io cgroup controllers to user sessions without asking (Linux only)'
+            echo -e '  --no-cgroup-delegation:\tDo not ask for and do not set up cgroup controller delegation (Linux only)'
+            echo -e '  --cluster-client-service:\tInstall and enable the green-coding-client systemd user service for cluster mode (Linux only)'
             echo -e '  --disable-path-security:\tDisable path security checks'
+            echo -e '  --kernel-fixed-frequency:\tAdd intel_pstate=disable acpi=force to kernel command line to allow fixing CPU frequency (Linux only, reboot needed)'
+            echo -e '  --kernel-int-pln-enable:\tAdd int_pln_enable to kernel command line for power limit notifications (Linux only, reboot needed)'
+            echo -e '  --kernel-no-smt:\t\tAdd nosmt to kernel command line to disable SMT / Hyper Threading (Linux only, reboot needed)'
             echo -e '  --elephant-url URL:\tSupply Elephant URL'
             echo -e '  --no-elephant:\t\tDo not configure Elephant'
             echo -e '  --skip-submodules:\tDo not check out git submodules'
