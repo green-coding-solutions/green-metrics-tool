@@ -10,11 +10,11 @@ source lib/install_shared.sh
 
 prepare_config
 
+start_build_containers # runs in the background, see wait_for_build_containers
+
 checkout_submodules
 
 setup_python
-
-build_containers
 
 if [[ $activate_scenario_runner == true ]] ; then
 
@@ -25,7 +25,7 @@ if [[ $activate_scenario_runner == true ]] ; then
     fi
 
     print_message "Building C libs"
-    make -B -C "lib/c" # -B: always rebuild, stale or empty .o files would otherwise be considered up to date
+    make -B -j "$(cpu_count)" -C "lib/c" # -B: always rebuild, stale or empty .o files would otherwise be considered up to date
 
     build_binaries
 
@@ -39,5 +39,7 @@ if [[ $activate_scenario_runner == true ]] ; then
     echo "${USER} ALL=(ALL) NOPASSWD:${killall_path} -9 powermetrics" | sudo tee /etc/sudoers.d/green_coding_kill_powermetrics_sigkill
 
 fi
+
+wait_for_build_containers
 
 finalize
