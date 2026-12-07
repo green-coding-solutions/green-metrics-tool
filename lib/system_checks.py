@@ -900,6 +900,8 @@ def check_monitors(*_, **__):
     # machine.monitors lists the DRM connectors (as named in /sys/class/drm) that must have a monitor connected.
     # All other connectors must be disconnected. false asserts that no monitor is connected at all.
     # Reads the kernel connector state, so it works without X11 / Wayland and without a logged in user.
+    # Only 'disconnected' counts as no monitor. 'unknown' (the driver cannot detect the state) and unreadable
+    # status files fail the check, as a monitor could be connected.
     if platform.system() in ('Darwin', 'Windows'):
         return NOT_IMPLEMENTED
     config = GlobalConfig().config.get('machine', {}).get('monitors')
@@ -908,20 +910,30 @@ def check_monitors(*_, **__):
     expected = {str(connector) for connector in (config or [])}
 
     connected = set()
+    indeterminate = {} # connector -> problem
     drm_dir = '/sys/class/drm'
     if os.path.isdir(drm_dir):
-        for entry in os.listdir(drm_dir):
+        try:
+            entries = os.listdir(drm_dir)
+        except OSError as exc:
+            return f"{drm_dir} not readable ({exc})"
+        for entry in entries:
             if not DRM_CONNECTOR_REGEX.match(entry):
                 continue
             try:
                 with open(os.path.join(drm_dir, entry, 'status'), 'r', encoding='utf-8') as f:
-                    if f.read().strip() == 'connected':
-                        connected.add(entry)
-            except OSError:
+                    status = f.read().strip()
+            except OSError as exc:
+                indeterminate[entry] = f"{entry} status not readable ({exc})"
                 continue
+            if status == 'connected':
+                connected.add(entry)
+            elif status != 'disconnected':
+                indeterminate[entry] = f"{entry} status {status or 'empty'}"
 
-    problems = [f"{connector} not connected" for connector in sorted(expected - connected)]
+    problems = [f"{connector} not connected" for connector in sorted(expected - connected - indeterminate.keys())]
     problems += [f"unexpected {connector} connected" for connector in sorted(connected - expected)]
+    problems += [indeterminate[connector] for connector in sorted(indeterminate)]
     return ', '.join(problems) if problems else True
 
 

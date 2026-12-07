@@ -434,8 +434,29 @@ def test_monitors_not_configured(monkeypatch, tmp_path):
     assert system_checks.check_monitors() == system_checks.NOT_CONFIGURED
 
 def test_monitors_false_none_connected_passes(monkeypatch, tmp_path):
-    _patch_monitors(monkeypatch, tmp_path, False, {'card1': None, 'card1-HDMI-A-1': 'disconnected', 'card1-DP-1': 'unknown'})
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1': None, 'card1-HDMI-A-1': 'disconnected', 'card1-DP-1': 'disconnected'})
     assert system_checks.check_monitors() is True
+
+def test_monitors_false_unknown_status_fails(monkeypatch, tmp_path):
+    # unknown means the driver cannot detect the state, so a monitor could be connected
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1-HDMI-A-1': 'disconnected', 'card1-DP-1': 'unknown', 'card1-DP-2': ''})
+    assert system_checks.check_monitors() == 'card1-DP-1 status unknown, card1-DP-2 status empty'
+
+def test_monitors_list_unknown_status_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'unknown'})
+    assert system_checks.check_monitors() == 'card1-DP-1 status unknown'
+
+def test_monitors_unreadable_status_fails(monkeypatch, tmp_path):
+    # A connector entry without status file stands in for any OSError on reading it
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1-HDMI-A-1': None})
+    assert system_checks.check_monitors().startswith('card1-HDMI-A-1 status not readable ([Errno 2] No such file or directory')
+
+def test_monitors_unreadable_drm_dir_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {})
+    def raise_permission_error(_):
+        raise PermissionError(13, 'Permission denied', '/sys/class/drm')
+    monkeypatch.setattr(system_checks.os, 'listdir', raise_permission_error)
+    assert system_checks.check_monitors() == "/sys/class/drm not readable ([Errno 13] Permission denied: '/sys/class/drm')"
 
 def test_monitors_false_without_drm_passes(monkeypatch, tmp_path):
     _patch_monitors(monkeypatch, tmp_path, False, {})
