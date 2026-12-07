@@ -343,16 +343,24 @@ def test_display_xdpyinfo_missing_fails(monkeypatch):
 def test_display_check_runs_at_end():
     assert system_checks.check_display in [check[0] for check in system_checks.end_checks]
 
-def _patch_proc_net_unix(monkeypatch, display_config, socket_paths):
-    # Writes a fake /proc/net/unix with one bound socket per path (None = unnamed socket)
+def _patch_proc_net_unix(monkeypatch, display_config, socket_paths, unreadable_dirs=()):
+    # Writes a fake /proc/net/unix with one bound socket per path (None = unnamed socket).
+    # socket_paths=None makes /proc/net/unix unreadable. Files below unreadable_dirs raise PermissionError on stat
     lines = ['Num       RefCount Protocol Flags    Type St Inode Path']
-    for inode, path in enumerate(socket_paths):
+    for inode, path in enumerate(socket_paths or []):
         lines.append(f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode}{' ' + path if path else ''}")
     real_open = open
     def fake_open(file, *args, **kwargs):
         if file == '/proc/net/unix':
+            if socket_paths is None:
+                raise PermissionError(13, 'Permission denied', file)
             return io.StringIO('\n'.join(lines) + '\n')
         return real_open(file, *args, **kwargs)
+    def fake_stat(path, *args, **kwargs):
+        if any(str(path).startswith(f"{directory}/") for directory in unreadable_dirs):
+            raise PermissionError(13, 'Permission denied', path)
+        return os.stat(path, *args, **kwargs)
+    monkeypatch.setattr(system_checks, 'os', SimpleNamespace(**{**vars(os), 'stat': fake_stat}))
     monkeypatch.setattr(system_checks, 'open', fake_open, raising=False)
     _patch_display(monkeypatch, display_config, installed=False) # display: false must not need xdpyinfo
 
@@ -366,11 +374,41 @@ def test_display_false_x11_running_fails(monkeypatch):
 
 def test_display_false_wayland_running_fails(monkeypatch):
     _patch_proc_net_unix(monkeypatch, False, ['/run/user/1000/wayland-0', '/tmp/.X11-unix/X1'])
-    assert system_checks.check_display() == 'display available: Wayland wayland-0, X11 :1'
+    assert system_checks.check_display() == 'display available: Wayland /run/user/1000/wayland-0, X11 :1'
+
+def test_display_false_custom_named_wayland_running_fails(monkeypatch, tmp_path):
+    # Wayland sockets can have any name. libwayland always creates '<socket>.lock' next to the socket
+    (tmp_path / 'benchmark-display.lock').touch()
+    _patch_proc_net_unix(monkeypatch, False, [str(tmp_path / 'benchmark-display'), str(tmp_path / 'bus')])
+    assert system_checks.check_display() == f"display available: Wayland {tmp_path / 'benchmark-display'}"
 
 def test_display_false_ignores_wayland_lock_files(monkeypatch):
     _patch_proc_net_unix(monkeypatch, False, ['/run/user/1000/wayland-0.lock', '/tmp/.X11-unix/X0-lock'])
     assert system_checks.check_display() is True
+
+def test_display_false_socket_path_with_spaces(monkeypatch, tmp_path):
+    socket_dir = tmp_path / 'my compositor'
+    socket_dir.mkdir()
+    (socket_dir / 'benchmark display.lock').touch()
+    _patch_proc_net_unix(monkeypatch, False, [str(socket_dir / 'benchmark display')])
+    assert system_checks.check_display() == f"display available: Wayland {socket_dir / 'benchmark display'}"
+
+def test_display_false_proc_net_unix_unreadable_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, None)
+    assert system_checks.check_display() == "/proc/net/unix not readable ([Errno 13] Permission denied: '/proc/net/unix')"
+
+def test_display_false_unreadable_user_runtime_dir_fails(monkeypatch):
+    # Another user's session: its sockets are listed, but the 0700 runtime dir hides a possible Wayland lock file
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1001/bus', '/run/user/1001/pulse/native', '/run/user/1002/bus'], unreadable_dirs=['/run/user/1001', '/run/user/1002'])
+    assert system_checks.check_display() == 'sockets in /run/user/1001, /run/user/1002 cannot be checked for a Wayland display (permission denied)'
+
+def test_display_false_unreadable_dir_outside_run_user_passes(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/containerd/containerd.sock'], unreadable_dirs=['/run/containerd'])
+    assert system_checks.check_display() is True
+
+def test_display_false_reports_display_and_unreadable_user_runtime_dir(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['@/tmp/.X11-unix/X0', '/run/user/1001/bus'], unreadable_dirs=['/run/user/1001'])
+    assert system_checks.check_display() == 'display available: X11 :0, sockets in /run/user/1001 cannot be checked for a Wayland display (permission denied)'
 
 def _patch_monitors(monkeypatch, tmp_path, monitors_config, connectors):
     # connectors maps sysfs entry name -> status (None = entry without status file, e.g. the GPU itself)

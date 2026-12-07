@@ -784,30 +784,50 @@ def check_pci_devices(*_, **__):
 
 
 X11_SOCKET_REGEX = re.compile(r'^@?/tmp/\.X11-unix/X(\d+)$')
-WAYLAND_SOCKET_REGEX = re.compile(r'/(wayland-\d+)$')
+WAYLAND_SOCKET_REGEX = re.compile(r'/wayland-\d+$')
+USER_RUNTIME_DIR_REGEX = re.compile(r'^/run/user/\d+(?=/)')
 
 def get_available_displays():
-    # Returns the X11 and Wayland displays that currently have a listening socket.
-    # /proc/net/unix lists only sockets that are bound by a running process, so stale socket files left in
-    # /tmp/.X11-unix by a crashed server are ignored. X servers on Linux additionally bind an abstract socket
-    # (shown with a leading @), which is found even if the socket file was deleted.
+    # Returns (displays, unverifiable_dirs): the X11 and Wayland displays that currently have a listening socket, and
+    # the /run/user/<uid> directories with sockets that could not be checked for being a Wayland display.
+    # Raises OSError if /proc/net/unix cannot be read.
+    # /proc/net/unix lists every socket that is bound by a running process, independent of file permissions. So stale
+    # socket files left in /tmp/.X11-unix by a crashed server are ignored. X servers on Linux additionally bind an
+    # abstract socket (shown with a leading @), which is found even if the socket file was deleted.
+    # Wayland sockets can have any name (e.g. via WAYLAND_DISPLAY) and are always path sockets, never abstract ones.
+    # The name alone cannot tell a custom-named Wayland socket apart from the other sockets of a user session
+    # (D-Bus, PipeWire, ...). libwayland's wl_display_add_socket() however always creates a lock file '<socket>.lock'
+    # next to the socket. To see it GMT must be allowed to enter the directory of the socket, which typically is the
+    # 0700 XDG_RUNTIME_DIR /run/user/<uid> of the user running the compositor. If this is not possible the directory
+    # is reported as unverifiable, as it could hide a display.
     # Note: /proc/net/unix is per network namespace, so this must run on the host and not inside a container.
+    paths = set()
+    with open('/proc/net/unix', 'r', encoding='utf-8') as f:
+        next(f, None) # header
+        for line in f:
+            fields = line.split(maxsplit=7) # the path may contain spaces
+            if len(fields) == 8:
+                paths.add(fields[7].rstrip('\n')) # unnamed sockets have no path
+
     displays = set()
-    try:
-        with open('/proc/net/unix', 'r', encoding='utf-8') as f:
-            next(f, None) # header
-            for line in f:
-                fields = line.split()
-                if len(fields) < 8:
-                    continue # unnamed socket
-                path = fields[7]
-                if x11_match := X11_SOCKET_REGEX.match(path):
-                    displays.add(f"X11 :{x11_match.group(1)}")
-                elif wayland_match := WAYLAND_SOCKET_REGEX.search(path):
-                    displays.add(f"Wayland {wayland_match.group(1)}")
-    except OSError:
-        pass
-    return sorted(displays)
+    unverifiable_dirs = set()
+    for path in paths:
+        if x11_match := X11_SOCKET_REGEX.match(path):
+            displays.add(f"X11 :{x11_match.group(1)}")
+        elif WAYLAND_SOCKET_REGEX.search(path):
+            displays.add(f"Wayland {path}")
+        elif path.startswith('@'):
+            continue # abstract socket. libwayland never binds those
+        else:
+            try:
+                os.stat(f"{path}.lock")
+                displays.add(f"Wayland {path}")
+            except PermissionError:
+                if user_runtime_dir := USER_RUNTIME_DIR_REGEX.match(path):
+                    unverifiable_dirs.add(user_runtime_dir.group(0))
+            except OSError:
+                pass # no lock file, so no Wayland socket
+    return sorted(displays), sorted(unverifiable_dirs)
 
 DISPLAY_NAME_REGEX = re.compile(r'^[^:]*:\d+(?:\.(\d+))?$') # [host]:display[.screen]
 
@@ -824,8 +844,16 @@ def check_display(*_, **__):
         return NOT_IMPLEMENTED
     config = GlobalConfig().config.get('machine', {}).get('display')
     if config is False:
-        available_displays = get_available_displays()
-        return f"display available: {', '.join(available_displays)}" if available_displays else True
+        try:
+            displays, unverifiable_dirs = get_available_displays()
+        except OSError as exc:
+            return f"/proc/net/unix not readable ({exc})"
+        problems = []
+        if displays:
+            problems.append(f"display available: {', '.join(displays)}")
+        if unverifiable_dirs:
+            problems.append(f"sockets in {', '.join(unverifiable_dirs)} cannot be checked for a Wayland display (permission denied)")
+        return ', '.join(problems) if problems else True
     if not config:
         return NOT_CONFIGURED
     name = str(config.get('name', ''))
@@ -1075,7 +1103,7 @@ start_checks = (
     (check_dram, Status.WARN, 'dram size', 'Total RAM does not match machine.dram_gb. A DIMM may have failed or been removed/added'),
     (check_usb_devices, Status.WARN, 'usb devices', 'An unexpected USB device is connected. Review the machine.usb_devices allowlist and remove or account for the new device'),
     (check_pci_devices, Status.WARN, 'pci devices', 'An unexpected PCI device is present. Review the machine.pci_devices allowlist and remove or account for the new card'),
-    (check_display, Status.WARN, 'display', 'The display in machine.display is not available, has a different default screen or its screens do not match machine.display.screens (missing, changed resolution or unknown screen). Make sure the GMT user is automatically logged into a graphical session after every reboot and check the screen settings. With machine.display set to false a running X11 or Wayland display was found instead. Stop the display manager / graphical session for headless measurements'),
+    (check_display, Status.WARN, 'display', 'The display in machine.display is not available, has a different default screen or its screens do not match machine.display.screens (missing, changed resolution or unknown screen). Make sure the GMT user is automatically logged into a graphical session after every reboot and check the screen settings. With machine.display set to false a running X11 or Wayland display was found instead (stop the display manager / graphical session for headless measurements), /proc/net/unix could not be read or the sockets in the /run/user/<uid> directory of another user could not be checked for a Wayland display (log out that user or run the check with access to the directory)'),
     (check_monitors, Status.WARN, 'monitors', 'The connected monitors do not match machine.monitors (set to false to require that no monitor is connected). Check which monitors are plugged in via /sys/class/drm/card*-*/status'),
     (check_cpu_governor, Status.WARN, 'cpu governor', 'At least one CPU core is not using the expected scaling governor set in machine.cpu_governor (set to false to require that no scaling governor is active). This can cause significant measurement variance'),
     (check_cpu_smt, Status.WARN, 'cpu smt', 'Hyper-Threading / SMT state does not match machine.cpu_smt. This affects core count and benchmark reproducibility'),
