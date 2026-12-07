@@ -264,6 +264,82 @@ def check_ssh_session(*_, **__):
     return True
 
 
+LOGIND_USER_SESSION_CLASSES = ('user', 'user-early', 'user-incomplete', 'user-light') # not greeter, lock-screen, background, manager
+LOGIND_SESSION_CGROUP_REGEX = re.compile(r'/session-([^/\s]+)\.scope$', re.MULTILINE)
+
+def get_logind_session_of_process(pid):
+    # Every process started within a logind session lives in its cgroup session-<id>.scope. Processes started by
+    # systemd services (e.g. the GMT cluster client as systemd user service) belong to no session
+    try:
+        with open(f"/proc/{pid}/cgroup", 'r', encoding='utf-8') as f:
+            match = LOGIND_SESSION_CGROUP_REGEX.search(f.read())
+    except OSError:
+        return None
+    return match.group(1) if match else None
+
+def get_other_login_sessions():
+    # Returns a description of every login session except the one GMT itself runs in. This includes further
+    # sessions of the GMT user, e.g. a second SSH login.
+    # The only exception: if machine.display is configured, GUI benchmarking needs a graphical session of the GMT user,
+    # so its x11 / wayland sessions are allowed.
+    # Two independent sources are combined:
+    # - systemd-logind: every login (local console, graphical, SSH, ...) registers a session. Display manager login
+    #   screens (class greeter), cron / at jobs (class background) and systemd --user managers (class manager)
+    #   are no logins and are ignored. Closing sessions (user logged out, but processes like tmux remain)
+    #   are still reported, as they keep running on the machine.
+    # - utmp (what `who` shows): also covers machines without logind and logins without pam_systemd.
+    #   Entries of the processes GMT was started from and stale entries of processes that no longer exist are ignored.
+    # Lingering users (loginctl enable-linger) without a session are not reported, as GMT itself may need linger.
+    own_uid = str(os.getuid())
+    own_session = get_logind_session_of_process('self')
+    own_pids = {os.getpid(), *(process.pid for process in psutil.Process().parents())}
+    allow_own_graphical_sessions = bool(GlobalConfig().config.get('machine', {}).get('display'))
+    other_sessions = set()
+    logind_sessions = set()
+
+    if shutil.which('loginctl'):
+        sessions = subprocess.run(
+            ['loginctl', 'list-sessions', '--no-legend'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='UTF-8', errors='replace', check=False, timeout=10,
+        )
+        for line in sessions.stdout.splitlines() if sessions.returncode == 0 else []:
+            if not (fields := line.split()):
+                continue
+            session_id = fields[0]
+            logind_sessions.add(session_id)
+            session = subprocess.run(
+                ['loginctl', 'show-session', session_id, '-p', 'Name', '-p', 'UID', '-p', 'Class', '-p', 'Type', '-p', 'RemoteHost'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding='UTF-8', errors='replace', check=False, timeout=10,
+            )
+            properties = dict(prop.split('=', 1) for prop in session.stdout.splitlines() if '=' in prop)
+            if properties.get('Class') not in LOGIND_USER_SESSION_CLASSES or session_id == own_session:
+                continue
+            if allow_own_graphical_sessions and properties.get('UID') == own_uid and properties.get('Type') in ('x11', 'wayland'):
+                continue
+            remote_host = f" from {properties['RemoteHost']}" if properties.get('RemoteHost') else ''
+            other_sessions.add(f"{properties.get('Name') or 'uid ' + str(properties.get('UID'))} (session {session_id}, {properties.get('Type') or 'unknown'}{remote_host})")
+
+    for user in psutil.users():
+        if user.pid is not None:
+            if user.pid in own_pids or not psutil.pid_exists(user.pid):
+                continue
+            session_id = get_logind_session_of_process(user.pid)
+            if session_id is not None and (session_id == own_session or session_id in logind_sessions):
+                continue # GMT's own session or already handled via logind
+        remote_host = f" from {user.host}" if user.host else ''
+        other_sessions.add(f"{user.name} ({user.terminal or 'unknown'}{remote_host})")
+
+    return sorted(other_sessions)
+
+def check_other_login_sessions(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    sessions = get_other_login_sessions()
+    return ', '.join(sessions) if sessions else True
+
+
 def check_swap_disabled(*_, **__):
 
     if host_platform.is_windows():
@@ -783,6 +859,163 @@ def check_pci_devices(*_, **__):
     return True
 
 
+X11_SOCKET_REGEX = re.compile(r'^@?/tmp/\.X11-unix/X(\d+)$')
+WAYLAND_SOCKET_REGEX = re.compile(r'/wayland-\d+$')
+USER_RUNTIME_DIR_REGEX = re.compile(r'^/run/user/\d+(?=/)')
+
+def get_available_displays():
+    # Returns (displays, unverifiable_dirs): the X11 and Wayland displays that currently have a listening socket, and
+    # the /run/user/<uid> directories with sockets that could not be checked for being a Wayland display.
+    # Raises OSError if /proc/net/unix cannot be read.
+    # /proc/net/unix lists every socket that is bound by a running process, independent of file permissions. So stale
+    # socket files left in /tmp/.X11-unix by a crashed server are ignored. X servers on Linux additionally bind an
+    # abstract socket (shown with a leading @), which is found even if the socket file was deleted.
+    # Wayland sockets can have any name (e.g. via WAYLAND_DISPLAY) and are always path sockets, never abstract ones.
+    # The name alone cannot tell a custom-named Wayland socket apart from the other sockets of a user session
+    # (D-Bus, PipeWire, ...). libwayland's wl_display_add_socket() however always creates a lock file '<socket>.lock'
+    # next to the socket. To see it GMT must be allowed to enter the directory of the socket, which typically is the
+    # 0700 XDG_RUNTIME_DIR /run/user/<uid> of the user running the compositor. If this is not possible the directory
+    # is reported as unverifiable, as it could hide a display.
+    # Unreadable directories outside /run/user are deliberately not reported: system daemons keep their sockets in
+    # root-only directories (e.g. Docker in /var/run/docker, /run/lvm, /run/udisks2), so the check would fail on every
+    # GMT machine. A custom-named Wayland socket in such a directory (e.g. /srv/compositor) is thus not detected.
+    # Note: /proc/net/unix is per network namespace, so this must run on the host and not inside a container.
+    paths = set()
+    with open('/proc/net/unix', 'r', encoding='utf-8') as f:
+        next(f, None) # header
+        for line in f:
+            fields = line.split(maxsplit=7) # the path may contain spaces
+            if len(fields) == 8:
+                paths.add(fields[7].rstrip('\n')) # unnamed sockets have no path
+
+    displays = set()
+    unverifiable_dirs = set()
+    for path in paths:
+        if x11_match := X11_SOCKET_REGEX.match(path):
+            displays.add(f"X11 :{x11_match.group(1)}")
+        elif WAYLAND_SOCKET_REGEX.search(path):
+            displays.add(f"Wayland {path}")
+        elif path.startswith('@'):
+            continue # abstract socket. libwayland never binds those
+        else:
+            try:
+                os.stat(f"{path}.lock")
+                displays.add(f"Wayland {path}")
+            except PermissionError:
+                if user_runtime_dir := USER_RUNTIME_DIR_REGEX.match(path):
+                    unverifiable_dirs.add(user_runtime_dir.group(0))
+            except OSError:
+                pass # no lock file, so no Wayland socket
+    return sorted(displays), sorted(unverifiable_dirs)
+
+DISPLAY_NAME_REGEX = re.compile(r'^[^:]*:\d+(?:\.(\d+))?$') # [host]:display[.screen]
+
+def check_display(*_, **__):
+    # machine.display.name is the X11 display GMT opens (e.g. ':0.0'). The part after the dot is the expected
+    # default screen (0 if omitted, as in Xlib). machine.display.screens must list every screen of that display
+    # with its resolution. Missing, changed and unknown screens fail the check.
+    # The display can only be opened if a graphical session owns it. If e.g. the automatic login failed after a
+    # reboot only the login screen of the display manager runs and the display is missing.
+    # Works for X.org and for Wayland through XWayland
+    # machine.display: false instead asserts that no display is available at all. This must work without xdpyinfo,
+    # as headless machines typically do not have x11-utils installed.
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    config = GlobalConfig().config.get('machine', {}).get('display')
+    if config is False:
+        try:
+            displays, unverifiable_dirs = get_available_displays()
+        except OSError as exc:
+            return f"/proc/net/unix not readable ({exc})"
+        problems = []
+        if displays:
+            problems.append(f"display available: {', '.join(displays)}")
+        if unverifiable_dirs:
+            problems.append(f"sockets in {', '.join(unverifiable_dirs)} cannot be checked for a Wayland display (permission denied)")
+        return ', '.join(problems) if problems else True
+    if not config:
+        return NOT_CONFIGURED
+    name = str(config.get('name', ''))
+    name_match = DISPLAY_NAME_REGEX.match(name)
+    if not name_match:
+        return f"invalid machine.display.name '{name}' (expected e.g. ':0.0')"
+    if not shutil.which('xdpyinfo'):
+        return "xdpyinfo not installed (package x11-utils)"
+
+    result = subprocess.run(
+        ['xdpyinfo'],
+        env={**os.environ, 'DISPLAY': name},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding='UTF-8', errors='replace', check=False, timeout=10,
+    )
+    if result.returncode != 0:
+        return f"{name} not available ({result.stderr.strip()})"
+
+    problems = []
+
+    expected_default_screen = name_match.group(1) or '0'
+    default_screen = re.search(r'^default screen number:\s+(\d+)', result.stdout, re.MULTILINE)
+    if not default_screen or default_screen.group(1) != expected_default_screen:
+        problems.append(f"default screen={default_screen.group(1) if default_screen else 'unknown'} (expected {expected_default_screen})")
+
+    # xdpyinfo prints a 'screen #N:' section with its dimensions for every screen of the server
+    found_screens = dict(re.findall(r'^screen #(\d+):\n\s+dimensions:\s+(\d+x\d+) pixels', result.stdout, re.MULTILINE))
+    expected_screens = {str(screen): str(resolution) for screen, resolution in (config.get('screens') or {}).items()}
+    for screen, resolution in expected_screens.items():
+        if screen not in found_screens:
+            problems.append(f"screen {screen} missing")
+        elif found_screens[screen] != resolution:
+            problems.append(f"screen {screen}={found_screens[screen]} (expected {resolution})")
+    for screen, resolution in found_screens.items():
+        if screen not in expected_screens:
+            problems.append(f"unknown screen {screen}={resolution}")
+
+    return ', '.join(problems) if problems else True
+
+
+DRM_CONNECTOR_REGEX = re.compile(r'^card\d+-.+$') # e.g. card1-HDMI-A-1. Plain cardN entries are the GPUs themselves
+
+def check_monitors(*_, **__):
+    # machine.monitors lists the DRM connectors (as named in /sys/class/drm) that must have a monitor connected.
+    # All other connectors must be disconnected. false asserts that no monitor is connected at all.
+    # Reads the kernel connector state, so it works without X11 / Wayland and without a logged in user.
+    # Only 'disconnected' counts as no monitor. 'unknown' (the driver cannot detect the state) and unreadable
+    # status files fail the check, as a monitor could be connected.
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    config = GlobalConfig().config.get('machine', {}).get('monitors')
+    if config is None:
+        return NOT_CONFIGURED
+    expected = {str(connector) for connector in (config or [])}
+
+    connected = set()
+    indeterminate = {} # connector -> problem
+    drm_dir = '/sys/class/drm'
+    if os.path.isdir(drm_dir):
+        try:
+            entries = os.listdir(drm_dir)
+        except OSError as exc:
+            return f"{drm_dir} not readable ({exc})"
+        for entry in entries:
+            if not DRM_CONNECTOR_REGEX.match(entry):
+                continue
+            try:
+                with open(os.path.join(drm_dir, entry, 'status'), 'r', encoding='utf-8') as f:
+                    status = f.read().strip()
+            except OSError as exc:
+                indeterminate[entry] = f"{entry} status not readable ({exc})"
+                continue
+            if status == 'connected':
+                connected.add(entry)
+            elif status != 'disconnected':
+                indeterminate[entry] = f"{entry} status {status or 'empty'}"
+
+    problems = [f"{connector} not connected" for connector in sorted(expected - connected - indeterminate.keys())]
+    problems += [f"unexpected {connector} connected" for connector in sorted(connected - expected)]
+    problems += [indeterminate[connector] for connector in sorted(indeterminate)]
+    return ', '.join(problems) if problems else True
+
+
 def check_cpu_governor(*_, **__):
     if platform.system() in ('Darwin', 'Windows'):
         return NOT_IMPLEMENTED
@@ -961,6 +1194,8 @@ start_checks = (
     (check_dram, Status.WARN, 'dram size', 'Total RAM does not match machine.dram_gb. A DIMM may have failed or been removed/added'),
     (check_usb_devices, Status.WARN, 'usb devices', 'An unexpected USB device is connected. Review the machine.usb_devices allowlist and remove or account for the new device'),
     (check_pci_devices, Status.WARN, 'pci devices', 'An unexpected PCI device is present. Review the machine.pci_devices allowlist and remove or account for the new card'),
+    (check_display, Status.WARN, 'display', 'The display in machine.display is not available, has a different default screen or its screens do not match machine.display.screens (missing, changed resolution or unknown screen). Make sure the GMT user is automatically logged into a graphical session after every reboot and check the screen settings. With machine.display set to false a running X11 or Wayland display was found instead (stop the display manager / graphical session for headless measurements), /proc/net/unix could not be read or the sockets in the /run/user/<uid> directory of another user could not be checked for a Wayland display (log out that user or run the check with access to the directory)'),
+    (check_monitors, Status.WARN, 'monitors', 'The connected monitors do not match machine.monitors (set to false to require that no monitor is connected). Check which monitors are plugged in via /sys/class/drm/card*-*/status'),
     (check_cpu_governor, Status.WARN, 'cpu governor', 'At least one CPU core is not using the expected scaling governor set in machine.cpu_governor (set to false to require that no scaling governor is active). This can cause significant measurement variance'),
     (check_cpu_smt, Status.WARN, 'cpu smt', 'Hyper-Threading / SMT state does not match machine.cpu_smt. This affects core count and benchmark reproducibility'),
     (check_cpu_turbo_boost, Status.WARN, 'cpu turbo boost', 'CPU turbo boost state does not match machine.cpu_turbo_boost. Unexpected boost can cause power and timing variance in measurements'),
@@ -976,6 +1211,7 @@ start_checks = (
     (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
     (check_tty_attached, Status.WARN, 'tty attached', 'GMT runs with a TTY attached. This will create relevant overhead. This is usually what you want in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
+    (check_other_login_sessions, Status.WARN, 'other login sessions', 'There are login sessions on this machine other than the one GMT runs in (local console, graphical or remote, also of the GMT user itself). Their processes can create noise during measurements and nobody should use a measurement machine while it measures. Only if machine.display is configured, the graphical sessions of the GMT user are allowed. Check with "loginctl list-sessions" and "who" and close these sessions'),
 )
 
 end_checks = (
@@ -983,6 +1219,7 @@ end_checks = (
     (check_steal_time, Status.ERROR, 'cpu steal time', 'The CPU has accounted steal time. This means the measurement could have been interrupted and / or the VM that you are running in halted. This will lead to broken measurement data as time jumps can occur'),
     (check_guest_time, Status.ERROR, 'cpu guest time', 'The CPU has accounted guest time. This means this machine itself ran a virtual CPU for a guest OS during the measurement, which can steal CPU cycles from GMT and lead to broken measurement data as time jumps can occur'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
+    (check_other_login_sessions, Status.WARN, 'other login sessions', 'There are login sessions on this machine other than the one GMT runs in (local console, graphical or remote, also of the GMT user itself). Their processes can create noise during measurements and nobody should use a measurement machine while it measures. Only if machine.display is configured, the graphical sessions of the GMT user are allowed. Check with "loginctl list-sessions" and "who" and close these sessions'),
     (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
     (check_edac_errors, Status.WARN, 'edac memory errors', EDAC_ERRORS_MESSAGE),
     (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
@@ -1005,6 +1242,8 @@ end_checks = (
         check_kernel_tainted,
         check_usb_devices,
         check_pci_devices,
+        check_display,
+        check_monitors,
     )
 )
 
@@ -1096,7 +1335,7 @@ def system_check(mode='start', system_check_threshold=3, disabled_checks=None, r
             if retval is NOT_CONFIGURED:
                 output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not configured in config.yml)"
             elif retval is NOT_IMPLEMENTED:
-                output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not implemented on this platform. Switch to Linux, if possible, to enable this check.)"
+                output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not implemented on this platform)"
             elif not failed:
                 output = f"{TerminalColors.OKGREEN}OK{TerminalColors.ENDC}"
             else:

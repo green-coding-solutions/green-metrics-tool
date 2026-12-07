@@ -1,4 +1,7 @@
+import io
+import os
 import platform
+import re
 import shutil
 import subprocess
 from collections import namedtuple
@@ -271,3 +274,295 @@ def test_package_throttle_count_partial_read_still_checks_rest(monkeypatch, tmp_
     _write_throttle_counters(tmp_path, 'package_throttle_count', ['garbage', 0])
     _patch_cpu_sysfs(monkeypatch, tmp_path)
     assert system_checks.check_package_throttle_count() is True
+
+def _patch_display(monkeypatch, display_config, xdpyinfo_result=None, installed=True):
+    # xdpyinfo_result is (returncode, stdout, stderr)
+    calls = []
+    def fake_run(*_, env=None, **__):
+        calls.append(env)
+        returncode, stdout, stderr = xdpyinfo_result
+        return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'shutil', SimpleNamespace(**{**vars(shutil), 'which': lambda _: '/usr/bin/xdpyinfo' if installed else None}))
+    monkeypatch.setattr(system_checks, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'display': display_config}}))
+    return calls
+
+def _xdpyinfo(default_screen, screens):
+    # Shortened xdpyinfo output. screens is a list of resolutions, index = screen number
+    output = f"name of display:    :0.{default_screen}\nversion number:    11.0\ndefault screen number:    {default_screen}\nnumber of screens:    {len(screens)}\n"
+    for number, resolution in enumerate(screens):
+        output += f"\nscreen #{number}:\n  dimensions:    {resolution} pixels (270x203 millimeters)\n  resolution:    96x96 dots per inch\n  depth of root window:    24 planes\n"
+    return output
+
+def test_display_not_configured(monkeypatch):
+    _patch_display(monkeypatch, None)
+    assert system_checks.check_display() == system_checks.NOT_CONFIGURED
+
+def test_display_matches_passes(monkeypatch):
+    calls = _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() is True
+    assert calls[0]['DISPLAY'] == ':0.0'
+
+def test_display_without_screen_number_expects_screen_0(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() is True
+
+def test_display_multiple_screens_passes(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.1', 'screens': {0: '1024x768', '1': '1920x1080'}}, (0, _xdpyinfo(1, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() is True
+
+def test_display_wrong_default_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.1', 'screens': {0: '1024x768', 1: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() == 'default screen=0 (expected 1)'
+
+def test_display_changed_resolution_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() == 'screen 0=1024x768 (expected 1920x1080)'
+
+def test_display_missing_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768', 1: '1920x1080'}}, (0, _xdpyinfo(0, ['1024x768']), ''))
+    assert system_checks.check_display() == 'screen 1 missing'
+
+def test_display_unknown_screen_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (0, _xdpyinfo(0, ['1024x768', '1920x1080']), ''))
+    assert system_checks.check_display() == 'unknown screen 1=1920x1080'
+
+def test_display_not_available_fails(monkeypatch):
+    # e.g. automatic login failed after reboot and only the display manager login screen owns the X server
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, (1, '', 'xdpyinfo:  unable to open display ":0.0".'))
+    assert system_checks.check_display() == ':0.0 not available (xdpyinfo:  unable to open display ":0.0".)'
+
+def test_display_invalid_name_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': '0', 'screens': {0: '1024x768'}})
+    assert system_checks.check_display() == "invalid machine.display.name '0' (expected e.g. ':0.0')"
+
+def test_display_xdpyinfo_missing_fails(monkeypatch):
+    _patch_display(monkeypatch, {'name': ':0.0', 'screens': {0: '1024x768'}}, installed=False)
+    assert system_checks.check_display() == 'xdpyinfo not installed (package x11-utils)'
+
+def test_display_check_runs_at_end():
+    assert system_checks.check_display in [check[0] for check in system_checks.end_checks]
+
+def _patch_proc_net_unix(monkeypatch, display_config, socket_paths, unreadable_dirs=(), real_dirs=()):
+    # Writes a fake /proc/net/unix with one bound socket per path (None = unnamed socket).
+    # socket_paths=None makes /proc/net/unix unreadable. Files below unreadable_dirs raise PermissionError on stat.
+    # stat only touches the real filesystem below real_dirs (temporary dirs of a test). All other paths are synthetic
+    # and do not exist, so the result does not depend on the host (e.g. a real but unreadable /run/user/1000)
+    lines = ['Num       RefCount Protocol Flags    Type St Inode Path']
+    for inode, path in enumerate(socket_paths or []):
+        lines.append(f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode}{' ' + path if path else ''}")
+    real_open = open
+    def fake_open(file, *args, **kwargs):
+        if file == '/proc/net/unix':
+            if socket_paths is None:
+                raise PermissionError(13, 'Permission denied', file)
+            return io.StringIO('\n'.join(lines) + '\n')
+        return real_open(file, *args, **kwargs)
+    def fake_stat(path, *args, **kwargs):
+        if any(str(path).startswith(f"{directory}/") for directory in unreadable_dirs):
+            raise PermissionError(13, 'Permission denied', path)
+        if any(str(path).startswith(f"{directory}/") for directory in real_dirs):
+            return os.stat(path, *args, **kwargs)
+        raise FileNotFoundError(2, 'No such file or directory', path)
+    monkeypatch.setattr(system_checks, 'os', SimpleNamespace(**{**vars(os), 'stat': fake_stat}))
+    monkeypatch.setattr(system_checks, 'open', fake_open, raising=False)
+    _patch_display(monkeypatch, display_config, installed=False) # display: false must not need xdpyinfo
+
+def test_display_false_no_display_passes(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, [None, '/var/run/docker.sock', '/run/user/1000/bus'])
+    assert system_checks.check_display() is True
+
+def test_display_false_x11_running_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['@/tmp/.X11-unix/X0', '/tmp/.X11-unix/X0', '/tmp/.X11-unix/X0'])
+    assert system_checks.check_display() == 'display available: X11 :0'
+
+def test_display_false_wayland_running_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1000/wayland-0', '/tmp/.X11-unix/X1'])
+    assert system_checks.check_display() == 'display available: Wayland /run/user/1000/wayland-0, X11 :1'
+
+def test_display_false_custom_named_wayland_running_fails(monkeypatch, tmp_path):
+    # Wayland sockets can have any name. libwayland always creates '<socket>.lock' next to the socket
+    (tmp_path / 'benchmark-display.lock').touch()
+    _patch_proc_net_unix(monkeypatch, False, [str(tmp_path / 'benchmark-display'), str(tmp_path / 'bus')], real_dirs=[tmp_path])
+    assert system_checks.check_display() == f"display available: Wayland {tmp_path / 'benchmark-display'}"
+
+def test_display_false_ignores_wayland_lock_files(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1000/wayland-0.lock', '/tmp/.X11-unix/X0-lock'])
+    assert system_checks.check_display() is True
+
+def test_display_false_socket_path_with_spaces(monkeypatch, tmp_path):
+    socket_dir = tmp_path / 'my compositor'
+    socket_dir.mkdir()
+    (socket_dir / 'benchmark display.lock').touch()
+    _patch_proc_net_unix(monkeypatch, False, [str(socket_dir / 'benchmark display')], real_dirs=[tmp_path])
+    assert system_checks.check_display() == f"display available: Wayland {socket_dir / 'benchmark display'}"
+
+def test_display_false_proc_net_unix_unreadable_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, None)
+    assert system_checks.check_display() == "/proc/net/unix not readable ([Errno 13] Permission denied: '/proc/net/unix')"
+
+def test_display_false_unreadable_user_runtime_dir_fails(monkeypatch):
+    # Another user's session: its sockets are listed, but the 0700 runtime dir hides a possible Wayland lock file
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1001/bus', '/run/user/1001/pulse/native', '/run/user/1002/bus'], unreadable_dirs=['/run/user/1001', '/run/user/1002'])
+    assert system_checks.check_display() == 'sockets in /run/user/1001, /run/user/1002 cannot be checked for a Wayland display (permission denied)'
+
+def test_display_false_unreadable_dir_outside_run_user_passes(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/containerd/containerd.sock'], unreadable_dirs=['/run/containerd'])
+    assert system_checks.check_display() is True
+
+def test_display_false_reports_display_and_unreadable_user_runtime_dir(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['@/tmp/.X11-unix/X0', '/run/user/1001/bus'], unreadable_dirs=['/run/user/1001'])
+    assert system_checks.check_display() == 'display available: X11 :0, sockets in /run/user/1001 cannot be checked for a Wayland display (permission denied)'
+
+def _patch_monitors(monkeypatch, tmp_path, monitors_config, connectors):
+    # connectors maps sysfs entry name -> status (None = entry without status file, e.g. the GPU itself)
+    drm_dir = tmp_path / 'drm'
+    drm_dir.mkdir()
+    for name, status in connectors.items():
+        (drm_dir / name).mkdir()
+        if status is not None:
+            (drm_dir / name / 'status').write_text(f"{status}\n", encoding='utf-8')
+    real_join = os.path.join
+    fake_os_path = SimpleNamespace(**{**vars(os.path),
+        'isdir': lambda p: os.path.isdir(drm_dir if p == '/sys/class/drm' else p),
+        'join': lambda a, *p: real_join(drm_dir if a == '/sys/class/drm' else a, *p),
+    })
+    fake_os = SimpleNamespace(**{**vars(os), 'path': fake_os_path,
+        'listdir': lambda p: os.listdir(drm_dir if p == '/sys/class/drm' else p)})
+    monkeypatch.setattr(system_checks, 'os', fake_os)
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'monitors': monitors_config}}))
+
+def test_monitors_not_configured(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, None, {'card1-HDMI-A-1': 'connected'})
+    assert system_checks.check_monitors() == system_checks.NOT_CONFIGURED
+
+def test_monitors_false_none_connected_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1': None, 'card1-HDMI-A-1': 'disconnected', 'card1-DP-1': 'disconnected'})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_false_unknown_status_fails(monkeypatch, tmp_path):
+    # unknown means the driver cannot detect the state, so a monitor could be connected
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1-HDMI-A-1': 'disconnected', 'card1-DP-1': 'unknown', 'card1-DP-2': ''})
+    assert system_checks.check_monitors() == 'card1-DP-1 status unknown, card1-DP-2 status empty'
+
+def test_monitors_list_unknown_status_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'unknown'})
+    assert system_checks.check_monitors() == 'card1-DP-1 status unknown'
+
+def test_monitors_unreadable_status_fails(monkeypatch, tmp_path):
+    # A connector entry without status file stands in for any OSError on reading it
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1-HDMI-A-1': None})
+    assert system_checks.check_monitors().startswith('card1-HDMI-A-1 status not readable ([Errno 2] No such file or directory')
+
+def test_monitors_unreadable_drm_dir_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {})
+    def raise_permission_error(_):
+        raise PermissionError(13, 'Permission denied', '/sys/class/drm')
+    monkeypatch.setattr(system_checks.os, 'listdir', raise_permission_error)
+    assert system_checks.check_monitors() == "/sys/class/drm not readable ([Errno 13] Permission denied: '/sys/class/drm')"
+
+def test_monitors_false_without_drm_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_false_connected_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1': None, 'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'disconnected'})
+    assert system_checks.check_monitors() == 'unexpected card1-HDMI-A-1 connected'
+
+def test_monitors_list_matches_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'connected', 'card1-DP-2': 'disconnected'})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_list_mismatch_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'disconnected', 'card1-DP-2': 'connected'})
+    assert system_checks.check_monitors() == 'card1-DP-1 not connected, unexpected card1-DP-2 connected'
+
+def test_monitors_check_runs_at_end():
+    assert system_checks.check_monitors in [check[0] for check in system_checks.end_checks]
+
+def _patch_login_sessions(monkeypatch, sessions, utmp=(), own_session='2', process_sessions=None, display_config=None,
+                          own_uid=1000, own_pids=(4000, 3999, 1), dead_pids=(), loginctl_installed=True, loginctl_returncode=0):
+    # sessions maps logind session id -> (Name, UID, Class, Type, RemoteHost)
+    # utmp is a list of (name, terminal, host, pid) as psutil.users() returns them
+    # process_sessions maps pid -> logind session id read from /proc/<pid>/cgroup. own_session is the one of GMT
+    process_sessions = {'self': own_session, **(process_sessions or {})}
+    def fake_run(cmd, *_, **__):
+        if cmd[:2] == ['loginctl', 'list-sessions']:
+            stdout = ''.join(f"{session_id} {uid} {name} seat0 tty2\n" for session_id, (name, uid, *_) in sessions.items())
+            return subprocess.CompletedProcess(cmd, loginctl_returncode, stdout=stdout, stderr='')
+        if cmd[:2] == ['loginctl', 'show-session']:
+            name, uid, session_class, session_type, remote_host = sessions[cmd[2]]
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"Name={name}\nUID={uid}\nClass={session_class}\nType={session_type}\nRemoteHost={remote_host}\n", stderr='')
+        raise AssertionError(f"unexpected command {cmd}")
+    real_open = open
+    def fake_open(file, *args, **kwargs):
+        if match := re.fullmatch(r'/proc/(.+)/cgroup', str(file)):
+            if (session_id := process_sessions.get(match.group(1) if match.group(1) == 'self' else int(match.group(1)))) is None:
+                return io.StringIO('0::/user.slice/user-1000.slice/user@1000.service/app.slice/green-coding-client.service\n')
+            return io.StringIO(f"0::/user.slice/user-1000.slice/session-{session_id}.scope\n")
+        return real_open(file, *args, **kwargs)
+    monkeypatch.setattr(system_checks, 'open', fake_open, raising=False)
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'shutil', SimpleNamespace(**{**vars(shutil), 'which': lambda _: '/usr/bin/loginctl' if loginctl_installed else None}))
+    monkeypatch.setattr(system_checks, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
+    monkeypatch.setattr(system_checks, 'os', SimpleNamespace(**{**vars(os), 'getuid': lambda: own_uid, 'getpid': lambda: own_pids[0]}))
+    monkeypatch.setattr(system_checks, 'psutil', SimpleNamespace(**{**vars(system_checks.psutil),
+        'users': lambda: [SimpleNamespace(name=name, terminal=terminal, host=host, pid=pid) for name, terminal, host, pid in utmp],
+        'Process': lambda: SimpleNamespace(parents=lambda: [SimpleNamespace(pid=pid) for pid in own_pids[1:]]),
+        'pid_exists': lambda pid: pid not in dead_pids,
+    }))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'display': display_config}}))
+
+def test_login_sessions_only_own_session_passes(monkeypatch):
+    # GMT started from SSH session 2. Its utmp entry belongs to the sshd process GMT descends from
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', '10.0.0.5'), '3': ('gmt', 1000, 'manager', 'unspecified', '')},
+                          utmp=[('gmt', 'pts/0', '10.0.0.5', 3999)])
+    assert system_checks.check_other_login_sessions() is True
+
+def test_login_sessions_ignores_greeter_and_background(monkeypatch):
+    _patch_login_sessions(monkeypatch, {'c1': ('gdm', 120, 'greeter', 'wayland', ''), '4': ('root', 0, 'background', 'unspecified', '')}, own_session=None)
+    assert system_checks.check_other_login_sessions() is True
+
+def test_login_sessions_second_session_of_gmt_user_fails(monkeypatch):
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', '10.0.0.5'), '5': ('gmt', 1000, 'user', 'tty', '10.0.0.9')})
+    assert system_checks.check_other_login_sessions() == 'gmt (session 5, tty from 10.0.0.9)'
+
+def test_login_sessions_other_users_fail(monkeypatch):
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', ''), '7': ('bob', 1001, 'user', 'tty', ''), '8': ('root', 0, 'user-early', 'unspecified', '')})
+    assert system_checks.check_other_login_sessions() == 'bob (session 7, tty), root (session 8, unspecified)'
+
+def test_login_sessions_cluster_client_without_session_fails_on_any_login(monkeypatch):
+    # The cluster client runs as systemd user service and belongs to no session, so every login is an other one
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', '')}, own_session=None)
+    assert system_checks.check_other_login_sessions() == 'gmt (session 2, tty)'
+
+def test_login_sessions_graphical_session_of_gmt_user_allowed_with_display(monkeypatch):
+    sessions = {'2': ('gmt', 1000, 'user', 'wayland', ''), '3': ('gmt', 1000, 'user', 'x11', ''), '4': ('bob', 1001, 'user', 'x11', '')}
+    _patch_login_sessions(monkeypatch, sessions, own_session=None, display_config={'name': ':0.0', 'screens': {0: '1024x768'}})
+    assert system_checks.check_other_login_sessions() == 'bob (session 4, x11)'
+
+def test_login_sessions_graphical_session_of_gmt_user_fails_without_display(monkeypatch):
+    for display_config in (None, False):
+        _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'wayland', '')}, own_session=None, display_config=display_config)
+        assert system_checks.check_other_login_sessions() == 'gmt (session 2, wayland)'
+
+def test_login_sessions_utmp_without_logind_fails(monkeypatch):
+    _patch_login_sessions(monkeypatch, {}, utmp=[('gmt', 'pts/0', '10.0.0.5', 3999), ('gmt', 'pts/1', '10.0.0.9', 5000), ('alice', 'tty1', '', 5001)],
+                          own_session=None, loginctl_installed=False)
+    assert system_checks.check_other_login_sessions() == 'alice (tty1), gmt (pts/1 from 10.0.0.9)'
+
+def test_login_sessions_utmp_deduplicated_with_logind_and_own_session(monkeypatch):
+    # utmp entries of sessions already known to logind and of GMT's own session are not reported a second time
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', ''), '7': ('bob', 1001, 'user', 'tty', '')},
+                          utmp=[('bob', 'pts/1', '', 5000), ('gmt', 'pts/0', '', 5001)], process_sessions={5000: '7', 5001: '2'})
+    assert system_checks.check_other_login_sessions() == 'bob (session 7, tty)'
+
+def test_login_sessions_stale_utmp_entry_ignored(monkeypatch):
+    _patch_login_sessions(monkeypatch, {}, utmp=[('bob', 'pts/1', '', 5000)], dead_pids=(5000,), loginctl_returncode=1)
+    assert system_checks.check_other_login_sessions() is True
+
+def test_login_sessions_check_runs_at_start_and_end():
+    assert system_checks.check_other_login_sessions in [check[0] for check in system_checks.start_checks]
+    assert system_checks.check_other_login_sessions in [check[0] for check in system_checks.end_checks]
