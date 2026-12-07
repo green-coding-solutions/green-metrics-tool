@@ -783,6 +783,32 @@ def check_pci_devices(*_, **__):
     return True
 
 
+X11_SOCKET_REGEX = re.compile(r'^@?/tmp/\.X11-unix/X(\d+)$')
+WAYLAND_SOCKET_REGEX = re.compile(r'/(wayland-\d+)$')
+
+def get_available_displays():
+    # Returns the X11 and Wayland displays that currently have a listening socket.
+    # /proc/net/unix lists only sockets that are bound by a running process, so stale socket files left in
+    # /tmp/.X11-unix by a crashed server are ignored. X servers on Linux additionally bind an abstract socket
+    # (shown with a leading @), which is found even if the socket file was deleted.
+    # Note: /proc/net/unix is per network namespace, so this must run on the host and not inside a container.
+    displays = set()
+    try:
+        with open('/proc/net/unix', 'r', encoding='utf-8') as f:
+            next(f, None) # header
+            for line in f:
+                fields = line.split()
+                if len(fields) < 8:
+                    continue # unnamed socket
+                path = fields[7]
+                if x11_match := X11_SOCKET_REGEX.match(path):
+                    displays.add(f"X11 :{x11_match.group(1)}")
+                elif wayland_match := WAYLAND_SOCKET_REGEX.search(path):
+                    displays.add(f"Wayland {wayland_match.group(1)}")
+    except OSError:
+        pass
+    return sorted(displays)
+
 DISPLAY_NAME_REGEX = re.compile(r'^[^:]*:\d+(?:\.(\d+))?$') # [host]:display[.screen]
 
 def check_display(*_, **__):
@@ -792,9 +818,14 @@ def check_display(*_, **__):
     # The display can only be opened if a graphical session owns it. If e.g. the automatic login failed after a
     # reboot only the login screen of the display manager runs and the display is missing.
     # Works for X.org and for Wayland through XWayland
+    # machine.display: false instead asserts that no display is available at all. This must work without xdpyinfo,
+    # as headless machines typically do not have x11-utils installed.
     if platform.system() in ('Darwin', 'Windows'):
         return NOT_IMPLEMENTED
     config = GlobalConfig().config.get('machine', {}).get('display')
+    if config is False:
+        available_displays = get_available_displays()
+        return f"display available: {', '.join(available_displays)}" if available_displays else True
     if not config:
         return NOT_CONFIGURED
     name = str(config.get('name', ''))
@@ -832,6 +863,37 @@ def check_display(*_, **__):
         if screen not in expected_screens:
             problems.append(f"unknown screen {screen}={resolution}")
 
+    return ', '.join(problems) if problems else True
+
+
+DRM_CONNECTOR_REGEX = re.compile(r'^card\d+-.+$') # e.g. card1-HDMI-A-1. Plain cardN entries are the GPUs themselves
+
+def check_monitors(*_, **__):
+    # machine.monitors lists the DRM connectors (as named in /sys/class/drm) that must have a monitor connected.
+    # All other connectors must be disconnected. false asserts that no monitor is connected at all.
+    # Reads the kernel connector state, so it works without X11 / Wayland and without a logged in user.
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    config = GlobalConfig().config.get('machine', {}).get('monitors')
+    if config is None:
+        return NOT_CONFIGURED
+    expected = {str(connector) for connector in (config or [])}
+
+    connected = set()
+    drm_dir = '/sys/class/drm'
+    if os.path.isdir(drm_dir):
+        for entry in os.listdir(drm_dir):
+            if not DRM_CONNECTOR_REGEX.match(entry):
+                continue
+            try:
+                with open(os.path.join(drm_dir, entry, 'status'), 'r', encoding='utf-8') as f:
+                    if f.read().strip() == 'connected':
+                        connected.add(entry)
+            except OSError:
+                continue
+
+    problems = [f"{connector} not connected" for connector in sorted(expected - connected)]
+    problems += [f"unexpected {connector} connected" for connector in sorted(connected - expected)]
     return ', '.join(problems) if problems else True
 
 
@@ -1013,7 +1075,8 @@ start_checks = (
     (check_dram, Status.WARN, 'dram size', 'Total RAM does not match machine.dram_gb. A DIMM may have failed or been removed/added'),
     (check_usb_devices, Status.WARN, 'usb devices', 'An unexpected USB device is connected. Review the machine.usb_devices allowlist and remove or account for the new device'),
     (check_pci_devices, Status.WARN, 'pci devices', 'An unexpected PCI device is present. Review the machine.pci_devices allowlist and remove or account for the new card'),
-    (check_display, Status.WARN, 'display', 'The display in machine.display is not available, has a different default screen or its screens do not match machine.display.screens (missing, changed resolution or unknown screen). Make sure the GMT user is automatically logged into a graphical session after every reboot and check the screen settings'),
+    (check_display, Status.WARN, 'display', 'The display in machine.display is not available, has a different default screen or its screens do not match machine.display.screens (missing, changed resolution or unknown screen). Make sure the GMT user is automatically logged into a graphical session after every reboot and check the screen settings. With machine.display set to false a running X11 or Wayland display was found instead. Stop the display manager / graphical session for headless measurements'),
+    (check_monitors, Status.WARN, 'monitors', 'The connected monitors do not match machine.monitors (set to false to require that no monitor is connected). Check which monitors are plugged in via /sys/class/drm/card*-*/status'),
     (check_cpu_governor, Status.WARN, 'cpu governor', 'At least one CPU core is not using the expected scaling governor set in machine.cpu_governor (set to false to require that no scaling governor is active). This can cause significant measurement variance'),
     (check_cpu_smt, Status.WARN, 'cpu smt', 'Hyper-Threading / SMT state does not match machine.cpu_smt. This affects core count and benchmark reproducibility'),
     (check_cpu_turbo_boost, Status.WARN, 'cpu turbo boost', 'CPU turbo boost state does not match machine.cpu_turbo_boost. Unexpected boost can cause power and timing variance in measurements'),
@@ -1059,6 +1122,7 @@ end_checks = (
         check_usb_devices,
         check_pci_devices,
         check_display,
+        check_monitors,
     )
 )
 

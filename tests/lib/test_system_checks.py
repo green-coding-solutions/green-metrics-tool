@@ -1,3 +1,5 @@
+import io
+import os
 import platform
 import shutil
 import subprocess
@@ -340,3 +342,78 @@ def test_display_xdpyinfo_missing_fails(monkeypatch):
 
 def test_display_check_runs_at_end():
     assert system_checks.check_display in [check[0] for check in system_checks.end_checks]
+
+def _patch_proc_net_unix(monkeypatch, display_config, socket_paths):
+    # Writes a fake /proc/net/unix with one bound socket per path (None = unnamed socket)
+    lines = ['Num       RefCount Protocol Flags    Type St Inode Path']
+    for inode, path in enumerate(socket_paths):
+        lines.append(f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode}{' ' + path if path else ''}")
+    real_open = open
+    def fake_open(file, *args, **kwargs):
+        if file == '/proc/net/unix':
+            return io.StringIO('\n'.join(lines) + '\n')
+        return real_open(file, *args, **kwargs)
+    monkeypatch.setattr(system_checks, 'open', fake_open, raising=False)
+    _patch_display(monkeypatch, display_config, installed=False) # display: false must not need xdpyinfo
+
+def test_display_false_no_display_passes(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, [None, '/var/run/docker.sock', '/run/user/1000/bus'])
+    assert system_checks.check_display() is True
+
+def test_display_false_x11_running_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['@/tmp/.X11-unix/X0', '/tmp/.X11-unix/X0', '/tmp/.X11-unix/X0'])
+    assert system_checks.check_display() == 'display available: X11 :0'
+
+def test_display_false_wayland_running_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1000/wayland-0', '/tmp/.X11-unix/X1'])
+    assert system_checks.check_display() == 'display available: Wayland wayland-0, X11 :1'
+
+def test_display_false_ignores_wayland_lock_files(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1000/wayland-0.lock', '/tmp/.X11-unix/X0-lock'])
+    assert system_checks.check_display() is True
+
+def _patch_monitors(monkeypatch, tmp_path, monitors_config, connectors):
+    # connectors maps sysfs entry name -> status (None = entry without status file, e.g. the GPU itself)
+    drm_dir = tmp_path / 'drm'
+    drm_dir.mkdir()
+    for name, status in connectors.items():
+        (drm_dir / name).mkdir()
+        if status is not None:
+            (drm_dir / name / 'status').write_text(f"{status}\n", encoding='utf-8')
+    real_join = os.path.join
+    fake_os_path = SimpleNamespace(**{**vars(os.path),
+        'isdir': lambda p: os.path.isdir(drm_dir if p == '/sys/class/drm' else p),
+        'join': lambda a, *p: real_join(drm_dir if a == '/sys/class/drm' else a, *p),
+    })
+    fake_os = SimpleNamespace(**{**vars(os), 'path': fake_os_path,
+        'listdir': lambda p: os.listdir(drm_dir if p == '/sys/class/drm' else p)})
+    monkeypatch.setattr(system_checks, 'os', fake_os)
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'monitors': monitors_config}}))
+
+def test_monitors_not_configured(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, None, {'card1-HDMI-A-1': 'connected'})
+    assert system_checks.check_monitors() == system_checks.NOT_CONFIGURED
+
+def test_monitors_false_none_connected_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1': None, 'card1-HDMI-A-1': 'disconnected', 'card1-DP-1': 'unknown'})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_false_without_drm_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_false_connected_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1': None, 'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'disconnected'})
+    assert system_checks.check_monitors() == 'unexpected card1-HDMI-A-1 connected'
+
+def test_monitors_list_matches_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'connected', 'card1-DP-2': 'disconnected'})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_list_mismatch_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'disconnected', 'card1-DP-2': 'connected'})
+    assert system_checks.check_monitors() == 'card1-DP-1 not connected, unexpected card1-DP-2 connected'
+
+def test_monitors_check_runs_at_end():
+    assert system_checks.check_monitors in [check[0] for check in system_checks.end_checks]
