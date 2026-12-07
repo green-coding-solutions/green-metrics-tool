@@ -71,6 +71,7 @@ runs:
         echo "version=${version}" >> "$GITHUB_OUTPUT"
 
     - name: setup_python
+      id: setup_python # referenced by the cache keys below, so a python version change invalidates them
       if: inputs.task == 'setup' || inputs.task == 'all'
       uses: actions/setup-python@v7
       with:
