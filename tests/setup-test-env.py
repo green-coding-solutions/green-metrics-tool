@@ -28,6 +28,9 @@ base_compose_path = os.path.join(current_dir, f"../docker/{BASE_COMPOSE_NAME}")
 test_compose_path = os.path.join(current_dir, f"../docker/{TEST_COMPOSE_NAME}")
 # Same location as gmt_pip_cache_dir in lib/install_shared.sh. Read by the gunicorn docker build
 gmt_pip_cache_dir = os.environ.get('PIP_CACHE_DIR') or os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'pip')
+# Must be absolute: compose resolves a relative additional_contexts path against docker/. Relative paths are resolved
+# against the repo root, like the install scripts do
+gmt_pip_cache_dir = os.path.normpath(os.path.join(repo_root, gmt_pip_cache_dir))
 base_frontend_config_path = os.path.join(current_dir, f'../{BASE_FRONTEND_CONFIG_NAME}')
 test_frontend_config_path = os.path.join(current_dir, TEST_FRONTEND_CONFIG_NAME)
 

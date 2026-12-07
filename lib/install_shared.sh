@@ -59,6 +59,11 @@ install_cluster_client_service=false
 # This is the default pip cache location on Linux. On macOS pip defaults to ~/Library/Caches/pip, so we pass it
 # explicitly to the pip calls below to use the same location on all platforms.
 gmt_pip_cache_dir="${PIP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pip}"
+# Must be absolute: compose resolves a relative additional_contexts path against docker/, while mkdir and pip resolve it
+# against the current directory (the repo root, as the install scripts are run from there)
+if [[ $gmt_pip_cache_dir != /* ]]; then
+    gmt_pip_cache_dir="${PWD}/${gmt_pip_cache_dir}"
+fi
 
 function print_message {
     echo ""
