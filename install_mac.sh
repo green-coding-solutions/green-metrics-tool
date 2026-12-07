@@ -27,12 +27,6 @@ build_containers
 
 if [[ $activate_scenario_runner == true ]] ; then
 
-    print_message "Installing needed binaries for building ..."
-    if ! command -v stdbuf &> /dev/null; then
-        print_message "Trying to install 'coreutils' via homebrew. If this fails (because you do not have brew or use another package manager), please install it manually ..."
-        brew install coreutils
-    fi
-
     print_message "Building C libs"
     make -B -C "lib/c" # -B: always rebuild, stale or empty .o files would otherwise be considered up to date
 
