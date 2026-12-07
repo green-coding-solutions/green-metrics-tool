@@ -149,10 +149,18 @@ machine:
   # screens must list every screen with the resolution reported by `DISPLAY=:0.0 xdpyinfo | grep -A1 "^screen #"`.
   # Missing, changed and unknown screens fail the check.
   # Useful for GUI benchmarking machines, where the GMT user must be logged into a graphical session after every reboot.
+  # Set to false to instead require that no X11 or Wayland display is running (headless machines). Does not need xdpyinfo.
   # display:
   #   name: ":0.0"
   #   screens:
   #     0: "1024x768"
+
+  # Optional: if set, system_checks warns when the connected monitors differ. Lists the DRM connectors that must have
+  # a monitor connected, as named in /sys/class/drm. All other connectors must be disconnected.
+  # Set to false to require that no monitor is connected at all. Find the names with:
+  # `grep -H . /sys/class/drm/card*-*/status`
+  # monitors:
+  #   - "card1-HDMI-A-1"
 
   # Optional: expected CPU scaling governor for all cores (e.g. "performance").
   # Warns if any core deviates. Common silent drift after reboots.
