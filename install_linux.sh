@@ -178,7 +178,7 @@ if [[ $activate_scenario_runner == true ]] ; then
     fi
 
     if [[ $install_nvidia_toolkit_headers == true && $distro == fedora ]]; then
-        sudo ln -s /usr/lib64/libnvidia-ml.so.1 /usr/lib64/libnvidia-ml.so
+        sudo ln -sf /usr/lib64/libnvidia-ml.so.1 /usr/lib64/libnvidia-ml.so
     fi
 
     print_message "Building C libs"
