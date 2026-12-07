@@ -405,12 +405,12 @@ METRIC_MAPPINGS = {
     "cpu_frequency_msr_component": {
         "clean_name": "CPU Frequency",
         "source": "msr",
-        "explanation": "CPU Frequency per core (Core_*) via MSR APERF/MPERF counters, averaged over the sampling interval. Optionally uncore frequency per package (Uncore_*) as instantaneous snapshot from MSR_UNCORE_PERF_STATUS"
+        "explanation": "(Legacy, provider removed) CPU Frequency per core (Core_*) via MSR APERF/MPERF counters, averaged over the sampling interval. Optionally uncore frequency per package (Uncore_*) as instantaneous snapshot from MSR_UNCORE_PERF_STATUS"
     },
     "cpu_frequency_perf_component": {
         "clean_name": "CPU Frequency",
         "source": "perf",
-        "explanation": "CPU Frequency per core (Core_*) via perf msr PMU APERF/MPERF, averaged over the sampling interval. Optionally uncore frequency per package (Uncore_*) via perf uncore clockticks, averaged over the sampling interval"
+        "explanation": "CPU Frequency per core (Core_*) via perf msr PMU APERF/MPERF, averaged over the sampling interval. Optionally uncore frequency per package (Uncore_*) as instantaneous snapshot from MSR_UNCORE_PERF_STATUS"
     },
     "cpu_throttling_thermal_msr_component": {
         "clean_name": "CPU Throttling (Thermal)",
