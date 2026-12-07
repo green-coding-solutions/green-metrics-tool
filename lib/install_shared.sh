@@ -541,7 +541,7 @@ function start_build_containers() {
     if [[ $build_docker_containers != true ]] ; then
         return
     fi
-    build_containers_log=$(mktemp -t gmt-docker-build.XXXXXX)
+    build_containers_log=$(mktemp "${TMPDIR:-/tmp}/gmt-docker-build.XXXXXX")
     print_message "Building / Updating docker containers in the background. Log: ${build_containers_log}"
     # set -m starts the job in its own process group (PGID = PID). So Ctrl+C in the terminal does not hit the docker CLI
     # directly, and stop_build_containers can terminate the whole tree (docker CLI and compose plugin) at once.
