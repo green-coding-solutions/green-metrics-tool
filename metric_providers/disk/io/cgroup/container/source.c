@@ -127,6 +127,7 @@ static void output_stats(container_t *containers, int length) {
         disk_io_t disk_io = get_disk_cgroup(containers[i].path, containers[i].name);
         printf("%ld%06ld %llu %llu %s\n", now.tv_sec, now.tv_usec, disk_io.rbytes, disk_io.wbytes, containers[i].id);
     }
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000);
 }
 
@@ -139,7 +140,8 @@ int main(int argc, char **argv) {
     char *containers_string = NULL;  // Dynamic buffer to store optarg
     container_t *containers = NULL;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
     user_id = getuid();
 
     static struct option long_options[] =

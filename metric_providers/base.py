@@ -27,7 +27,6 @@ class BaseMetricProvider:
         folder,
         metric_provider_executable='metric-provider-binary',
         sudo=False,
-        disable_buffer=True,
         skip_check=False,
     ):
         self._metric_name = metric_name
@@ -38,7 +37,6 @@ class BaseMetricProvider:
         self._metric_provider_executable = metric_provider_executable
         self._sudo = sudo
         self._has_started = False
-        self._disable_buffer = disable_buffer
         self._skip_check = skip_check
         self._ps = None
 
@@ -111,7 +109,7 @@ class BaseMetricProvider:
         with open(self._filename, 'r', encoding='utf-8') as file:
             csv_data = file.read()
 
-        # remove the last line from the string, as it may be broken due to the output buffering of the metrics reporter
+        # remove a trailing incomplete line: the provider is killed via SIGTERM/SIGKILL and may have been interrupted mid-write
         csv_data = csv_data[:csv_data.rfind('\n')]
 
         # pylint: disable=invalid-name
@@ -208,9 +206,6 @@ class BaseMetricProvider:
 
         if platform.system() == "Linux":
             call_string = f"taskset -c 0 {call_string}"
-
-        if self._disable_buffer:
-            call_string = f"stdbuf -o0 {call_string}"
 
         print(call_string)
 

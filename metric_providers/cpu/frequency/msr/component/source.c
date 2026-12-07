@@ -266,6 +266,7 @@ static void measure_freq(void) {
                    (unsigned long long)(ratio * UNCORE_RATIO_HZ),
                    uncore_domains[d].label);
         }
+        fflush(stdout); // write the complete sample in one write() call
     }
 }
 
@@ -302,7 +303,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     detect_cores();
 
