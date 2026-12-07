@@ -1335,7 +1335,7 @@ def system_check(mode='start', system_check_threshold=3, disabled_checks=None, r
             if retval is NOT_CONFIGURED:
                 output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not configured in config.yml)"
             elif retval is NOT_IMPLEMENTED:
-                output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not implemented on this platform. Switch to Linux, if possible, to enable this check.)"
+                output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not implemented on this platform)"
             elif not failed:
                 output = f"{TerminalColors.OKGREEN}OK{TerminalColors.ENDC}"
             else:
