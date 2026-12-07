@@ -800,6 +800,9 @@ def get_available_displays():
     # next to the socket. To see it GMT must be allowed to enter the directory of the socket, which typically is the
     # 0700 XDG_RUNTIME_DIR /run/user/<uid> of the user running the compositor. If this is not possible the directory
     # is reported as unverifiable, as it could hide a display.
+    # Unreadable directories outside /run/user are deliberately not reported: system daemons keep their sockets in
+    # root-only directories (e.g. Docker in /var/run/docker, /run/lvm, /run/udisks2), so the check would fail on every
+    # GMT machine. A custom-named Wayland socket in such a directory (e.g. /srv/compositor) is thus not detected.
     # Note: /proc/net/unix is per network namespace, so this must run on the host and not inside a container.
     paths = set()
     with open('/proc/net/unix', 'r', encoding='utf-8') as f:

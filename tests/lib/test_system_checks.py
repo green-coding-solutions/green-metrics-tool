@@ -343,9 +343,11 @@ def test_display_xdpyinfo_missing_fails(monkeypatch):
 def test_display_check_runs_at_end():
     assert system_checks.check_display in [check[0] for check in system_checks.end_checks]
 
-def _patch_proc_net_unix(monkeypatch, display_config, socket_paths, unreadable_dirs=()):
+def _patch_proc_net_unix(monkeypatch, display_config, socket_paths, unreadable_dirs=(), real_dirs=()):
     # Writes a fake /proc/net/unix with one bound socket per path (None = unnamed socket).
-    # socket_paths=None makes /proc/net/unix unreadable. Files below unreadable_dirs raise PermissionError on stat
+    # socket_paths=None makes /proc/net/unix unreadable. Files below unreadable_dirs raise PermissionError on stat.
+    # stat only touches the real filesystem below real_dirs (temporary dirs of a test). All other paths are synthetic
+    # and do not exist, so the result does not depend on the host (e.g. a real but unreadable /run/user/1000)
     lines = ['Num       RefCount Protocol Flags    Type St Inode Path']
     for inode, path in enumerate(socket_paths or []):
         lines.append(f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode}{' ' + path if path else ''}")
@@ -359,7 +361,9 @@ def _patch_proc_net_unix(monkeypatch, display_config, socket_paths, unreadable_d
     def fake_stat(path, *args, **kwargs):
         if any(str(path).startswith(f"{directory}/") for directory in unreadable_dirs):
             raise PermissionError(13, 'Permission denied', path)
-        return os.stat(path, *args, **kwargs)
+        if any(str(path).startswith(f"{directory}/") for directory in real_dirs):
+            return os.stat(path, *args, **kwargs)
+        raise FileNotFoundError(2, 'No such file or directory', path)
     monkeypatch.setattr(system_checks, 'os', SimpleNamespace(**{**vars(os), 'stat': fake_stat}))
     monkeypatch.setattr(system_checks, 'open', fake_open, raising=False)
     _patch_display(monkeypatch, display_config, installed=False) # display: false must not need xdpyinfo
@@ -379,7 +383,7 @@ def test_display_false_wayland_running_fails(monkeypatch):
 def test_display_false_custom_named_wayland_running_fails(monkeypatch, tmp_path):
     # Wayland sockets can have any name. libwayland always creates '<socket>.lock' next to the socket
     (tmp_path / 'benchmark-display.lock').touch()
-    _patch_proc_net_unix(monkeypatch, False, [str(tmp_path / 'benchmark-display'), str(tmp_path / 'bus')])
+    _patch_proc_net_unix(monkeypatch, False, [str(tmp_path / 'benchmark-display'), str(tmp_path / 'bus')], real_dirs=[tmp_path])
     assert system_checks.check_display() == f"display available: Wayland {tmp_path / 'benchmark-display'}"
 
 def test_display_false_ignores_wayland_lock_files(monkeypatch):
@@ -390,7 +394,7 @@ def test_display_false_socket_path_with_spaces(monkeypatch, tmp_path):
     socket_dir = tmp_path / 'my compositor'
     socket_dir.mkdir()
     (socket_dir / 'benchmark display.lock').touch()
-    _patch_proc_net_unix(monkeypatch, False, [str(socket_dir / 'benchmark display')])
+    _patch_proc_net_unix(monkeypatch, False, [str(socket_dir / 'benchmark display')], real_dirs=[tmp_path])
     assert system_checks.check_display() == f"display available: Wayland {socket_dir / 'benchmark display'}"
 
 def test_display_false_proc_net_unix_unreadable_fails(monkeypatch):
