@@ -18,8 +18,6 @@ requests==2.34.2
 uvicorn-worker==0.4.0
 cachetools==8.0.5
 cryptography==51.0.1
-cachetools==8.0.5
-cryptography==50.0.2
 energy-dependency-inspector==0.5.1
 
 pytest==9.1.1 # needed because we need to exit in db.py if tests run with wrong config
