@@ -73,11 +73,12 @@ function add_kernel_cmdline_params() {
 
 prepare_config
 
-start_build_containers # runs in the background, see wait_for_build_containers
-
 checkout_submodules
 
 setup_python
+
+# After setup_python, as its host pip install fills the pip cache the docker build reads (see docker/Dockerfile-gunicorn)
+start_build_containers # runs in the background, see wait_for_build_containers
 
 if [[ $activate_scenario_runner == true ]] ; then
     # All OS packages are collected first and then installed in a single package manager call, as every call

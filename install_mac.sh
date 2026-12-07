@@ -10,11 +10,12 @@ source lib/install_shared.sh
 
 prepare_config
 
-start_build_containers # runs in the background, see wait_for_build_containers
-
 checkout_submodules
 
 setup_python
+
+# After setup_python, as its host pip install fills the pip cache the docker build reads (see docker/Dockerfile-gunicorn)
+start_build_containers # runs in the background, see wait_for_build_containers
 
 if [[ $activate_scenario_runner == true ]] ; then
 
