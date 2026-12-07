@@ -1,6 +1,7 @@
 import io
 import os
 import platform
+import re
 import shutil
 import subprocess
 from collections import namedtuple
@@ -480,3 +481,88 @@ def test_monitors_list_mismatch_fails(monkeypatch, tmp_path):
 
 def test_monitors_check_runs_at_end():
     assert system_checks.check_monitors in [check[0] for check in system_checks.end_checks]
+
+def _patch_login_sessions(monkeypatch, sessions, utmp=(), own_session='2', process_sessions=None, display_config=None,
+                          own_uid=1000, own_pids=(4000, 3999, 1), dead_pids=(), loginctl_installed=True, loginctl_returncode=0):
+    # sessions maps logind session id -> (Name, UID, Class, Type, RemoteHost)
+    # utmp is a list of (name, terminal, host, pid) as psutil.users() returns them
+    # process_sessions maps pid -> logind session id read from /proc/<pid>/cgroup. own_session is the one of GMT
+    process_sessions = {'self': own_session, **(process_sessions or {})}
+    def fake_run(cmd, *_, **__):
+        if cmd[:2] == ['loginctl', 'list-sessions']:
+            stdout = ''.join(f"{session_id} {uid} {name} seat0 tty2\n" for session_id, (name, uid, *_) in sessions.items())
+            return subprocess.CompletedProcess(cmd, loginctl_returncode, stdout=stdout, stderr='')
+        if cmd[:2] == ['loginctl', 'show-session']:
+            name, uid, session_class, session_type, remote_host = sessions[cmd[2]]
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"Name={name}\nUID={uid}\nClass={session_class}\nType={session_type}\nRemoteHost={remote_host}\n", stderr='')
+        raise AssertionError(f"unexpected command {cmd}")
+    real_open = open
+    def fake_open(file, *args, **kwargs):
+        if match := re.fullmatch(r'/proc/(.+)/cgroup', str(file)):
+            if (session_id := process_sessions.get(match.group(1) if match.group(1) == 'self' else int(match.group(1)))) is None:
+                return io.StringIO('0::/user.slice/user-1000.slice/user@1000.service/app.slice/green-coding-client.service\n')
+            return io.StringIO(f"0::/user.slice/user-1000.slice/session-{session_id}.scope\n")
+        return real_open(file, *args, **kwargs)
+    monkeypatch.setattr(system_checks, 'open', fake_open, raising=False)
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'shutil', SimpleNamespace(**{**vars(shutil), 'which': lambda _: '/usr/bin/loginctl' if loginctl_installed else None}))
+    monkeypatch.setattr(system_checks, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': fake_run}))
+    monkeypatch.setattr(system_checks, 'os', SimpleNamespace(**{**vars(os), 'getuid': lambda: own_uid, 'getpid': lambda: own_pids[0]}))
+    monkeypatch.setattr(system_checks, 'psutil', SimpleNamespace(**{**vars(system_checks.psutil),
+        'users': lambda: [SimpleNamespace(name=name, terminal=terminal, host=host, pid=pid) for name, terminal, host, pid in utmp],
+        'Process': lambda: SimpleNamespace(parents=lambda: [SimpleNamespace(pid=pid) for pid in own_pids[1:]]),
+        'pid_exists': lambda pid: pid not in dead_pids,
+    }))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'display': display_config}}))
+
+def test_login_sessions_only_own_session_passes(monkeypatch):
+    # GMT started from SSH session 2. Its utmp entry belongs to the sshd process GMT descends from
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', '10.0.0.5'), '3': ('gmt', 1000, 'manager', 'unspecified', '')},
+                          utmp=[('gmt', 'pts/0', '10.0.0.5', 3999)])
+    assert system_checks.check_other_login_sessions() is True
+
+def test_login_sessions_ignores_greeter_and_background(monkeypatch):
+    _patch_login_sessions(monkeypatch, {'c1': ('gdm', 120, 'greeter', 'wayland', ''), '4': ('root', 0, 'background', 'unspecified', '')}, own_session=None)
+    assert system_checks.check_other_login_sessions() is True
+
+def test_login_sessions_second_session_of_gmt_user_fails(monkeypatch):
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', '10.0.0.5'), '5': ('gmt', 1000, 'user', 'tty', '10.0.0.9')})
+    assert system_checks.check_other_login_sessions() == 'gmt (session 5, tty from 10.0.0.9)'
+
+def test_login_sessions_other_users_fail(monkeypatch):
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', ''), '7': ('bob', 1001, 'user', 'tty', ''), '8': ('root', 0, 'user-early', 'unspecified', '')})
+    assert system_checks.check_other_login_sessions() == 'bob (session 7, tty), root (session 8, unspecified)'
+
+def test_login_sessions_cluster_client_without_session_fails_on_any_login(monkeypatch):
+    # The cluster client runs as systemd user service and belongs to no session, so every login is an other one
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', '')}, own_session=None)
+    assert system_checks.check_other_login_sessions() == 'gmt (session 2, tty)'
+
+def test_login_sessions_graphical_session_of_gmt_user_allowed_with_display(monkeypatch):
+    sessions = {'2': ('gmt', 1000, 'user', 'wayland', ''), '3': ('gmt', 1000, 'user', 'x11', ''), '4': ('bob', 1001, 'user', 'x11', '')}
+    _patch_login_sessions(monkeypatch, sessions, own_session=None, display_config={'name': ':0.0', 'screens': {0: '1024x768'}})
+    assert system_checks.check_other_login_sessions() == 'bob (session 4, x11)'
+
+def test_login_sessions_graphical_session_of_gmt_user_fails_without_display(monkeypatch):
+    for display_config in (None, False):
+        _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'wayland', '')}, own_session=None, display_config=display_config)
+        assert system_checks.check_other_login_sessions() == 'gmt (session 2, wayland)'
+
+def test_login_sessions_utmp_without_logind_fails(monkeypatch):
+    _patch_login_sessions(monkeypatch, {}, utmp=[('gmt', 'pts/0', '10.0.0.5', 3999), ('gmt', 'pts/1', '10.0.0.9', 5000), ('alice', 'tty1', '', 5001)],
+                          own_session=None, loginctl_installed=False)
+    assert system_checks.check_other_login_sessions() == 'alice (tty1), gmt (pts/1 from 10.0.0.9)'
+
+def test_login_sessions_utmp_deduplicated_with_logind_and_own_session(monkeypatch):
+    # utmp entries of sessions already known to logind and of GMT's own session are not reported a second time
+    _patch_login_sessions(monkeypatch, {'2': ('gmt', 1000, 'user', 'tty', ''), '7': ('bob', 1001, 'user', 'tty', '')},
+                          utmp=[('bob', 'pts/1', '', 5000), ('gmt', 'pts/0', '', 5001)], process_sessions={5000: '7', 5001: '2'})
+    assert system_checks.check_other_login_sessions() == 'bob (session 7, tty)'
+
+def test_login_sessions_stale_utmp_entry_ignored(monkeypatch):
+    _patch_login_sessions(monkeypatch, {}, utmp=[('bob', 'pts/1', '', 5000)], dead_pids=(5000,), loginctl_returncode=1)
+    assert system_checks.check_other_login_sessions() is True
+
+def test_login_sessions_check_runs_at_start_and_end():
+    assert system_checks.check_other_login_sessions in [check[0] for check in system_checks.start_checks]
+    assert system_checks.check_other_login_sessions in [check[0] for check in system_checks.end_checks]
