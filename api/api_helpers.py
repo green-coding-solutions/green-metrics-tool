@@ -437,6 +437,8 @@ def determine_comparison_case(user, ids, force_mode=None):
 
     ### AUTO MODE ####
 
+    # The RuntimeErrors in this block are only control flow and their messages are internal. They are never shown to
+    # the user, as every RuntimeError is caught below and turned into the IDs or Table fallback
     try:
 
         #pylint: disable=no-else-raise,no-else-return
@@ -530,7 +532,7 @@ def determine_comparison_case(user, ids, force_mode=None):
 
         raise RuntimeError('Could not determine comparison case after checking all conditions')
 
-    except RuntimeError:
+    except RuntimeError: # message intentionally discarded, see comment at start of AUTO MODE
         # Although the check appears also couple of lines above we need it here again
         # Reason being is that two scenarios with two repos and two machines for instance will get into here
         # We then want to show this fallback
@@ -685,6 +687,15 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         phase_stats_object['comparison_details'] = transform_dict_to_list_two_level(comparison_details) # list, becase better parseable in echarts and lower overhead in JSON
         phase_stats_object['comparison_identifiers'] = list(comparison_details.keys())
 
+    seen_phase_stats = set()
+    seen_keys = OrderedDict() # used as ordered set
+
+    # Phases are inserted in the order of their first occurrence. A phase that only exists in a later run (e.g. an
+    # additional runtime sub phase) would otherwise be appended after [REMOVE] of the earlier runs. So it is inserted
+    # right after the phase that precedes it in its own run
+    phase_order = []
+    last_phase_per_run = {}
+
     for phase_stat in phase_stats:
         [
             phase, metric_name, detail_name, value, metric_type, max_value, min_value,
@@ -694,6 +705,12 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         ] = phase_stat
 
         run_id = str(run_id)
+
+        # phase_stats has no unique constraint. A second row for the same run, phase, metric and detail would silently
+        # overwrite the value in comparison mode, be dropped in single mode and still be merged into max and min
+        if (run_id, phase, metric_name, detail_name) in seen_phase_stats:
+            raise ValueError(f"Run {run_id} contains duplicate phase stats for {metric_name} [{detail_name}] in phase {phase}. Please rebuild them with tools/phase_stats.py")
+        seen_phase_stats.add((run_id, phase, metric_name, detail_name))
 
         phase = phase.split('_', maxsplit=1)[-1] # remove the 001_ prepended stuff again, which is only for ordering. [-1] keeps the name intact if no prefix is present
 
@@ -712,10 +729,15 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         else:
             key = run_id # Single view (no comparison case) or DUO mode comparison (only ID)
 
+        seen_keys[key] = None
+
         if phase not in phase_stats_object['data']:
             phase_stats_object['data'][phase] = OrderedDict({'hidden': hidden, 'data': {}})
+            previous_phase = last_phase_per_run.get(run_id)
+            phase_order.insert(phase_order.index(previous_phase) + 1 if previous_phase is not None else 0, phase)
         elif not hidden: # a phase is only hidden if it is hidden in all runs
             phase_stats_object['data'][phase]['hidden'] = False
+        last_phase_per_run[run_id] = phase
 
         if metric_name not in phase_stats_object['data'][phase]['data']:
             phase_stats_object['data'][phase]['data'][metric_name] = {
@@ -730,6 +752,9 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
             }
         elif phase_stats_object['data'][phase]['data'][metric_name]['unit'] != unit:
             raise ValueError(f"Metric cannot be compared as units have changed: {unit} vs. {phase_stats_object['data'][phase]['data'][metric_name]['unit']}")
+        elif phase_stats_object['data'][phase]['data'][metric_name]['type'] != metric_type:
+            # a MEAN and a TOTAL value cannot be compared, even if the unit is the same
+            raise ValueError(f"Metric {metric_name} cannot be compared as types have changed: {metric_type} vs. {phase_stats_object['data'][phase]['data'][metric_name]['type']}")
 
 
         if detail_name not in phase_stats_object['data'][phase]['data'][metric_name]['data']:
@@ -782,6 +807,13 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         # all other statistics are derived later in add_phase_stats_statistics()
         detail_data[key]['max'] = max((x for x in [max_value, detail_data[key]['max']] if x is not None), default=max_value)
         detail_data[key]['min'] = min((x for x in [min_value, detail_data[key]['min']] if x is not None), default=min_value)
+
+    phase_stats_object['data'] = OrderedDict((phase, phase_stats_object['data'][phase]) for phase in phase_order)
+
+    # Without comparison_details and comparison_identifiers the identifiers would stay None and
+    # add_phase_stats_statistics() would fail on len(None). So we use the keys that actually occur in the data
+    if phase_stats_object['comparison_identifiers'] is None:
+        phase_stats_object['comparison_identifiers'] = list(seen_keys)
 
     return phase_stats_object
 

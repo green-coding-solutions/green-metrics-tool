@@ -20,6 +20,7 @@ import sys
 import os
 import re
 import subprocess
+import shutil
 import functools
 import psutil
 import locale
@@ -263,6 +264,82 @@ def check_ssh_session(*_, **__):
     return True
 
 
+LOGIND_USER_SESSION_CLASSES = ('user', 'user-early', 'user-incomplete', 'user-light') # not greeter, lock-screen, background, manager
+LOGIND_SESSION_CGROUP_REGEX = re.compile(r'/session-([^/\s]+)\.scope$', re.MULTILINE)
+
+def get_logind_session_of_process(pid):
+    # Every process started within a logind session lives in its cgroup session-<id>.scope. Processes started by
+    # systemd services (e.g. the GMT cluster client as systemd user service) belong to no session
+    try:
+        with open(f"/proc/{pid}/cgroup", 'r', encoding='utf-8') as f:
+            match = LOGIND_SESSION_CGROUP_REGEX.search(f.read())
+    except OSError:
+        return None
+    return match.group(1) if match else None
+
+def get_other_login_sessions():
+    # Returns a description of every login session except the one GMT itself runs in. This includes further
+    # sessions of the GMT user, e.g. a second SSH login.
+    # The only exception: if machine.display is configured, GUI benchmarking needs a graphical session of the GMT user,
+    # so its x11 / wayland sessions are allowed.
+    # Two independent sources are combined:
+    # - systemd-logind: every login (local console, graphical, SSH, ...) registers a session. Display manager login
+    #   screens (class greeter), cron / at jobs (class background) and systemd --user managers (class manager)
+    #   are no logins and are ignored. Closing sessions (user logged out, but processes like tmux remain)
+    #   are still reported, as they keep running on the machine.
+    # - utmp (what `who` shows): also covers machines without logind and logins without pam_systemd.
+    #   Entries of the processes GMT was started from and stale entries of processes that no longer exist are ignored.
+    # Lingering users (loginctl enable-linger) without a session are not reported, as GMT itself may need linger.
+    own_uid = str(os.getuid())
+    own_session = get_logind_session_of_process('self')
+    own_pids = {os.getpid(), *(process.pid for process in psutil.Process().parents())}
+    allow_own_graphical_sessions = bool(GlobalConfig().config.get('machine', {}).get('display'))
+    other_sessions = set()
+    logind_sessions = set()
+
+    if shutil.which('loginctl'):
+        sessions = subprocess.run(
+            ['loginctl', 'list-sessions', '--no-legend'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='UTF-8', errors='replace', check=False, timeout=10,
+        )
+        for line in sessions.stdout.splitlines() if sessions.returncode == 0 else []:
+            if not (fields := line.split()):
+                continue
+            session_id = fields[0]
+            logind_sessions.add(session_id)
+            session = subprocess.run(
+                ['loginctl', 'show-session', session_id, '-p', 'Name', '-p', 'UID', '-p', 'Class', '-p', 'Type', '-p', 'RemoteHost'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding='UTF-8', errors='replace', check=False, timeout=10,
+            )
+            properties = dict(prop.split('=', 1) for prop in session.stdout.splitlines() if '=' in prop)
+            if properties.get('Class') not in LOGIND_USER_SESSION_CLASSES or session_id == own_session:
+                continue
+            if allow_own_graphical_sessions and properties.get('UID') == own_uid and properties.get('Type') in ('x11', 'wayland'):
+                continue
+            remote_host = f" from {properties['RemoteHost']}" if properties.get('RemoteHost') else ''
+            other_sessions.add(f"{properties.get('Name') or 'uid ' + str(properties.get('UID'))} (session {session_id}, {properties.get('Type') or 'unknown'}{remote_host})")
+
+    for user in psutil.users():
+        if user.pid is not None:
+            if user.pid in own_pids or not psutil.pid_exists(user.pid):
+                continue
+            session_id = get_logind_session_of_process(user.pid)
+            if session_id is not None and (session_id == own_session or session_id in logind_sessions):
+                continue # GMT's own session or already handled via logind
+        remote_host = f" from {user.host}" if user.host else ''
+        other_sessions.add(f"{user.name} ({user.terminal or 'unknown'}{remote_host})")
+
+    return sorted(other_sessions)
+
+def check_other_login_sessions(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    sessions = get_other_login_sessions()
+    return ', '.join(sessions) if sessions else True
+
+
 def check_swap_disabled(*_, **__):
 
     if host_platform.is_windows():
@@ -307,6 +384,188 @@ def check_kernel_watchdog(*_, **__):
         except OSError:
             continue  # this particular watchdog sysctl not exposed on this kernel — skip it
     return True if found_any else None
+
+
+# Taint flag letters indexed by bit number. See https://docs.kernel.org/admin-guide/tainted-kernels.html
+KERNEL_TAINT_FLAGS = 'PFSRMBUDAWCIOELKXTNJ'
+
+# Only flags that point to an unexpected event or to a dangerous / out-of-spec user intervention are reported.
+# Boot-static or informational flags are deliberately not listed, as they would make the check warn permanently
+# without the machine being disturbed: P / O / E / C (proprietary, out-of-tree, unsigned, staging modules
+# e.g. NVIDIA or ZFS), I (firmware bug workaround), X (distro specific), T (struct randomization build).
+# Unknown future bits are ignored as well.
+KERNEL_TAINT_RELEVANT_FLAGS = (
+    'F' # module was force-loaded
+    'S' # out-of-spec system: userspace MSR write via /dev/cpu/*/msr, late microcode load, unsafe CPU config
+    'R' # module was force-unloaded
+    'M' # machine check exception
+    'B' # bad page referenced or unexpected page flags
+    'U' # taint requested by userspace (e.g. a write to /proc/sys/kernel/tainted)
+    'D' # kernel died recently (oops or BUG)
+    'A' # ACPI table overridden by the user
+    'W' # kernel issued a warning
+    'L' # soft lockup
+    'K' # kernel was live patched (e.g. Canonical Livepatch daemon, kpatch)
+    'N' # an in-kernel test (KUnit) has been run
+    'J' # userspace used a mutating debug operation in fwctl
+)
+KERNEL_TAINT_RELEVANT = sum(1 << KERNEL_TAINT_FLAGS.index(flag) for flag in KERNEL_TAINT_RELEVANT_FLAGS)
+
+def _read_kernel_taint():
+    try:
+        with open('/proc/sys/kernel/tainted', 'r', encoding='utf-8') as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+def _format_kernel_taint(taint):
+    flags = ''.join(
+        KERNEL_TAINT_FLAGS[bit] if bit < len(KERNEL_TAINT_FLAGS) else f"[bit {bit}]"
+        for bit in range(taint.bit_length()) if (taint >> bit) & 1
+    )
+    return f"tainted={taint}, flags={flags}"
+
+def check_kernel_tainted(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    taint = _read_kernel_taint()
+    if taint is None:
+        return None
+    relevant_taint = taint & KERNEL_TAINT_RELEVANT
+    if relevant_taint == 0:
+        return True
+    return _format_kernel_taint(relevant_taint)
+
+# Rows of /proc/interrupts that must stay at 0 on an undisturbed measurement machine.
+# Routinely firing rows (LOC, RES, CAL, TLB, IWI, MCP, device IRQs ...) are deliberately not included.
+NOISE_INTERRUPTS = (
+    'NMI', # Non-maskable interrupts (NMI watchdog, perf sampling, BMC / hardware NMIs)
+    'PMI', # Performance monitoring interrupts (perf sampling)
+    'SPU', # Spurious interrupts
+    'TRM', # Thermal event interrupts (thermal throttling, thresholds, HWP, HFI, power limit notifications)
+    'THR', # Threshold APIC interrupts (corrected hardware errors: Intel CMCI / AMD MCE threshold)
+    'DFR', # Deferred error APIC interrupts (AMD)
+    'MCE', # Machine check exceptions (hardware errors)
+    'HYP', # Hypervisor callback interrupts
+    'HRE', # Hyper-V reenlightenment interrupts
+    'HVS', # Hyper-V stimer0 interrupts
+    'PIN', # Posted-interrupt notification event (KVM)
+    'NPI', # Nested posted-interrupt event (KVM)
+    'PIW', # Posted-interrupt wakeup event (KVM)
+    'ERR', # PIC/APIC error interrupts (x86)
+    'Err', # Spurious / unhandled interrupts (ARM64 spells the row in mixed case)
+    'MIS', # Misrouted IO/APIC interrupts
+    'RTR', # APIC ICR read retries
+)
+# Rows that may fire a few times since boot without the machine being unfit for measurements.
+# Value is the max tolerated count; anything above warns. Rows not listed here tolerate 0.
+NOISE_INTERRUPTS_TOLERATED = {
+    'ERR': 9, # A handful of APIC errors (e.g. during early boot / firmware handover) are seen on otherwise healthy cluster machines
+    'SPU': 9, # A few spurious interrupts during boot are common on healthy hardware
+    'RTR': 9, # ICR busy-wait retries (100 us each) in xAPIC mode, mostly during CPU bring-up at boot / hotplug
+}
+PROC_INTERRUPTS_PATH = '/proc/interrupts'
+CPU_SYSFS_PATH = '/sys/devices/system/cpu'
+EDAC_MC_SYSFS_PATH = '/sys/devices/system/edac/mc'
+# EDAC memory controller counters that must stay at 0. Corrected errors (ce_count) are kept strict,
+# as they also fire the THR interrupt which is checked strictly as well.
+EDAC_COUNTERS = ('ue_count', 'ce_count')
+
+def _read_interrupt_counts():
+    # Returns {row_label: summed count over all CPUs}. Rows are either per-CPU columns or, on older
+    # kernels for ERR / MIS, a single total. The trailing description text is not numeric and ends the count.
+    counts = {}
+    with open(PROC_INTERRUPTS_PATH, 'r', encoding='utf-8') as f:
+        for line in f:
+            label, sep, rest = line.partition(':')
+            if not sep:
+                continue # header line with the CPU names
+            total = 0
+            for token in rest.split():
+                if not token.isdigit():
+                    break
+                total += int(token)
+            counts[label.strip()] = total
+    return counts
+
+def check_noise_interrupts(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    try:
+        counts = _read_interrupt_counts()
+    except OSError as exc:
+        # Must not return None here, as system_check() would print that as OK although nothing was checked
+        return f"{PROC_INTERRUPTS_PATH} not readable ({exc.__class__.__name__})"
+
+    # Newer kernels hide rows that never fired or do not apply to the hardware, so a missing row counts as 0
+    offending = [
+        f"{label}={counts[label]}" if label not in NOISE_INTERRUPTS_TOLERATED else f"{label}={counts[label]} (max {NOISE_INTERRUPTS_TOLERATED[label]})"
+        for label in NOISE_INTERRUPTS
+        if counts.get(label, 0) > NOISE_INTERRUPTS_TOLERATED.get(label, 0)
+    ]
+    if not offending:
+        return True
+    return ', '.join(offending)
+
+def check_edac_errors(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+
+    # The mc* directories only exist when an EDAC driver for the memory controller is loaded
+    # (typically server boards with ECC RAM). Without them there is nothing to check, so skip.
+    controllers = sorted(Path(EDAC_MC_SYSFS_PATH).glob('mc[0-9]*'))
+    if not controllers:
+        return None
+
+    offending = []
+    read_count = 0
+    for controller in controllers:
+        for counter_name in EDAC_COUNTERS:
+            try:
+                value = int((controller / counter_name).read_text(encoding='utf-8').strip())
+            except (OSError, ValueError):
+                continue
+            read_count += 1
+            if value != 0:
+                offending.append(f"{controller.name}/{counter_name}={value}")
+
+    if read_count == 0:
+        # Must not return None here, as system_check() would print that as OK although nothing was checked
+        return f"EDAC counters not readable in {EDAC_MC_SYSFS_PATH}"
+    if not offending:
+        return True
+    return ', '.join(offending)
+
+def _check_thermal_throttle_counter(counter_name):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+
+    counter_files = sorted(Path(CPU_SYSFS_PATH).glob(f"cpu[0-9]*/thermal_throttle/{counter_name}"))
+    if not counter_files:
+        return f"{counter_name} not present"
+
+    non_zero = {}
+    read_count = 0
+    for counter_file in counter_files:
+        try:
+            value = int(counter_file.read_text(encoding='utf-8').strip())
+        except (OSError, ValueError):
+            continue # CPU went offline while reading — skip it
+        read_count += 1
+        if value != 0:
+            non_zero[counter_file.parent.parent.name] = value
+
+    if read_count == 0:
+        return f"{counter_name} not readable on any CPU"
+    if not non_zero:
+        return True
+    return f"{counter_name} non-zero on {len(non_zero)}/{len(counter_files)} CPUs (max={max(non_zero.values())})"
+
+def check_package_throttle_count(*_, **__):
+    return _check_thermal_throttle_counter('package_throttle_count')
+
+def check_package_power_limit_count(*_, **__):
+    return _check_thermal_throttle_counter('package_power_limit_count')
 
 
 def check_suspend(*, run_duration):
@@ -414,6 +673,32 @@ def check_systemd_timers(*_, **__):
     )
 
     return not _parse_timers(result.stdout)
+
+
+def check_snap_refresh_held(*_, **__):
+    # snapd refreshes snaps on its own internal schedule (snap refresh --time), not via a systemd timer,
+    # so check_systemd_timers does not see it. Passes if snap is not installed, snapd is not reachable
+    # or refreshes are held indefinitely (sudo snap refresh --hold).
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    if not shutil.which('snap'):
+        return True
+    try:
+        result = subprocess.run(
+            ['snap', 'get', 'system', 'refresh.hold'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding='UTF-8', errors='replace', check=False, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    output = result.stdout.strip()
+    if result.returncode == 0:
+        return True if output == 'forever' else f"refresh.hold={output}"
+    if 'has no "refresh.hold" configuration option' in output:
+        return 'refresh.hold=unset'
+    if 'cannot communicate with server' in output:
+        return True # snapd service and socket are stopped / masked - no refreshes can happen
+    return None
 
 
 def check_cron_files(*_, **__):
@@ -574,6 +859,163 @@ def check_pci_devices(*_, **__):
     return True
 
 
+X11_SOCKET_REGEX = re.compile(r'^@?/tmp/\.X11-unix/X(\d+)$')
+WAYLAND_SOCKET_REGEX = re.compile(r'/wayland-\d+$')
+USER_RUNTIME_DIR_REGEX = re.compile(r'^/run/user/\d+(?=/)')
+
+def get_available_displays():
+    # Returns (displays, unverifiable_dirs): the X11 and Wayland displays that currently have a listening socket, and
+    # the /run/user/<uid> directories with sockets that could not be checked for being a Wayland display.
+    # Raises OSError if /proc/net/unix cannot be read.
+    # /proc/net/unix lists every socket that is bound by a running process, independent of file permissions. So stale
+    # socket files left in /tmp/.X11-unix by a crashed server are ignored. X servers on Linux additionally bind an
+    # abstract socket (shown with a leading @), which is found even if the socket file was deleted.
+    # Wayland sockets can have any name (e.g. via WAYLAND_DISPLAY) and are always path sockets, never abstract ones.
+    # The name alone cannot tell a custom-named Wayland socket apart from the other sockets of a user session
+    # (D-Bus, PipeWire, ...). libwayland's wl_display_add_socket() however always creates a lock file '<socket>.lock'
+    # next to the socket. To see it GMT must be allowed to enter the directory of the socket, which typically is the
+    # 0700 XDG_RUNTIME_DIR /run/user/<uid> of the user running the compositor. If this is not possible the directory
+    # is reported as unverifiable, as it could hide a display.
+    # Unreadable directories outside /run/user are deliberately not reported: system daemons keep their sockets in
+    # root-only directories (e.g. Docker in /var/run/docker, /run/lvm, /run/udisks2), so the check would fail on every
+    # GMT machine. A custom-named Wayland socket in such a directory (e.g. /srv/compositor) is thus not detected.
+    # Note: /proc/net/unix is per network namespace, so this must run on the host and not inside a container.
+    paths = set()
+    with open('/proc/net/unix', 'r', encoding='utf-8') as f:
+        next(f, None) # header
+        for line in f:
+            fields = line.split(maxsplit=7) # the path may contain spaces
+            if len(fields) == 8:
+                paths.add(fields[7].rstrip('\n')) # unnamed sockets have no path
+
+    displays = set()
+    unverifiable_dirs = set()
+    for path in paths:
+        if x11_match := X11_SOCKET_REGEX.match(path):
+            displays.add(f"X11 :{x11_match.group(1)}")
+        elif WAYLAND_SOCKET_REGEX.search(path):
+            displays.add(f"Wayland {path}")
+        elif path.startswith('@'):
+            continue # abstract socket. libwayland never binds those
+        else:
+            try:
+                os.stat(f"{path}.lock")
+                displays.add(f"Wayland {path}")
+            except PermissionError:
+                if user_runtime_dir := USER_RUNTIME_DIR_REGEX.match(path):
+                    unverifiable_dirs.add(user_runtime_dir.group(0))
+            except OSError:
+                pass # no lock file, so no Wayland socket
+    return sorted(displays), sorted(unverifiable_dirs)
+
+DISPLAY_NAME_REGEX = re.compile(r'^[^:]*:\d+(?:\.(\d+))?$') # [host]:display[.screen]
+
+def check_display(*_, **__):
+    # machine.display.name is the X11 display GMT opens (e.g. ':0.0'). The part after the dot is the expected
+    # default screen (0 if omitted, as in Xlib). machine.display.screens must list every screen of that display
+    # with its resolution. Missing, changed and unknown screens fail the check.
+    # The display can only be opened if a graphical session owns it. If e.g. the automatic login failed after a
+    # reboot only the login screen of the display manager runs and the display is missing.
+    # Works for X.org and for Wayland through XWayland
+    # machine.display: false instead asserts that no display is available at all. This must work without xdpyinfo,
+    # as headless machines typically do not have x11-utils installed.
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    config = GlobalConfig().config.get('machine', {}).get('display')
+    if config is False:
+        try:
+            displays, unverifiable_dirs = get_available_displays()
+        except OSError as exc:
+            return f"/proc/net/unix not readable ({exc})"
+        problems = []
+        if displays:
+            problems.append(f"display available: {', '.join(displays)}")
+        if unverifiable_dirs:
+            problems.append(f"sockets in {', '.join(unverifiable_dirs)} cannot be checked for a Wayland display (permission denied)")
+        return ', '.join(problems) if problems else True
+    if not config:
+        return NOT_CONFIGURED
+    name = str(config.get('name', ''))
+    name_match = DISPLAY_NAME_REGEX.match(name)
+    if not name_match:
+        return f"invalid machine.display.name '{name}' (expected e.g. ':0.0')"
+    if not shutil.which('xdpyinfo'):
+        return "xdpyinfo not installed (package x11-utils)"
+
+    result = subprocess.run(
+        ['xdpyinfo'],
+        env={**os.environ, 'DISPLAY': name},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding='UTF-8', errors='replace', check=False, timeout=10,
+    )
+    if result.returncode != 0:
+        return f"{name} not available ({result.stderr.strip()})"
+
+    problems = []
+
+    expected_default_screen = name_match.group(1) or '0'
+    default_screen = re.search(r'^default screen number:\s+(\d+)', result.stdout, re.MULTILINE)
+    if not default_screen or default_screen.group(1) != expected_default_screen:
+        problems.append(f"default screen={default_screen.group(1) if default_screen else 'unknown'} (expected {expected_default_screen})")
+
+    # xdpyinfo prints a 'screen #N:' section with its dimensions for every screen of the server
+    found_screens = dict(re.findall(r'^screen #(\d+):\n\s+dimensions:\s+(\d+x\d+) pixels', result.stdout, re.MULTILINE))
+    expected_screens = {str(screen): str(resolution) for screen, resolution in (config.get('screens') or {}).items()}
+    for screen, resolution in expected_screens.items():
+        if screen not in found_screens:
+            problems.append(f"screen {screen} missing")
+        elif found_screens[screen] != resolution:
+            problems.append(f"screen {screen}={found_screens[screen]} (expected {resolution})")
+    for screen, resolution in found_screens.items():
+        if screen not in expected_screens:
+            problems.append(f"unknown screen {screen}={resolution}")
+
+    return ', '.join(problems) if problems else True
+
+
+DRM_CONNECTOR_REGEX = re.compile(r'^card\d+-.+$') # e.g. card1-HDMI-A-1. Plain cardN entries are the GPUs themselves
+
+def check_monitors(*_, **__):
+    # machine.monitors lists the DRM connectors (as named in /sys/class/drm) that must have a monitor connected.
+    # All other connectors must be disconnected. false asserts that no monitor is connected at all.
+    # Reads the kernel connector state, so it works without X11 / Wayland and without a logged in user.
+    # Only 'disconnected' counts as no monitor. 'unknown' (the driver cannot detect the state) and unreadable
+    # status files fail the check, as a monitor could be connected.
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    config = GlobalConfig().config.get('machine', {}).get('monitors')
+    if config is None:
+        return NOT_CONFIGURED
+    expected = {str(connector) for connector in (config or [])}
+
+    connected = set()
+    indeterminate = {} # connector -> problem
+    drm_dir = '/sys/class/drm'
+    if os.path.isdir(drm_dir):
+        try:
+            entries = os.listdir(drm_dir)
+        except OSError as exc:
+            return f"{drm_dir} not readable ({exc})"
+        for entry in entries:
+            if not DRM_CONNECTOR_REGEX.match(entry):
+                continue
+            try:
+                with open(os.path.join(drm_dir, entry, 'status'), 'r', encoding='utf-8') as f:
+                    status = f.read().strip()
+            except OSError as exc:
+                indeterminate[entry] = f"{entry} status not readable ({exc})"
+                continue
+            if status == 'connected':
+                connected.add(entry)
+            elif status != 'disconnected':
+                indeterminate[entry] = f"{entry} status {status or 'empty'}"
+
+    problems = [f"{connector} not connected" for connector in sorted(expected - connected - indeterminate.keys())]
+    problems += [f"unexpected {connector} connected" for connector in sorted(connected - expected)]
+    problems += [indeterminate[connector] for connector in sorted(indeterminate)]
+    return ', '.join(problems) if problems else True
+
+
 def check_cpu_governor(*_, **__):
     if platform.system() in ('Darwin', 'Windows'):
         return NOT_IMPLEMENTED
@@ -715,6 +1157,12 @@ def check_temperature(*_, **__):
 
 ######## END CHECK FUNCTIONS ########
 
+# Shared between start_checks and end_checks
+NOISE_INTERRUPTS_MESSAGE = f"At least one interrupt counter in /proc/interrupts that should be 0 on an undisturbed measurement machine has fired since boot ({', '.join(NOISE_INTERRUPTS)}; tolerated counts: {', '.join(f'{k}<={v}' for k, v in NOISE_INTERRUPTS_TOLERATED.items())}). These indicate hardware errors (MCE/THR/DFR), thermal or power events (TRM), perf sampling / NMIs (NMI/PMI), virtualization (HYP/HRE/HVS/PIN/NPI/PIW) or APIC / interrupt controller problems (SPU/ERR/Err/MIS/RTR) and can create noise in measurements. Counters only reset on reboot"
+EDAC_ERRORS_MESSAGE = 'The memory controller reported ECC errors since boot (EDAC ue_count = uncorrectable, ce_count = corrected, in /sys/devices/system/edac/mc/mc*/). This hints at failing RAM, can trigger error-handling interrupts and creates noise in measurements. The machine needs attention. Counters only reset on reboot. The check is skipped if no EDAC driver is loaded'
+PACKAGE_THROTTLE_COUNT_MESSAGE = 'The CPU package was thermally throttled since boot (kernel counter thermal_throttle/package_throttle_count). Measurements may be affected. If the counter is not present the kernel does not support package thermal throttle reporting on this CPU and throttling cannot be verified. Counters only reset on reboot'
+PACKAGE_POWER_LIMIT_COUNT_MESSAGE = 'The CPU package hit a power limit since boot (kernel counter thermal_throttle/package_power_limit_count). Measurements may be affected. If the counter is not present boot the kernel with the int_pln_enable parameter (requires a CPU with the pln and pts flags), otherwise power limit throttling cannot be verified. Counters only reset on reboot'
+
 start_checks = (
     (check_temperature, Status.WARN, 'base temperature', 'Machine temperature is out of range. Waiting for temperature to stabilize'),
     (check_db, Status.ERROR, 'db online', 'This text will never be triggered, please look in the function itself'),
@@ -733,9 +1181,10 @@ start_checks = (
     (check_assignable_memory, Status.ERROR, 'No assignable memory', 'GMT does not have any assignable memory for the docker containers available. Reserve less memory in the config.yml for GMT, increase the memory amount of the Docker VM (in case of macOS) or migrate to a bigger machine'),
     (check_assignable_memory_oom, Status.WARN, 'OOM risk', 'Your system available memory is less than what can be assigned to the docker containers. This can lead to the system running into OOM. For development this is fine, but for reliable measurements you should reserve more memory to the host system via "host_reserved_memory" in config.yml'),
     (check_docker_daemon, Status.ERROR, 'docker daemon', 'The docker daemon could not be reached. Are you running in rootless mode or have added yourself to the docker group? See installation: [See https://docs.green-coding.io/docs/installation/]'),
-    (check_docker_host_env, Status.ERROR, 'docker host env', 'You seem to be running a rootless docker and in this case you must set the DOCKER_HOST environment variable so that the docker library we use can find the docker agent. Typically this should be DOCKER_HOST=unix:///$XDG_RUNTIME_DIR/docker.sock'),
+    (check_docker_host_env, Status.ERROR, 'docker host env', 'You seem to be running a rootless docker and in this case you must set the DOCKER_HOST environment variable so that the docker library we use can find the docker agent. Typically this should be DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock'),
     (check_containers_running, Status.WARN, 'running containers', 'You have other containers running on the system. This is usually what you want in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
     (check_systemd_timers, Status.WARN, 'systemd timers', 'Unexpected systemd timers are active. These can create interference during measurements. Disable or remove them for reliable cluster benchmarks'),
+    (check_snap_refresh_held, Status.WARN, 'snap refresh held', 'snapd is installed and automatic snap refreshes are not held indefinitely. snapd refreshes snaps on its own internal schedule (not a systemd timer), which can create interference during measurements. Hold them with "sudo snap refresh --hold", stop snapd ("sudo systemctl mask --now snapd.service snapd.socket") or uninstall snapd'),
     (check_cron_files, Status.WARN, 'cron files', 'Active cron files found in /var/spool/cron or /etc/cron*. These can create interference during measurements. Disable or remove them for reliable cluster benchmarks'),
     (check_rapl_power_capping_package, Status.WARN, 'rapl power capping (package)', 'RAPL package domain power limit does not match the value configured in machine.rapl_power_capping.package. Verify that the system power cap is set correctly'),
     (check_rapl_power_capping_dram, Status.WARN, 'rapl power capping (dram)', 'RAPL DRAM domain power limit does not match the value configured in machine.rapl_power_capping.dram. Verify that the system power cap is set correctly'),
@@ -745,6 +1194,8 @@ start_checks = (
     (check_dram, Status.WARN, 'dram size', 'Total RAM does not match machine.dram_gb. A DIMM may have failed or been removed/added'),
     (check_usb_devices, Status.WARN, 'usb devices', 'An unexpected USB device is connected. Review the machine.usb_devices allowlist and remove or account for the new device'),
     (check_pci_devices, Status.WARN, 'pci devices', 'An unexpected PCI device is present. Review the machine.pci_devices allowlist and remove or account for the new card'),
+    (check_display, Status.WARN, 'display', 'The display in machine.display is not available, has a different default screen or its screens do not match machine.display.screens (missing, changed resolution or unknown screen). Make sure the GMT user is automatically logged into a graphical session after every reboot and check the screen settings. With machine.display set to false a running X11 or Wayland display was found instead (stop the display manager / graphical session for headless measurements), /proc/net/unix could not be read or the sockets in the /run/user/<uid> directory of another user could not be checked for a Wayland display (log out that user or run the check with access to the directory)'),
+    (check_monitors, Status.WARN, 'monitors', 'The connected monitors do not match machine.monitors (set to false to require that no monitor is connected). Check which monitors are plugged in via /sys/class/drm/card*-*/status'),
     (check_cpu_governor, Status.WARN, 'cpu governor', 'At least one CPU core is not using the expected scaling governor set in machine.cpu_governor (set to false to require that no scaling governor is active). This can cause significant measurement variance'),
     (check_cpu_smt, Status.WARN, 'cpu smt', 'Hyper-Threading / SMT state does not match machine.cpu_smt. This affects core count and benchmark reproducibility'),
     (check_cpu_turbo_boost, Status.WARN, 'cpu turbo boost', 'CPU turbo boost state does not match machine.cpu_turbo_boost. Unexpected boost can cause power and timing variance in measurements'),
@@ -753,8 +1204,14 @@ start_checks = (
     (check_utf_encoding, Status.ERROR, 'utf file encoding', 'Your system encoding is not set to utf-8. This is needed as we need to parse console output'),
     (check_swap_disabled, Status.WARN, 'swap disabled', 'Your system uses a swap filesystem. This can lead to very instable measurements. Please disable swap'),
     (check_kernel_watchdog, Status.WARN, 'kernel watchdog disabled', 'A kernel lockup watchdog (kernel.watchdog / nmi_watchdog / soft_watchdog) is active. These periodically fire NMIs/interrupts and can create noise in measurements. Disable via sysctl for reliable benchmarking'),
+    (check_kernel_tainted, Status.WARN, 'kernel not tainted', 'The kernel is tainted by an unexpected event or a dangerous user intervention (only F/S/R/M/B/U/D/A/W/L/K/N/J are reported). Common causes: S = a process wrote to an MSR via /dev/cpu/*/msr or microcode was late-loaded, M = machine check, W = kernel warning, D = oops, L = soft lockup, F/R = module force-loaded/-unloaded, K = live patch applied, N = KUnit test ran. The taint persists until reboot. Check dmesg and see https://docs.kernel.org/admin-guide/tainted-kernels.html'),
+    (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
+    (check_edac_errors, Status.WARN, 'edac memory errors', EDAC_ERRORS_MESSAGE),
+    (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
+    (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
     (check_tty_attached, Status.WARN, 'tty attached', 'GMT runs with a TTY attached. This will create relevant overhead. This is usually what you want in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
+    (check_other_login_sessions, Status.WARN, 'other login sessions', 'There are login sessions on this machine other than the one GMT runs in (local console, graphical or remote, also of the GMT user itself). Their processes can create noise during measurements and nobody should use a measurement machine while it measures. Only if machine.display is configured, the graphical sessions of the GMT user are allowed. Check with "loginctl list-sessions" and "who" and close these sessions'),
 )
 
 end_checks = (
@@ -762,7 +1219,32 @@ end_checks = (
     (check_steal_time, Status.ERROR, 'cpu steal time', 'The CPU has accounted steal time. This means the measurement could have been interrupted and / or the VM that you are running in halted. This will lead to broken measurement data as time jumps can occur'),
     (check_guest_time, Status.ERROR, 'cpu guest time', 'The CPU has accounted guest time. This means this machine itself ran a virtual CPU for a guest OS during the measurement, which can steal CPU cycles from GMT and lead to broken measurement data as time jumps can occur'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
-
+    (check_other_login_sessions, Status.WARN, 'other login sessions', 'There are login sessions on this machine other than the one GMT runs in (local console, graphical or remote, also of the GMT user itself). Their processes can create noise during measurements and nobody should use a measurement machine while it measures. Only if machine.display is configured, the graphical sessions of the GMT user are allowed. Check with "loginctl list-sessions" and "who" and close these sessions'),
+    (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
+    (check_edac_errors, Status.WARN, 'edac memory errors', EDAC_ERRORS_MESSAGE),
+    (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
+    (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
+) + tuple(
+    # Machine state checks from the start that can silently change while the measurement runs
+    # (e.g. a power cap or governor written by another process). Same severity and message as at the start.
+    next(check for check in start_checks if check[0] is func) for func in (
+        check_cpu_governor,
+        check_cpu_scaling_driver,
+        check_cpu_turbo_boost,
+        check_cpu_smt,
+        check_cpu_cores,
+        check_rapl_power_capping_package,
+        check_rapl_power_capping_dram,
+        check_rapl_power_capping_psys,
+        check_ntp,
+        check_swap_disabled,
+        check_kernel_watchdog,
+        check_kernel_tainted,
+        check_usb_devices,
+        check_pci_devices,
+        check_display,
+        check_monitors,
+    )
 )
 
 
@@ -812,6 +1294,10 @@ def system_check(mode='start', system_check_threshold=3, disabled_checks=None, r
     print(TerminalColors.HEADER, f"\nRunning System Checks - Mode: {mode}", TerminalColors.ENDC)
     warnings = []
 
+    # The root script results are cached within one check pass only. The end pass must re-read
+    # them, otherwise e.g. a RAPL power limit changed during the run would go unnoticed.
+    _get_sudo_check_results.cache_clear()
+
     if mode == 'start':
         checks = start_checks
     elif mode == 'end':
@@ -849,7 +1335,7 @@ def system_check(mode='start', system_check_threshold=3, disabled_checks=None, r
             if retval is NOT_CONFIGURED:
                 output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not configured in config.yml)"
             elif retval is NOT_IMPLEMENTED:
-                output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not implemented on this platform. Switch to Linux, if possible, to enable this check.)"
+                output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not implemented on this platform)"
             elif not failed:
                 output = f"{TerminalColors.OKGREEN}OK{TerminalColors.ENDC}"
             else:

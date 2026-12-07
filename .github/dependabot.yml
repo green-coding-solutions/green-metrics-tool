@@ -11,25 +11,30 @@ updates:
     schedule:
       interval: "daily"
     open-pull-requests-limit: 300
+    rebase-strategy: "disabled"
   - package-ecosystem: "docker"
     directory: "/docker/"
     target-branch: "main"
     schedule:
       interval: "weekly"  
     open-pull-requests-limit: 300
+    rebase-strategy: "disabled"
 #  - package-ecosystem: "docker"
 #    directory: "/docker/auxiliary-containers/gcb_playwright/"
 #    target-branch: "main"
 #    schedule:
 #      interval: "weekly"
 #    open-pull-requests-limit: 300
+#    rebase-strategy: "disabled"
   - package-ecosystem: "github-actions"
     directory: "/.github/workflows"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 300
+    rebase-strategy: "disabled"
   - package-ecosystem: "github-actions"
     directory: "/.github/actions/gmt-pytest"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 300
+    rebase-strategy: "disabled"

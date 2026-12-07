@@ -509,7 +509,6 @@ class RunUntilManager:
             self.__runner._log_free_memory()
             self.__runner._create_folders()
             self.__runner._start_measurement()
-            self.__runner._clear_caches()
             self.__runner._check_system('start')
             self.__runner._checkout_repository()
             self.__runner._load_yml_file()
@@ -534,6 +533,9 @@ class RunUntilManager:
             yield 'initialize_run'
             if stop_at == 'initialize_run':
                 return
+
+            self.__runner._clear_caches()
+
             self.__runner._start_metric_providers(allow_other=True, allow_container=False)
             self.__runner._custom_sleep(self.__runner._measurement_pre_test_sleep)
 

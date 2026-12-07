@@ -151,6 +151,94 @@ const loadRunLogs = async (run_id) => {
     }
 };
 
+const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+
+// Defaults of the runner.py switches, keyed by their runner_arguments name. A switch is only put
+// into the CLI command when the run deviated from its default.
+// Kept in sync with runner.py by tests/frontend/test_stats_cli_command.py
+const CLI_ARGUMENT_DEFAULTS = {
+    skip_unsafe: false,
+    allow_unsafe: false,
+    docker_prune: false,
+    full_docker_prune: false,
+    dev_no_system_checks: false,
+    dev_flow_timetravel: false,
+    dev_no_metrics: false,
+    dev_no_sleeps: false,
+    dev_no_phase_stats: false,
+    dev_cache_build: false,
+    dev_no_save: false,
+    dev_stream_outputs: false,
+    dev_cache_repos: false,
+    dev_no_container_dependency_collection: false,
+    dev_no_resource_limits: false,
+    measurement_system_check_threshold: 3,
+    measurement_pre_test_sleep: 5,
+    measurement_idle_duration: 60,
+    measurement_baseline_duration: 60,
+    measurement_post_test_sleep: 5,
+    measurement_phase_transition_time: 1,
+    measurement_wait_time_dependencies: 60,
+    measurement_flow_process_duration: 86400,
+    measurement_total_duration: 86400,
+};
+
+const toCliSwitch = (key) => `--${key.replaceAll('_', '-')}`;
+
+const buildCliCommand = (run_data) => {
+    const args = run_data.runner_arguments || {};
+    const parts = ['python3 runner.py'];
+
+    parts.push(`--uri ${shellQuote(run_data.uri)}`);
+
+    // runner.py rejects --branch / --commit-hash for local folders. Only remote repositories can be checked out
+    if (args.uri_type === 'URL') {
+        if (args.commit_hash) {
+            parts.push(`--commit-hash ${shellQuote(args.commit_hash)}`);
+            // run_data.branch is "(HEAD detached at ...)" for pinned commits, so only the requested branch is usable
+            if (args.branch) parts.push(`--branch ${shellQuote(args.branch)}`);
+        } else {
+            const branch = args.branch || run_data.branch;
+            if (branch) parts.push(`--branch ${shellQuote(branch)}`);
+        }
+    }
+
+    const filenames = Array.isArray(args.filename) ? args.filename : [run_data.filename];
+    filenames.filter(Boolean).forEach(f => parts.push(`--filename ${shellQuote(f)}`));
+
+    parts.push(`--name ${shellQuote(`${run_data.name} (cli re-run)`)}`);
+
+    Object.entries(run_data.usage_scenario_variables || {}).forEach(([key, value]) => {
+        // encrypted secrets cannot be decrypted on another installation. User must fill them in
+        const cli_value = isSecretUsageScenarioVariable(key) ? '<PLEASE_FILL_IN_SECRET>' : value;
+        parts.push(`--variable ${shellQuote(`${key}=${cli_value}`)}`);
+    });
+
+    (args.category_ids || []).forEach(id => parts.push(`--category ${shellQuote(id)}`));
+
+    Object.entries(CLI_ARGUMENT_DEFAULTS).forEach(([key, default_value]) => {
+        const value = args[key];
+        if (value == null || value === default_value) return;
+
+        if (key === 'dev_no_system_checks') {
+            // can be True / 'ALL' (all checks), a comma-separated string or a list of check names
+            if (value === true || value === 'ALL') {
+                parts.push(toCliSwitch(key));
+            } else if (Array.isArray(value) && value.length > 0) {
+                parts.push(`${toCliSwitch(key)} ${shellQuote(value.join(','))}`);
+            } else if (typeof value === 'string' && value !== '') {
+                parts.push(`${toCliSwitch(key)} ${shellQuote(value)}`);
+            }
+        } else if (typeof default_value === 'boolean') {
+            if (value === true) parts.push(toCliSwitch(key));
+        } else {
+            parts.push(`${toCliSwitch(key)} ${shellQuote(value)}`);
+        }
+    });
+
+    return parts.join(' ');
+};
+
 const fetchAndFillRunData = async (run_id) => {
 
     let run = null;
@@ -373,6 +461,15 @@ const fetchAndFillRunData = async (run_id) => {
             window.open(`request.html?${params.toString()}`, '_blank');
         });
     })
+
+    document.querySelector('#copy-cli-command').addEventListener('click', async () => {
+        try {
+            await copyTextToClipboard(buildCliCommand(run_data));
+            showNotification('Command copied', 'The CLI command has been copied to the clipboard.', 'success');
+        } catch (err) {
+            showNotification('Copy failed', `Could not copy the CLI command to the clipboard: ${err}`);
+        }
+    });
     // create new custom field
     // start / end can be null if the run is still running or failed before. Otherwise null would be treated as 0
     if (run_data.start_measurement == null || run_data.end_measurement == null) {
@@ -904,7 +1001,7 @@ const renderBadges = (run_id, phase_stats) => {
                 </a>
                 <a class="copy-badge"><i class="copy icon"></i></a>
                 <div class="ui left pointing blue basic label">
-                    ${escapeString(METRIC_MAPPINGS[metric_name]?.['explanation'])}
+                    ${escapeString(getPretty(metric_name, 'explanation'))}
                 </div>
                 <hr class="ui divider"></hr>
             </div>`);
@@ -939,20 +1036,7 @@ const fetchAndFillPhaseStatsData = async (run_id) => {
         })
     );
 
-    document.querySelectorAll('.ui.steps.phases .step, #runtime-sub-phases .item').forEach(node => { node.addEventListener('click', event => {
-        const activeTab = localStorage.getItem('activeMetricTab');
-        const tabName = node.getAttribute('data-tab');
-        const segment = document.querySelector('.ui.attached.tab.segment[data-tab="' + tabName + '"]');
-
-        if (!segment) return;
-
-        const tabs = $(segment).find('.ui.pointing.menu .item');
-
-        if (activeTab) {
-            tabs.tab('change tab', activeTab);
-        }
-      });
-    });
+    bindMetricTabSyncOnPhaseChange();
 
     renderCompareChartsForPhase(phase_stats.data, getAndShowPhase());
     displayTotalChart(...buildTotalChartData(phase_stats.data));
@@ -1056,11 +1140,13 @@ const fetchAndFillAIData = async (run_id) => {
 
     let ai_data = null;
     try {
-        ai_data = await makeAPICall('/v1/ai/' + run_id)
+        // makeAPICall returns the whole response object. The list is in .data, like for all other endpoints
+        ai_data = (await makeAPICall('/v1/ai/' + run_id))?.data;
     } catch (err) {
         // Do nothing as ai data will be empty most of the time
         return
     }
+    if (!Array.isArray(ai_data) || ai_data.length === 0) return;
 
     ai_data.sort((a, b) => a.rating - b.rating);
 
@@ -1135,28 +1221,35 @@ const fetchAndFillAIData = async (run_id) => {
 
     $('#ai_progress').progress();
 
-    $('body').on('click', '.copy-button', function() {
+    $('body').on('click', '.copy-button', async function() {
         var code = $(this).closest('.content').find('pre').text();
-        copyTextToClipboard('You are a world class programmer. Please improve:' + code); // TODO: Refactor to use central function in main.js
-        showNotification('Code copied', 'The code has been copied to the clipboard.', 'success')
+        try {
+            await copyTextToClipboard('You are a world class programmer. Please improve:' + code); // TODO: Refactor to use central function in main.js
+            showNotification('Code copied', 'The code has been copied to the clipboard.', 'success')
+        } catch (err) {
+            showNotification('Copy failed', `Could not copy the code to the clipboard: ${err}`);
+        }
     });
 
 }
 
-function copyTextToClipboard(text) {
+// Resolves once the text is in the clipboard and rejects otherwise, so callers can report the real outcome
+async function copyTextToClipboard(text) {
     if (navigator.clipboard) {
-        navigator.clipboard.writeText(text).then(function() {
-            console.log("Text successfully copied to clipboard");
-        }, function(err) {
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch (err) {
             console.error("Failed to copy text: ", err);
-        });
+            throw err;
+        }
     } else {
         // Fallback for older browsers
         var textArea = $('<textarea>');
         $('body').append(textArea);
         textArea.val(text).select();
-        document.execCommand('copy');
+        const copied = document.execCommand('copy');
         textArea.remove();
+        if (!copied) throw new Error('document.execCommand("copy") was rejected by the browser');
     }
 }
 

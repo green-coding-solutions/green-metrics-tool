@@ -169,7 +169,9 @@ class ScenarioRunner:
         self._dev_no_system_checks = system_checks.normalize_disabled_checks(dev_no_system_checks)
         self._dev_no_resource_limits = dev_no_resource_limits
 
-        self._uri = uri
+        # URLs are normalized (e.g. trailing .git / slash removed) so that the same repository is
+        # always stored under the same runs.uri - see utils.normalize_repo_url()
+        self._uri = utils.normalize_repo_url(uri) if uri_type == 'URL' else uri
         self._uri_type = uri_type
         self._original_filename = Path(filename)
         self._branch = branch
@@ -2709,10 +2711,12 @@ class ScenarioRunner:
             if isinstance(df, list):
                 for i, dfi in enumerate(df):
                     metric_importer.import_measurements(dfi, metric_provider._sub_metrics_name[i], self._run_id)
+                imported_count = sum(len(dfi) for dfi in df)
             else:
                 metric_importer.import_measurements(df, metric_provider._metric_name, self._run_id)
+                imported_count = len(df)
 
-            print('Imported', TerminalColors.HEADER, len(df), TerminalColors.ENDC, 'metrics from ', metric_provider.__class__.__name__)
+            print('Imported', TerminalColors.HEADER, imported_count, TerminalColors.ENDC, 'metrics from ', metric_provider.__class__.__name__)
 
         self.__metric_providers.clear()
         if errors:
@@ -3170,6 +3174,40 @@ class ScenarioRunner:
         print(TerminalColors.OKBLUE, '-Cleanup gracefully completed', TerminalColors.ENDC)
 
 
+    # Marker file that exists only while a measurement is actually running (not while e.g. client.py idles).
+    # It is picked up by the login warning in tools/gmt-measurement-running-warning.sh
+    # The file contains the PID and the process start time (field 22 of /proc/<pid>/stat) so that stale markers
+    # from killed runs can be detected even if the PID gets reused by another process
+    def _get_measurement_running_marker(self):
+        return host_platform.get_tmp_root().joinpath(f"gmt-measurement-running.{os.getpid()}")
+
+    def _create_measurement_running_marker(self):
+        try:
+            marker = self._get_measurement_running_marker()
+            process_start = ''
+            if platform.system() == 'Linux':
+                with open('/proc/self/stat', 'r', encoding='utf-8') as stat_file:
+                    # comm (field 2) can contain spaces and parentheses, so split after its closing parenthesis
+                    process_start = stat_file.read().rsplit(')', 1)[1].split()[19]
+
+            # The marker lives at a predictable path in a world-writable directory. Thus we must never follow a
+            # pre-planted symlink. unlink() only removes the link itself and O_CREAT|O_EXCL refuses to follow symlinks
+            marker.unlink(missing_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(marker, flags, 0o644)
+            with os.fdopen(fd, 'w', encoding='utf-8') as marker_file:
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(marker_file.fileno(), 0o644) # independent of umask
+                marker_file.write(f"{os.getpid()}\n{int(time.time())}\n{process_start}\n")
+        except (OSError, IndexError) as exc: # the marker is only informational and must never break a measurement
+            print(TerminalColors.WARNING, f"Could not create measurement running marker: {exc}", TerminalColors.ENDC)
+
+    def _remove_measurement_running_marker(self):
+        try:
+            self._get_measurement_running_marker().unlink(missing_ok=True)
+        except OSError as exc:
+            print(TerminalColors.WARNING, f"Could not remove measurement running marker: {exc}", TerminalColors.ENDC)
+
     def set_filename(self, filename):
         """Update filename for reusing ScenarioRunner with different files"""
         self._original_filename = Path(filename)
@@ -3185,6 +3223,7 @@ class ScenarioRunner:
             Methods thus will behave differently given the runner was instantiated with different arguments.
 
         '''
+        self._create_measurement_running_marker()
         try:
             self._run_id = None  # Reset run ID for new run
             # Remove any stale config left by a previously crashed run
@@ -3195,7 +3234,6 @@ class ScenarioRunner:
             self._log_free_memory()
             self._create_folders()
             self._start_measurement() # we start as early as possible to include initialization overhead
-            self._clear_caches()
             self._check_system('start')
             self._checkout_repository()
             self._load_yml_file()
@@ -3216,6 +3254,8 @@ class ScenarioRunner:
             self._initialize_run() # have this as close to the start of measurement
             if self._debugger.active:
                 self._debugger.pause('Initial load complete. Waiting to start metric providers')
+
+            self._clear_caches()
 
             self._start_metric_providers(allow_other=True, allow_container=False)
             if self._debugger.active:
@@ -3309,7 +3349,10 @@ class ScenarioRunner:
             try:
                 self._post_process(0)
             finally:
-                self.cleanup()
+                try:
+                    self.cleanup()
+                finally:
+                    self._remove_measurement_running_marker()
 
 
         print(TerminalColors.OKGREEN, arrows('MEASUREMENT SUCCESSFULLY COMPLETED'), TerminalColors.ENDC)

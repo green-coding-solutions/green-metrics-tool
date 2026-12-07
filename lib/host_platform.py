@@ -31,6 +31,23 @@ def get_architecture_name():
     return system
 
 
+# Neither platform nor psutil expose the CPU vendor on Linux (platform.processor() is typically '' or the
+# architecture), so we read it from /proc/cpuinfo. Returns e.g. 'GenuineIntel', 'AuthenticAMD' or None if not present
+def get_cpu_vendor_id():
+    try:
+        with open('/proc/cpuinfo', 'r', encoding='utf-8', errors='replace') as f:
+            for line in f:
+                key, _, value = line.partition(':')
+                if key.strip() == 'vendor_id':
+                    return value.strip()
+    except FileNotFoundError:
+        pass
+    return None
+
+def is_amd_cpu():
+    return get_cpu_vendor_id() == 'AuthenticAMD'
+
+
 def get_tmp_root():
     if is_windows():
         return Path(tempfile.gettempdir()).resolve(strict=True)

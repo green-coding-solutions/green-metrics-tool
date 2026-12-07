@@ -6,9 +6,9 @@ import os
 import requests
 from urllib.parse import urlparse, urlunparse, quote
 from functools import cache
-from pathlib import Path
 
 from lib.global_config import GlobalConfig
+from lib.configuration_check_error import ConfigurationCheckError
 from lib.encryption import encrypt_data, decrypt_data, is_encrypted_value, EncryptionConfigurationError
 
 # Matches the userinfo part of a URI that uses HTTP-AUTH, e.g. https://user:pass@host/path
@@ -170,6 +170,67 @@ def remove_git_suffix(url):
         return url[:-4]
     return url
 
+# Forges where 'owner/repo' and 'owner/repo.git' are guaranteed to be the same repository.
+# Only for these the .git suffix is stripped, as plain git servers (cgit, dumb HTTP, gitweb)
+# may serve a literal 'repo.git' directory where stripping the suffix would break the clone.
+KNOWN_GIT_FORGE_HOSTS = frozenset(['github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org'])
+_DEFAULT_PORTS = {'http': 80, 'https': 443, 'ssh': 22, 'git': 9418}
+_SSH_SHORTHAND_REGEX = re.compile(r'^(?P<user>[^@/:]+@)(?P<host>[^/:]+):(?P<path>.+)$')
+
+def _is_known_git_forge(hostname):
+    return hostname.removeprefix('www.') in KNOWN_GIT_FORGE_HOSTS
+
+def _normalize_repo_path(path, hostname):
+    path = path.rstrip('/')
+    if _is_known_git_forge(hostname):
+        path = remove_git_suffix(path).rstrip('/')
+    return path
+
+def normalize_repo_url(url):
+    """
+    Bring a git repository URL into a canonical form so that the same repository always ends up
+    with the same string in the DB (runs.uri, jobs.url, watchlist.repo_url).
+
+    - trims whitespace and trailing slashes
+    - lowercases scheme and host and drops default ports
+    - strips a trailing '.git', but only for KNOWN_GIT_FORGE_HOSTS
+    - SSH shorthand (git@host:owner/repo.git) stays SSH shorthand: SSH <-> HTTPS conversion
+      would change the authentication semantics
+    - path case and userinfo (credentials) are left untouched
+
+    Anything that is not a http(s)/ssh/git URL or SSH shorthand is returned unchanged (only trimmed).
+    The migrations/2026_12_01_normalize_repo_urls.sql migration mirrors this logic for existing rows.
+    """
+    if url is None:
+        return None
+
+    url = url.strip()
+
+    if '://' not in url:
+        match = _SSH_SHORTHAND_REGEX.match(url)
+        if not match:
+            return url
+        host = match.group('host').lower()
+        return f"{match.group('user')}{host}:{_normalize_repo_path(match.group('path'), host)}"
+
+    parsed_url = urlparse(url)
+    scheme = parsed_url.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
+        return url
+
+    # Do not rebuild the netloc from parsed_url.hostname / .username as this would mangle
+    # credentials containing special characters. Only touch the host[:port] part.
+    userinfo, at_sign, hostport = parsed_url.netloc.rpartition('@')
+    hostport = hostport.lower()
+    default_port_suffix = f":{_DEFAULT_PORTS[scheme]}"
+    if hostport.endswith(default_port_suffix):
+        hostport = hostport.removesuffix(default_port_suffix)
+
+    hostname = parsed_url.hostname or ''
+    path = _normalize_repo_path(parsed_url.path, hostname)
+
+    return urlunparse((scheme, f"{userinfo}{at_sign}{hostport}", path, parsed_url.params, parsed_url.query, parsed_url.fragment))
+
 def _get_uri_userinfo(parsed_uri):
     """
     Rebuild the raw 'user:pass' (or 'user') userinfo string of an already-parsed URI.
@@ -327,7 +388,7 @@ def get_git_api(parsed_url):
         return [f"https://api.github.com/repos/{remove_git_suffix(parsed_url.path.strip(' /'))}", 'github']
 
     if hostname in ['gitlab.com', 'www.gitlab.com']:
-        return [f"https://gitlab.com/api/v4/projects/{parsed_url.path.strip(' /').replace('/', '%2F')}/repository", 'gitlab']
+        return [f"https://gitlab.com/api/v4/projects/{remove_git_suffix(parsed_url.path.strip(' /')).replace('/', '%2F')}/repository", 'gitlab']
 
     # Alternative:
 
@@ -346,7 +407,7 @@ def get_git_api(parsed_url):
 
     if userinfo is not None:
         api_host = f"{userinfo}@{api_host}"
-    return [f"https://{api_host}/api/v4/projects/{parsed_url.path.strip(' /').replace('/', '%2F')}/repository", 'custom']
+    return [f"https://{api_host}/api/v4/projects/{remove_git_suffix(parsed_url.path.strip(' /')).replace('/', '%2F')}/repository", 'custom']
 
 def get_git_api_headers(git_api):
     # The token is only ever sent to api.github.com. GitLab and custom hosts must never receive it.
@@ -573,14 +634,28 @@ def get_architecture():
     return host_platform.get_architecture_name()
 
 
-def is_rapl_energy_filtering_deactivated():
-    python_realpath = Path('/usr/bin/python3').resolve(strict=True) # bc typically symlinked to python3.12 or similar
-    result = subprocess.run(['sudo', python_realpath.as_posix(), '-I', '-B', '-S', Path('/usr/local/bin/green-metrics-tool/hardware_info_root.py').resolve(strict=True).as_posix(), '--read-rapl-energy-filtering'],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            cwd=os.path.abspath(os.path.join(CURRENT_DIR, '..')),
-                            check=True, encoding='UTF-8', errors='replace')
-    return '1' != result.stdout.strip()
+# IA32_MISC_PACKAGE_CTLS (MSR 0xBC): bit 0 is ENERGY_FILTERING_ENABLE, bits 63:1 are reserved.
+# The whole register must read 0 on every CPU (thus all packages) so that also future additions are caught.
+# AMD does not implement this MSR.
+def check_rapl_energy_filtering_deactivated():
+    if host_platform.is_amd_cpu():
+        return
+
+    result = subprocess.run(['sudo', '/usr/sbin/rdmsr', '-a', '-d', '0xbc'],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            check=False, encoding='UTF-8', errors='replace')
+    values = result.stdout.split()
+    if result.returncode != 0 or not values or not all(v.isdigit() for v in values):
+        raise ConfigurationCheckError(f"Could not read IA32_MISC_PACKAGE_CTLS (MSR 0xBC) to check for RAPL energy filtering. msr-tools and the msr kernel module are required for RAPL MSR providers. Output: {result.stdout.strip()} {result.stderr.strip()}")
+
+    values = [int(v) for v in values]
+    read = ', '.join(f"{v} on {values.count(v)}/{len(values)} CPUs" for v in sorted(set(values)))
+
+    if set(values) == {0}:
+        return
+    if set(values) <= {0, 1}:
+        raise ConfigurationCheckError(f"RAPL energy filtering is active (MSR 0xBC bit 0) and will skew results! Read: {read}")
+    raise ConfigurationCheckError(f"IA32_MISC_PACKAGE_CTLS (MSR 0xBC) must read 0 but has reserved / unknown bits set, which might alter RAPL readings. Read: {read}")
 
 def normalize_timestamp(time_str):
     # we use microsecond timestamps internally
