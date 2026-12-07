@@ -574,9 +574,13 @@ function wait_for_build_containers() {
         return
     fi
     print_message "Waiting for docker containers build to finish ..."
-    local pid=$build_containers_pid
-    build_containers_pid='' # so the traps do not try to stop it anymore
-    if ! wait "$pid"; then
+    # build_containers_pid stays set during the wait, so an INT / TERM / HUP trap can still stop the build.
+    # It is cleared right after, before any exit: the process is reaped then and its PID could be reused,
+    # so the EXIT trap must not signal it anymore.
+    local build_status=0
+    wait "$build_containers_pid" || build_status=$?
+    build_containers_pid=''
+    if [[ $build_status -ne 0 ]]; then
         cat "$build_containers_log" >&2
         print_message "Building / Updating docker containers failed. See output above or ${build_containers_log}" >&2
         exit 1
