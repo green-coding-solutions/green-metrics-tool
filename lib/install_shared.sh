@@ -55,7 +55,6 @@ ask_cgroup_delegation=true
 setup_cgroup_delegation=false
 cgroup_delegation_reboot_echo_flag=false
 install_cluster_client_service=false
-allow_mixed_python_version=false
 # The host pip install fills this cache and the gunicorn docker build reads from it (see docker/Dockerfile-gunicorn).
 # This is the default pip cache location on Linux. On macOS pip defaults to ~/Library/Caches/pip, so we pass it
 # explicitly to the pip calls below to use the same location on all platforms.
@@ -80,10 +79,11 @@ function check_python_version() {
 }
 
 # The gunicorn docker build reads the host pip cache. Compiled wheels are specific to the python version (e.g. cp315),
-# so this only works if the host python has the same major.minor version as the docker image.
-# Only checked when the containers are built (no -B), can be overridden with --allow-mixed-python-version
+# so the docker build can only reuse them if the host python has the same major.minor version as the docker image.
+# A mismatch is not an error: the docker build then just downloads the missing wheels itself and is slower.
+# Only checked when the containers are built (no -B)
 function check_python_version_matches_docker() {
-    if [[ $build_docker_containers != true || $allow_mixed_python_version == true ]]; then
+    if [[ $build_docker_containers != true ]]; then
         return
     fi
 
@@ -97,10 +97,11 @@ function check_python_version_matches_docker() {
     local host_python_version
     host_python_version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
     if [[ $host_python_version != "$docker_python_version" ]]; then
-        echo "Error: Your python3 is version ${host_python_version}, but the GMT docker containers use python ${docker_python_version}." >&2
-        echo "The docker build reuses the pip cache of the host, which only works if both versions match." >&2
-        echo "Please install python ${docker_python_version} or re-run the install with --allow-mixed-python-version to accept a slower docker build." >&2
-        exit 1
+        echo "Warning: Your python3 is version ${host_python_version}, but the GMT docker containers use python ${docker_python_version}." >&2
+        echo "The docker build reuses the pip cache of the host, which only fully works if both versions match." >&2
+        echo "The install will continue, but the docker build will be slower. Install python ${docker_python_version} to speed it up." >&2
+        echo "Continuing in 5 seconds ..." >&2
+        sleep 5
     fi
 }
 
@@ -725,10 +726,6 @@ while [[ $# -gt 0 ]]; do
             skip_submodules=true
             shift
             ;;
-        --allow-mixed-python-version)
-            allow_mixed_python_version=true
-            shift
-            ;;
 
         -p)
             check_optarg 'p' "${2:-}"
@@ -878,7 +875,6 @@ while [[ $# -gt 0 ]]; do
             echo -e '  --elephant-url URL:\tSupply Elephant URL'
             echo -e '  --no-elephant:\t\tDo not configure Elephant'
             echo -e '  --skip-submodules:\tDo not check out git submodules'
-            echo -e '  --allow-mixed-python-version:\tAllow a host python version that differs from the one in the docker containers (slower docker build)'
 
             echo -e '  -p DB_PW:\t\t\tSupply DB password'
             echo -e '  -a API_URL:\t\tSupply API URL'

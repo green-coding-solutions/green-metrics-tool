@@ -1,17 +1,22 @@
 name: Check Python version sync
-run-name: Scheduled - Python version sync check
-# The install script aborts if the host python has a different major.minor version than the gunicorn docker image
-# (see check_python_version_matches_docker in lib/install_shared.sh). Dependabot only bumps docker/Dockerfile-gunicorn,
-# so this checks that the python feature in .devcontainer/devcontainer.json was updated alongside.
+run-name: Python version sync check
+# The docker build can only reuse the host pip cache if the host python has the same major.minor version as the gunicorn
+# docker image (see check_python_version_matches_docker in lib/install_shared.sh). Dependabot only bumps
+# docker/Dockerfile-gunicorn, so this checks that the python feature in .devcontainer/devcontainer.json was updated alongside.
 # The GitHub Actions pipeline reads the version from the Dockerfile itself and needs no check.
+# Runs only once a PR touching one of these files was merged: on an open PR the mismatch is expected until it is fixed.
 on:
-  schedule:
-    - cron: '30 6 * * *'
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths:
+      - docker/Dockerfile-gunicorn
+      - .devcontainer/devcontainer.json
   workflow_dispatch:
 
 jobs:
   check-python-version-sync:
-    if: github.repository_owner == 'green-coding-solutions'
+    if: github.repository_owner == 'green-coding-solutions' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -20,6 +25,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # On a merged PR: the base branch after the merge, not the PR head. On workflow_dispatch: the selected branch
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || github.ref }}
 
       - id: compare
         name: Compare python versions
@@ -42,7 +50,7 @@ jobs:
               if docker_version == devcontainer_version:
                   print(f"Python versions are in sync: {docker_version}")
                   sys.exit(0)
-              message = f"docker/Dockerfile-gunicorn uses python {docker_version}, but .devcontainer/devcontainer.json installs python {devcontainer_version}. The GitHub Codespace install will abort until the python feature version in devcontainer.json is updated to {docker_version}."
+              message = f"docker/Dockerfile-gunicorn uses python {docker_version}, but .devcontainer/devcontainer.json installs python {devcontainer_version}. The GitHub Codespace docker build cannot reuse the host pip cache until the python feature version in devcontainer.json is updated to {docker_version}."
 
           print(f"::error::{message}")
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
@@ -51,7 +59,7 @@ jobs:
               f.write(f"message={message}\n")
           sys.exit(1)
 
-      # Opens an issue only once. While it is open, later runs only add a comment, so the issue is not duplicated daily
+      # Opens an issue only once. While it is open, later runs only add a comment, so the issue is not duplicated
       - name: Open or update issue
         if: failure() && steps.compare.outputs.message != ''
         shell: bash

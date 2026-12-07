@@ -56,7 +56,8 @@ runs:
           exit 1
 
     # The host python must have the same major.minor version as the gunicorn docker image, so the docker build
-    # can reuse the host pip cache. The install script enforces this (see check_python_version_matches_docker)
+    # can reuse the host pip cache. The install script only warns on a mismatch (see check_python_version_matches_docker),
+    # so the pipeline forces the matching version here
     - id: docker_python_version
       if: inputs.task == 'setup' || inputs.task == 'all'
       shell: bash
