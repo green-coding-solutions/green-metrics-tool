@@ -252,25 +252,32 @@ function sed_inplace() {
     rm -f "$tmp_file"
 }
 
+# Escapes a string for use as the replacement of a sed s|...|...| command: \, & and the | delimiter are special there.
+# Without this e.g. a password or path containing & would be replaced by the matched placeholder.
+# Usage: sed_inplace -e "s|PLACEHOLDER|$(sed_escape_replacement "$value")|" FILE
+function sed_escape_replacement() {
+    printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
 function prepare_config() {
 
     print_message "Updating compose.yml with current path ..."
     copy_backup docker/compose.yml
-    sed_inplace -e "s|PATH_TO_GREEN_METRICS_TOOL_REPO|$PWD|" docker/compose.yml
-    sed_inplace -e "s|PLEASE_CHANGE_THIS|$db_pw|" docker/compose.yml
-    sed_inplace -e "s|__TZ__|$tz|g" docker/compose.yml
+    sed_inplace -e "s|PATH_TO_GREEN_METRICS_TOOL_REPO|$(sed_escape_replacement "$PWD")|" docker/compose.yml
+    sed_inplace -e "s|PLEASE_CHANGE_THIS|$(sed_escape_replacement "$db_pw")|" docker/compose.yml
+    sed_inplace -e "s|__TZ__|$(sed_escape_replacement "$tz")|g" docker/compose.yml
     # Must exist, otherwise docker compose build fails on the missing additional_contexts directory
     mkdir -p "$gmt_pip_cache_dir"
-    sed_inplace -e "s|__GMT_PIP_CACHE_DIR__|$gmt_pip_cache_dir|" docker/compose.yml
+    sed_inplace -e "s|__GMT_PIP_CACHE_DIR__|$(sed_escape_replacement "$gmt_pip_cache_dir")|" docker/compose.yml
 
     print_message "Updating config.yml with new password ..."
     copy_backup config.yml
-    sed_inplace -e "s|PLEASE_CHANGE_THIS|$db_pw|" config.yml
+    sed_inplace -e "s|PLEASE_CHANGE_THIS|$(sed_escape_replacement "$db_pw")|" config.yml
 
     print_message "Updating project with provided URLs ..."
 
-    sed_inplace -e "s|__API_URL__|$api_url|" config.yml
-    sed_inplace -e "s|__METRICS_URL__|$metrics_url|" config.yml
+    sed_inplace -e "s|__API_URL__|$(sed_escape_replacement "$api_url")|" config.yml
+    sed_inplace -e "s|__METRICS_URL__|$(sed_escape_replacement "$metrics_url")|" config.yml
 
     local host_metrics_url=`echo $metrics_url | sed -E 's/^\s*.*:\/\///g'`
     local host_metrics_url=${host_metrics_url%:*}
@@ -278,19 +285,19 @@ function prepare_config() {
     local host_api_url=${host_api_url%:*}
 
     copy_backup docker/nginx/api.conf
-    sed_inplace -e "s|__API_URL__|$host_api_url|" docker/nginx/api.conf
+    sed_inplace -e "s|__API_URL__|$(sed_escape_replacement "$host_api_url")|" docker/nginx/api.conf
 
     copy_backup docker/nginx/block-and-redirect.conf
-    sed_inplace -e "s|__API_URL__|$host_api_url|" docker/nginx/block-and-redirect.conf
-    sed_inplace -e "s|__METRICS_URL__|$host_metrics_url|" docker/nginx/block-and-redirect.conf
+    sed_inplace -e "s|__API_URL__|$(sed_escape_replacement "$host_api_url")|" docker/nginx/block-and-redirect.conf
+    sed_inplace -e "s|__METRICS_URL__|$(sed_escape_replacement "$host_metrics_url")|" docker/nginx/block-and-redirect.conf
 
     copy_backup docker/nginx/frontend.conf
-    sed_inplace -e "s|__METRICS_URL__|$host_metrics_url|" docker/nginx/frontend.conf
+    sed_inplace -e "s|__METRICS_URL__|$(sed_escape_replacement "$host_metrics_url")|" docker/nginx/frontend.conf
 
     copy_backup frontend/js/helpers/config.js
-    sed_inplace -e "s|__API_URL__|$api_url|" frontend/js/helpers/config.js
-    sed_inplace -e "s|__METRICS_URL__|$metrics_url|" frontend/js/helpers/config.js
-    sed_inplace -e "s|__ELEPHANT_URL__|$elephant_url|" frontend/js/helpers/config.js
+    sed_inplace -e "s|__API_URL__|$(sed_escape_replacement "$api_url")|" frontend/js/helpers/config.js
+    sed_inplace -e "s|__METRICS_URL__|$(sed_escape_replacement "$metrics_url")|" frontend/js/helpers/config.js
+    sed_inplace -e "s|__ELEPHANT_URL__|$(sed_escape_replacement "$elephant_url")|" frontend/js/helpers/config.js
 
     if [[ $activate_scenario_runner == true ]]; then
         sed_inplace -e "s|__ACTIVATE_SCENARIO_RUNNER__|true|" frontend/js/helpers/config.js
@@ -309,7 +316,7 @@ function prepare_config() {
 
     if [[ $enterprise == true ]]; then
         sed_inplace -e "s|#EE-ONLY#||" docker/compose.yml
-        sed_inplace -e "s|ee_token:.*$|ee_token: ${ee_token}|" config.yml
+        sed_inplace -e "s|ee_token:.*$|ee_token: $(sed_escape_replacement "$ee_token")|" config.yml
     fi
 
     if [[ $activate_power_hog == true ]]; then
