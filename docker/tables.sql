@@ -24,6 +24,7 @@ CREATE TABLE machines (
     available boolean DEFAULT false,
     status_code text,
     needs_revalidation boolean NOT NULL DEFAULT false,
+    needs_reboot boolean NOT NULL DEFAULT false,
     jobs_processing text,
     cooldown_time_after_job integer,
     base_temperature integer,

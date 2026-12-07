@@ -264,6 +264,82 @@ def check_ssh_session(*_, **__):
     return True
 
 
+LOGIND_USER_SESSION_CLASSES = ('user', 'user-early', 'user-incomplete', 'user-light') # not greeter, lock-screen, background, manager
+LOGIND_SESSION_CGROUP_REGEX = re.compile(r'/session-([^/\s]+)\.scope$', re.MULTILINE)
+
+def get_logind_session_of_process(pid):
+    # Every process started within a logind session lives in its cgroup session-<id>.scope. Processes started by
+    # systemd services (e.g. the GMT cluster client as systemd user service) belong to no session
+    try:
+        with open(f"/proc/{pid}/cgroup", 'r', encoding='utf-8') as f:
+            match = LOGIND_SESSION_CGROUP_REGEX.search(f.read())
+    except OSError:
+        return None
+    return match.group(1) if match else None
+
+def get_other_login_sessions():
+    # Returns a description of every login session except the one GMT itself runs in. This includes further
+    # sessions of the GMT user, e.g. a second SSH login.
+    # The only exception: if machine.display is configured, GUI benchmarking needs a graphical session of the GMT user,
+    # so its x11 / wayland sessions are allowed.
+    # Two independent sources are combined:
+    # - systemd-logind: every login (local console, graphical, SSH, ...) registers a session. Display manager login
+    #   screens (class greeter), cron / at jobs (class background) and systemd --user managers (class manager)
+    #   are no logins and are ignored. Closing sessions (user logged out, but processes like tmux remain)
+    #   are still reported, as they keep running on the machine.
+    # - utmp (what `who` shows): also covers machines without logind and logins without pam_systemd.
+    #   Entries of the processes GMT was started from and stale entries of processes that no longer exist are ignored.
+    # Lingering users (loginctl enable-linger) without a session are not reported, as GMT itself may need linger.
+    own_uid = str(os.getuid())
+    own_session = get_logind_session_of_process('self')
+    own_pids = {os.getpid(), *(process.pid for process in psutil.Process().parents())}
+    allow_own_graphical_sessions = bool(GlobalConfig().config.get('machine', {}).get('display'))
+    other_sessions = set()
+    logind_sessions = set()
+
+    if shutil.which('loginctl'):
+        sessions = subprocess.run(
+            ['loginctl', 'list-sessions', '--no-legend'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='UTF-8', errors='replace', check=False, timeout=10,
+        )
+        for line in sessions.stdout.splitlines() if sessions.returncode == 0 else []:
+            if not (fields := line.split()):
+                continue
+            session_id = fields[0]
+            logind_sessions.add(session_id)
+            session = subprocess.run(
+                ['loginctl', 'show-session', session_id, '-p', 'Name', '-p', 'UID', '-p', 'Class', '-p', 'Type', '-p', 'RemoteHost'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding='UTF-8', errors='replace', check=False, timeout=10,
+            )
+            properties = dict(prop.split('=', 1) for prop in session.stdout.splitlines() if '=' in prop)
+            if properties.get('Class') not in LOGIND_USER_SESSION_CLASSES or session_id == own_session:
+                continue
+            if allow_own_graphical_sessions and properties.get('UID') == own_uid and properties.get('Type') in ('x11', 'wayland'):
+                continue
+            remote_host = f" from {properties['RemoteHost']}" if properties.get('RemoteHost') else ''
+            other_sessions.add(f"{properties.get('Name') or 'uid ' + str(properties.get('UID'))} (session {session_id}, {properties.get('Type') or 'unknown'}{remote_host})")
+
+    for user in psutil.users():
+        if user.pid is not None:
+            if user.pid in own_pids or not psutil.pid_exists(user.pid):
+                continue
+            session_id = get_logind_session_of_process(user.pid)
+            if session_id is not None and (session_id == own_session or session_id in logind_sessions):
+                continue # GMT's own session or already handled via logind
+        remote_host = f" from {user.host}" if user.host else ''
+        other_sessions.add(f"{user.name} ({user.terminal or 'unknown'}{remote_host})")
+
+    return sorted(other_sessions)
+
+def check_other_login_sessions(*_, **__):
+    if platform.system() in ('Darwin', 'Windows'):
+        return NOT_IMPLEMENTED
+    sessions = get_other_login_sessions()
+    return ', '.join(sessions) if sessions else True
+
+
 def check_swap_disabled(*_, **__):
 
     if host_platform.is_windows():
@@ -1135,6 +1211,7 @@ start_checks = (
     (check_package_power_limit_count, Status.WARN, 'package power limit throttling', PACKAGE_POWER_LIMIT_COUNT_MESSAGE),
     (check_tty_attached, Status.WARN, 'tty attached', 'GMT runs with a TTY attached. This will create relevant overhead. This is usually what you want in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
+    (check_other_login_sessions, Status.WARN, 'other login sessions', 'There are login sessions on this machine other than the one GMT runs in (local console, graphical or remote, also of the GMT user itself). Their processes can create noise during measurements and nobody should use a measurement machine while it measures. Only if machine.display is configured, the graphical sessions of the GMT user are allowed. Check with "loginctl list-sessions" and "who" and close these sessions'),
 )
 
 end_checks = (
@@ -1142,6 +1219,7 @@ end_checks = (
     (check_steal_time, Status.ERROR, 'cpu steal time', 'The CPU has accounted steal time. This means the measurement could have been interrupted and / or the VM that you are running in halted. This will lead to broken measurement data as time jumps can occur'),
     (check_guest_time, Status.ERROR, 'cpu guest time', 'The CPU has accounted guest time. This means this machine itself ran a virtual CPU for a guest OS during the measurement, which can steal CPU cycles from GMT and lead to broken measurement data as time jumps can occur'),
     (check_ssh_session, Status.WARN, 'ssh session active', 'An active SSH session was detected on this machine. Remote sessions can add CPU/network noise and scheduler interference to measurements. This is usually fine in local development, but for undisturbed measurements consider going for a measurement cluster [See https://docs.green-coding.io/docs/cluster/installation/]'),
+    (check_other_login_sessions, Status.WARN, 'other login sessions', 'There are login sessions on this machine other than the one GMT runs in (local console, graphical or remote, also of the GMT user itself). Their processes can create noise during measurements and nobody should use a measurement machine while it measures. Only if machine.display is configured, the graphical sessions of the GMT user are allowed. Check with "loginctl list-sessions" and "who" and close these sessions'),
     (check_noise_interrupts, Status.WARN, 'noise interrupts', NOISE_INTERRUPTS_MESSAGE),
     (check_edac_errors, Status.WARN, 'edac memory errors', EDAC_ERRORS_MESSAGE),
     (check_package_throttle_count, Status.WARN, 'package thermal throttling', PACKAGE_THROTTLE_COUNT_MESSAGE),
@@ -1257,7 +1335,7 @@ def system_check(mode='start', system_check_threshold=3, disabled_checks=None, r
             if retval is NOT_CONFIGURED:
                 output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not configured in config.yml)"
             elif retval is NOT_IMPLEMENTED:
-                output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not implemented on this platform. Switch to Linux, if possible, to enable this check.)"
+                output = f"{TerminalColors.OKCYAN}INFO{TerminalColors.ENDC} (Skipped: not implemented on this platform)"
             elif not failed:
                 output = f"{TerminalColors.OKGREEN}OK{TerminalColors.ENDC}"
             else:
