@@ -1,3 +1,5 @@
+import io
+import os
 import platform
 import shutil
 import subprocess
@@ -340,3 +342,141 @@ def test_display_xdpyinfo_missing_fails(monkeypatch):
 
 def test_display_check_runs_at_end():
     assert system_checks.check_display in [check[0] for check in system_checks.end_checks]
+
+def _patch_proc_net_unix(monkeypatch, display_config, socket_paths, unreadable_dirs=(), real_dirs=()):
+    # Writes a fake /proc/net/unix with one bound socket per path (None = unnamed socket).
+    # socket_paths=None makes /proc/net/unix unreadable. Files below unreadable_dirs raise PermissionError on stat.
+    # stat only touches the real filesystem below real_dirs (temporary dirs of a test). All other paths are synthetic
+    # and do not exist, so the result does not depend on the host (e.g. a real but unreadable /run/user/1000)
+    lines = ['Num       RefCount Protocol Flags    Type St Inode Path']
+    for inode, path in enumerate(socket_paths or []):
+        lines.append(f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode}{' ' + path if path else ''}")
+    real_open = open
+    def fake_open(file, *args, **kwargs):
+        if file == '/proc/net/unix':
+            if socket_paths is None:
+                raise PermissionError(13, 'Permission denied', file)
+            return io.StringIO('\n'.join(lines) + '\n')
+        return real_open(file, *args, **kwargs)
+    def fake_stat(path, *args, **kwargs):
+        if any(str(path).startswith(f"{directory}/") for directory in unreadable_dirs):
+            raise PermissionError(13, 'Permission denied', path)
+        if any(str(path).startswith(f"{directory}/") for directory in real_dirs):
+            return os.stat(path, *args, **kwargs)
+        raise FileNotFoundError(2, 'No such file or directory', path)
+    monkeypatch.setattr(system_checks, 'os', SimpleNamespace(**{**vars(os), 'stat': fake_stat}))
+    monkeypatch.setattr(system_checks, 'open', fake_open, raising=False)
+    _patch_display(monkeypatch, display_config, installed=False) # display: false must not need xdpyinfo
+
+def test_display_false_no_display_passes(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, [None, '/var/run/docker.sock', '/run/user/1000/bus'])
+    assert system_checks.check_display() is True
+
+def test_display_false_x11_running_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['@/tmp/.X11-unix/X0', '/tmp/.X11-unix/X0', '/tmp/.X11-unix/X0'])
+    assert system_checks.check_display() == 'display available: X11 :0'
+
+def test_display_false_wayland_running_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1000/wayland-0', '/tmp/.X11-unix/X1'])
+    assert system_checks.check_display() == 'display available: Wayland /run/user/1000/wayland-0, X11 :1'
+
+def test_display_false_custom_named_wayland_running_fails(monkeypatch, tmp_path):
+    # Wayland sockets can have any name. libwayland always creates '<socket>.lock' next to the socket
+    (tmp_path / 'benchmark-display.lock').touch()
+    _patch_proc_net_unix(monkeypatch, False, [str(tmp_path / 'benchmark-display'), str(tmp_path / 'bus')], real_dirs=[tmp_path])
+    assert system_checks.check_display() == f"display available: Wayland {tmp_path / 'benchmark-display'}"
+
+def test_display_false_ignores_wayland_lock_files(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1000/wayland-0.lock', '/tmp/.X11-unix/X0-lock'])
+    assert system_checks.check_display() is True
+
+def test_display_false_socket_path_with_spaces(monkeypatch, tmp_path):
+    socket_dir = tmp_path / 'my compositor'
+    socket_dir.mkdir()
+    (socket_dir / 'benchmark display.lock').touch()
+    _patch_proc_net_unix(monkeypatch, False, [str(socket_dir / 'benchmark display')], real_dirs=[tmp_path])
+    assert system_checks.check_display() == f"display available: Wayland {socket_dir / 'benchmark display'}"
+
+def test_display_false_proc_net_unix_unreadable_fails(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, None)
+    assert system_checks.check_display() == "/proc/net/unix not readable ([Errno 13] Permission denied: '/proc/net/unix')"
+
+def test_display_false_unreadable_user_runtime_dir_fails(monkeypatch):
+    # Another user's session: its sockets are listed, but the 0700 runtime dir hides a possible Wayland lock file
+    _patch_proc_net_unix(monkeypatch, False, ['/run/user/1001/bus', '/run/user/1001/pulse/native', '/run/user/1002/bus'], unreadable_dirs=['/run/user/1001', '/run/user/1002'])
+    assert system_checks.check_display() == 'sockets in /run/user/1001, /run/user/1002 cannot be checked for a Wayland display (permission denied)'
+
+def test_display_false_unreadable_dir_outside_run_user_passes(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['/run/containerd/containerd.sock'], unreadable_dirs=['/run/containerd'])
+    assert system_checks.check_display() is True
+
+def test_display_false_reports_display_and_unreadable_user_runtime_dir(monkeypatch):
+    _patch_proc_net_unix(monkeypatch, False, ['@/tmp/.X11-unix/X0', '/run/user/1001/bus'], unreadable_dirs=['/run/user/1001'])
+    assert system_checks.check_display() == 'display available: X11 :0, sockets in /run/user/1001 cannot be checked for a Wayland display (permission denied)'
+
+def _patch_monitors(monkeypatch, tmp_path, monitors_config, connectors):
+    # connectors maps sysfs entry name -> status (None = entry without status file, e.g. the GPU itself)
+    drm_dir = tmp_path / 'drm'
+    drm_dir.mkdir()
+    for name, status in connectors.items():
+        (drm_dir / name).mkdir()
+        if status is not None:
+            (drm_dir / name / 'status').write_text(f"{status}\n", encoding='utf-8')
+    real_join = os.path.join
+    fake_os_path = SimpleNamespace(**{**vars(os.path),
+        'isdir': lambda p: os.path.isdir(drm_dir if p == '/sys/class/drm' else p),
+        'join': lambda a, *p: real_join(drm_dir if a == '/sys/class/drm' else a, *p),
+    })
+    fake_os = SimpleNamespace(**{**vars(os), 'path': fake_os_path,
+        'listdir': lambda p: os.listdir(drm_dir if p == '/sys/class/drm' else p)})
+    monkeypatch.setattr(system_checks, 'os', fake_os)
+    monkeypatch.setattr(system_checks, 'platform', SimpleNamespace(**{**vars(platform), 'system': lambda: 'Linux'}))
+    monkeypatch.setattr(system_checks, 'GlobalConfig', lambda: SimpleNamespace(config={'machine': {'monitors': monitors_config}}))
+
+def test_monitors_not_configured(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, None, {'card1-HDMI-A-1': 'connected'})
+    assert system_checks.check_monitors() == system_checks.NOT_CONFIGURED
+
+def test_monitors_false_none_connected_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1': None, 'card1-HDMI-A-1': 'disconnected', 'card1-DP-1': 'disconnected'})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_false_unknown_status_fails(monkeypatch, tmp_path):
+    # unknown means the driver cannot detect the state, so a monitor could be connected
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1-HDMI-A-1': 'disconnected', 'card1-DP-1': 'unknown', 'card1-DP-2': ''})
+    assert system_checks.check_monitors() == 'card1-DP-1 status unknown, card1-DP-2 status empty'
+
+def test_monitors_list_unknown_status_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'unknown'})
+    assert system_checks.check_monitors() == 'card1-DP-1 status unknown'
+
+def test_monitors_unreadable_status_fails(monkeypatch, tmp_path):
+    # A connector entry without status file stands in for any OSError on reading it
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1-HDMI-A-1': None})
+    assert system_checks.check_monitors().startswith('card1-HDMI-A-1 status not readable ([Errno 2] No such file or directory')
+
+def test_monitors_unreadable_drm_dir_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {})
+    def raise_permission_error(_):
+        raise PermissionError(13, 'Permission denied', '/sys/class/drm')
+    monkeypatch.setattr(system_checks.os, 'listdir', raise_permission_error)
+    assert system_checks.check_monitors() == "/sys/class/drm not readable ([Errno 13] Permission denied: '/sys/class/drm')"
+
+def test_monitors_false_without_drm_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_false_connected_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, False, {'card1': None, 'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'disconnected'})
+    assert system_checks.check_monitors() == 'unexpected card1-HDMI-A-1 connected'
+
+def test_monitors_list_matches_passes(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'connected', 'card1-DP-2': 'disconnected'})
+    assert system_checks.check_monitors() is True
+
+def test_monitors_list_mismatch_fails(monkeypatch, tmp_path):
+    _patch_monitors(monkeypatch, tmp_path, ['card1-HDMI-A-1', 'card1-DP-1'], {'card1-HDMI-A-1': 'connected', 'card1-DP-1': 'disconnected', 'card1-DP-2': 'connected'})
+    assert system_checks.check_monitors() == 'card1-DP-1 not connected, unexpected card1-DP-2 connected'
+
+def test_monitors_check_runs_at_end():
+    assert system_checks.check_monitors in [check[0] for check in system_checks.end_checks]
