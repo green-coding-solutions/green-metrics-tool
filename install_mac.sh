@@ -10,6 +10,15 @@ source lib/install_shared.sh
 
 prepare_config
 
+# coreutils must be installed before checkout_submodules, as it provides 'timeout' (used there) and 'stdbuf' (used by the metric providers)
+if [[ $activate_scenario_runner == true ]] ; then
+    print_message "Installing needed binaries ..."
+    if ! command -v stdbuf &> /dev/null || ! command -v timeout &> /dev/null; then
+        print_message "Trying to install 'coreutils' via homebrew. If this fails (because you do not have brew or use another package manager), please install it manually ..."
+        brew install coreutils
+    fi
+fi
+
 checkout_submodules
 
 setup_python
