@@ -273,7 +273,8 @@ function prepare_config() {
     sed_inplace -e "s|__TZ__|$(sed_escape_replacement "$tz")|g" docker/compose.yml
     # Must exist, otherwise docker compose build fails on the missing additional_contexts directory
     mkdir -p "$gmt_pip_cache_dir"
-    sed_inplace -e "s|__GMT_PIP_CACHE_DIR__|$(sed_escape_replacement "$gmt_pip_cache_dir")|" docker/compose.yml
+    # The placeholder is single quoted in compose.yml.example. Inside a single quoted YAML string only ' needs escaping (as '')
+    sed_inplace -e "s|__GMT_PIP_CACHE_DIR__|$(sed_escape_replacement "${gmt_pip_cache_dir//\'/\'\'}")|" docker/compose.yml
 
     print_message "Updating config.yml with new password ..."
     copy_backup config.yml

@@ -63,10 +63,16 @@ def edit_compose_file(ee=False):
     base_compose = base_compose.replace('#TEST-ONLY#', '')
     # Must exist, otherwise docker compose build fails on the missing additional_contexts directory
     os.makedirs(gmt_pip_cache_dir, exist_ok=True)
-    base_compose = base_compose.replace('__GMT_PIP_CACHE_DIR__', gmt_pip_cache_dir)
     if ee:
         base_compose = base_compose.replace('#EE-ONLY#', '')
     compose = yaml.load(base_compose, Loader=yaml.FullLoader)
+
+    # Set on the parsed mapping and not by text replacement, so a path containing YAML syntax like ': ' or ' #' survives
+    for service in compose['services'].values():
+        build = service.get('build')
+        additional_contexts = build.get('additional_contexts') if isinstance(build, dict) else None
+        if additional_contexts and additional_contexts.get('host_pip_cache') == '__GMT_PIP_CACHE_DIR__':
+            additional_contexts['host_pip_cache'] = gmt_pip_cache_dir
 
     # Edit stack name
     compose['name'] = 'green-metrics-tool-test'
