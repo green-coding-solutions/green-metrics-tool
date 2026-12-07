@@ -198,9 +198,12 @@ def test_uri_github_repo_branch_missing():
     runner = ScenarioRunner(uri='https://github.com/green-coding-solutions/pytest-dummy-repo', uri_type='URL', branch='missing-branch', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_sleeps=True, dev_cache_build=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
     with pytest.raises(subprocess.CalledProcessError) as e:
         runner.run()
-    expected_exception = f"Command '['git', 'clone', '--depth', '1', '-b', 'missing-branch', '--single-branch', '--recurse-submodules', '--shallow-submodules', 'https://github.com/green-coding-solutions/pytest-dummy-repo', '{os.path.realpath(runner._repo_folder)}']' returned non-zero exit status 128."
-    assert expected_exception == str(e.value),\
-        Tests.assertion_info(f"Exception: {expected_exception}", str(e.value))
+    # Compare structured fields, not str(e.value): CalledProcessError.__str__ formatting differs between Python versions
+    expected_cmd = ['git', 'clone', '--depth', '1', '-b', 'missing-branch', '--single-branch', '--recurse-submodules', '--shallow-submodules', 'https://github.com/green-coding-solutions/pytest-dummy-repo', os.path.realpath(runner._repo_folder)]
+    assert e.value.cmd == expected_cmd, \
+        Tests.assertion_info(f"cmd: {expected_cmd}", e.value.cmd)
+    assert e.value.returncode == 128, \
+        Tests.assertion_info('returncode: 128', e.value.returncode)
 
 def test_uri_github_repo_commit_hash_checkout():
     commit_hash = 'b60dd7b9c0d533d0c7fbb1afcfe9fccf13d457bf'

@@ -821,9 +821,11 @@ def test_invalid_container_name():
     with redirect_stdout(out), redirect_stderr(err), pytest.raises(subprocess.CalledProcessError) as e:
         runner.run()
 
-    exc_str = str(e.value)
-    assert exc_str.startswith(f"Command '['docker', 'run', '-d', '--name', '{container_name('highload-api-:cont')}'")
-    assert exc_str.endswith('returned non-zero exit status 125.')
+    # Compare structured fields, not str(e.value): CalledProcessError.__str__ formatting differs between Python versions
+    assert e.value.cmd[:5] == ['docker', 'run', '-d', '--name', container_name('highload-api-:cont')], \
+        Tests.assertion_info('docker run -d --name ...', e.value.cmd)
+    assert e.value.returncode == 125, \
+        Tests.assertion_info('returncode: 125', e.value.returncode)
 
     assert e.value.stderr.startswith(f"docker: Error response from daemon: Invalid container name ({container_name('highload-api-:cont')}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")
 
@@ -835,9 +837,11 @@ def test_invalid_container_name_2():
     with redirect_stdout(out), redirect_stderr(err), pytest.raises(subprocess.CalledProcessError) as e:
         runner.run()
 
-    exc_str = str(e.value)
-    assert exc_str.startswith(f"Command '['docker', 'run', '-d', '--name', '{container_name('8zhfiuw:-3tjfuehuis')}'")
-    assert exc_str.endswith('returned non-zero exit status 125.')
+    # Compare structured fields, not str(e.value): CalledProcessError.__str__ formatting differs between Python versions
+    assert e.value.cmd[:5] == ['docker', 'run', '-d', '--name', container_name('8zhfiuw:-3tjfuehuis')], \
+        Tests.assertion_info('docker run -d --name ...', e.value.cmd)
+    assert e.value.returncode == 125, \
+        Tests.assertion_info('returncode: 125', e.value.returncode)
 
     assert e.value.stderr.startswith(f"docker: Error response from daemon: Invalid container name ({container_name('8zhfiuw:-3tjfuehuis')}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")
 
