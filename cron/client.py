@@ -184,7 +184,8 @@ def do_maintenance(force_os_update=False):
     if stop_signal is not None:
         # An OS package upgrade is never aborted halfway, so it may have completed in the meantime
         if record_updated_apt_packages(stdout):
-            DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
+            # The reboot that the normal path does after an upgrade cannot happen while stopping. Do it on next start
+            DB().query('UPDATE machines SET needs_revalidation = true, needs_reboot = true WHERE id = %s', params=(config['machine']['id'],))
         raise ClientEnd(f"{signal.Signals(stop_signal).name} received during maintenance")
 
     if ps.returncode != 0:
@@ -304,9 +305,15 @@ if __name__ == '__main__':
     try:
         signal.signal(signal.SIGTERM, handle_sigterm)
 
-        result = DB().fetch_one('SELECT needs_revalidation FROM machines WHERE id = %s', params=(config['machine']['id'],), fetch_mode='dict')
+        result = DB().fetch_one('SELECT needs_revalidation, needs_reboot FROM machines WHERE id = %s', params=(config['machine']['id'],), fetch_mode='dict')
         if result and result['needs_revalidation']:
             needs_revalidation = True
+
+        if not args.testing and result and result['needs_reboot']:
+            print('OS packages were upgraded during a stopped maintenance, but no reboot happened yet. Rebooting before validation ...')
+            # reset before rebooting, as the client cannot tell afterwards whether the reboot happened
+            DB().query('UPDATE machines SET needs_reboot = false WHERE id = %s', params=(config['machine']['id'],))
+            systemctl_change_state('reboot')
 
         while True:
             if not args.testing:
