@@ -403,6 +403,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
                 'lmsensors_temperature_component',
                 'lmsensors_fan_component',
                 'cpu_utilization_procfs_system',
+                'cpu_stats_procfs_system',
                 'cpu_utilization_mach_system',
                 'cpu_utilization_cgroup_container',
                 'cpu_utilization_cgroup_system',
