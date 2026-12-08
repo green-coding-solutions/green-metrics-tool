@@ -67,13 +67,14 @@ static void output_stats() {
     procfs_time_t main_cpu_reading_after;
     struct timeval now;
 
-    get_time(&now);
-
     read_cpu_proc(&main_cpu_reading_before); // will set main_cpu_reading_before
 
     usleep(msleep_time*1000);
 
     read_cpu_proc(&main_cpu_reading_after); // will set main_cpu_reading_after
+
+    // The timestamp marks the end of the interval the deltas describe, as phase_stats expects
+    get_time(&now);
 
     // main output to Stdout
     // Every captured /proc/stat field is reported as its own line with the delta in ticks over the interval.

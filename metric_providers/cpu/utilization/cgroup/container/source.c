@@ -85,9 +85,6 @@ static void output_stats(container_t* containers, int length) {
     struct timeval now;
     int i;
 
-    // Get Energy Readings, set timestamp mark
-    get_time(&now);
-
     for(i=0; i<length; i++) {
         //printf("Looking at %s ", containers[i].path);
         cpu_readings_before[i]=read_cpu_cgroup(containers[i].path, 1, containers[i].name);
@@ -100,6 +97,9 @@ static void output_stats(container_t* containers, int length) {
         cpu_readings_after[i]=read_cpu_cgroup(containers[i].path, 1, containers[i].name);
     }
     main_cpu_reading_after = read_cpu_proc("/proc/stat", 0);
+
+    // The timestamp marks the end of the interval the deltas describe, as phase_stats expects
+    get_time(&now);
 
     // Display Energy Readings
     // This is in a seperate loop, so that all energy readings are done beforehand as close together as possible
