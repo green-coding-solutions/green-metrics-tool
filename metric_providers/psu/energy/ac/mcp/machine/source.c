@@ -55,8 +55,6 @@ static unsigned int msleep_time=1000;
 
 enum mcp_states { init, wait_ack, get_len, get_data, validate_checksum };
 
-enum mcp_states mcp_state = wait_ack;
-
 #define MCP_POWER_RANGE_SHIFT (19u - MCP_DEFAULT_POWER_RANGE)
 
 static uint32_t parse_le32(const unsigned char *buf)
@@ -109,9 +107,10 @@ int init_serial(const char *port, int baud)
     tty.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
     tty.c_oflag &= ~OPOST;
 
-    /* fetch bytes as they become available */
-    tty.c_cc[VMIN] = 1;
-    tty.c_cc[VTIME] = 1;
+    /* fetch bytes as they become available, but wait at most 1 s for each byte. With VMIN > 0 read() would block
+       forever if the device stops answering. With VMIN = 0 it returns 0 after VTIME tenths of a second instead */
+    tty.c_cc[VMIN] = 0;
+    tty.c_cc[VTIME] = 10;
 
     if (tcsetattr(fd, TCSANOW, &tty) != 0) {
         return -1;
@@ -130,6 +129,9 @@ int mcp_cmd(unsigned char *cmd, unsigned int cmd_length, unsigned char *reply, i
     uint8_t checksum = 0;
     uint8_t datap = 0;
     uint8_t expected_len = 0;
+    // Local, so every command starts parsing fresh. A global state would keep e.g. get_data after a timeout and
+    // then misinterpret the reply of the next command
+    enum mcp_states mcp_state = wait_ack;
 
     // the cmd has a length. Now we create a command_packet with an initializer (0xa5 + length + cmd + checksum), which
     // makes it in the end cmd_length + 3
@@ -163,7 +165,12 @@ int mcp_cmd(unsigned char *cmd, unsigned int cmd_length, unsigned char *reply, i
     }
     while (1) {
         rdlen = read(fd, buf, 1);
-        if (rdlen == 0) {
+        if (rdlen == 0) { // VTIME elapsed without a byte
+            fprintf(stderr, "Error: No reply from MCP device within 1 s\n");
+            return -1;
+        } else if (rdlen < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "Error: Reading from MCP device failed: %s\n", strerror(errno));
             return -1;
         }
         switch (mcp_state) {
@@ -538,7 +545,8 @@ int main(int argc, char **argv) {
             }
             if(result != 0) {
                 fprintf(stderr, "Error. Result was not 0 but %d\n", result);
-                break;
+                close(fd);
+                return 1;
             }
             get_time(&now);
 
