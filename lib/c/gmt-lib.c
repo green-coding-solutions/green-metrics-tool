@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <errno.h>
 #include <unistd.h>
 #include <limits.h>
@@ -62,27 +63,31 @@ int check_path(const char* path) {
 }
 
 unsigned int parse_int(char *argument) {
-    unsigned int number = 0;
+    unsigned long number = 0;
     char *endptr;
+    const char *first_char = argument;
+
+    while (isspace((unsigned char)*first_char)) first_char++;
+    if (*first_char == '-') { // strtoul silently wraps negative numbers around, e.g. -1 becomes UINT_MAX
+        fprintf(stderr, "Error: Could not parse argument '%s' - Number must not be negative\n", argument);
+        exit(1);
+    }
 
     errno = 0;  // Reset errno before the call
     number = strtoul(argument, &endptr, 10);
 
-    if (errno == ERANGE && (number == UINT_MAX || number == 0)) {
-        fprintf(stderr, "Error: Could not parse -i argument - Number out of range\n");
-        exit(1);
-    } else if (errno != 0 && number == 0) {
-        fprintf(stderr, "Error: Could not parse -i argument - Invalid number\n");
-        exit(1);
-    } else if (endptr == argument) {
-        fprintf(stderr, "Error: Could not parse -i argument - No digits were found\n");
+    if (endptr == argument) {
+        fprintf(stderr, "Error: Could not parse argument '%s' - No digits were found\n", argument);
         exit(1);
     } else if (*endptr != '\0') {
-        fprintf(stderr, "Error: Could not parse -i argument - Invalid characters after number\n");
+        fprintf(stderr, "Error: Could not parse argument '%s' - Invalid characters after number\n", argument);
+        exit(1);
+    } else if (errno == ERANGE || number > UINT_MAX) { // unsigned long is 64 bit on most platforms, so check the unsigned int range too
+        fprintf(stderr, "Error: Could not parse argument '%s' - Number out of range\n", argument);
         exit(1);
     }
 
-    return number;
+    return (unsigned int) number;
 }
 
 double parse_double(char *argument) {

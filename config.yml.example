@@ -240,7 +240,7 @@ measurement:
 #        sampling_rate: 99
 #      cpu_frequency_perf_msr_component: # Core frequency via perf msr PMU (APERF/MPERF)
 #        sampling_rate: 99
-#        base_ghz: 2.4  # Set to the nominal (non-turbo) base clock of your x86 (Intel or AMD) CPU in GHz
+#        base_ghz: 2.4  # Nominal (non-turbo) base clock of your x86 (Intel or AMD) CPU in GHz. Optional if /sys/devices/system/cpu/cpu0/cpufreq/base_frequency exists (intel_pstate)
 #        uncore: true   # Optional (default false): also report uncore frequency via MSR_UNCORE_PERF_STATUS (instantaneous). Intel only, needs the msr kernel module
 #      cpu_time_cgroup_container:
 #        sampling_rate: 99

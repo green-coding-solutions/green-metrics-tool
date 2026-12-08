@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <linux/perf_event.h>
@@ -269,6 +270,26 @@ static void read_core_group(const struct core *c, uint64_t *aperf, uint64_t *mpe
     *mperf = rf.mperf;
 }
 
+// Every core needs two perf fds (aperf, mperf) and every uncore domain one msr fd. On machines with more than ~500 CPUs
+// this exceeds the default soft limit of 1024 open files. The binary runs setuid root, so it may also raise the hard limit
+static void ensure_fd_limit(void) {
+    struct rlimit rl;
+    rlim_t needed = (rlim_t)(2 * total_cores + total_domains + 32); // 32 for stdio and the files opened during detection
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        perror("getrlimit");
+        exit(1);
+    }
+    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= needed) return;
+
+    struct rlimit wanted = { needed, (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= needed) ? rl.rlim_max : needed };
+    if (setrlimit(RLIMIT_NOFILE, &wanted) != 0) {
+        fprintf(stderr, "Need %llu open files for %d CPUs, but the limit is %llu and could not be raised: %s\n",
+                (unsigned long long)needed, total_cores, (unsigned long long)rl.rlim_cur, strerror(errno));
+        exit(1);
+    }
+}
+
 /* ---------------- core ---------------- */
 
 static void detect_cores(void) {
@@ -501,6 +522,8 @@ int main(int argc, char **argv) {
     if (uncore_flag) {
         detect_uncore_domains();
     }
+
+    ensure_fd_limit();
 
     if (check_system_flag) {
         exit(check_system());

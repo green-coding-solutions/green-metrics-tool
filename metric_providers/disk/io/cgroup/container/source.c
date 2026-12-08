@@ -147,8 +147,8 @@ int main(int argc, char **argv) {
     static struct option long_options[] =
     {
         {"help", no_argument, NULL, 'h'},
-        {"interval", no_argument, NULL, 'i'},
-        {"containers", no_argument, NULL, 's'},
+        {"interval", required_argument, NULL, 'i'},
+        {"containers", required_argument, NULL, 's'},
         {"check", no_argument, NULL, 'c'},
         {NULL, 0, NULL, 0}
     };

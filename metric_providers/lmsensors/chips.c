@@ -360,20 +360,22 @@ void print_chip_temp(const sensors_chip_name *name, const sensors_feature *featu
     printf("\n");
 }
 
-int chip_temp_raw(const sensors_chip_name *name, const sensors_feature *feature) {
+// Returns false if the sensor reports a fault or cannot be read. -1 is no error marker, as it is a valid value
+bool chip_temp_raw(const sensors_chip_name *name, const sensors_feature *feature, int *value) {
     const sensors_subfeature *sf;
     double val;
 
     sf = sensors_get_subfeature(name, feature, SENSORS_SUBFEATURE_TEMP_FAULT);
     if (sf && get_value(name, sf)) {
-        return -1;
+        return false;
     } else {
         sf = sensors_get_subfeature(name, feature, SENSORS_SUBFEATURE_TEMP_INPUT);
         if (sf && get_input_value(name, sf, &val) == 0) {
             if (fahrenheit) val = deg_ctof(val);
-            return (int)lround(val * 100);  // centi degrees. Round before the cast to keep the decimals
+            *value = (int)lround(val * 100);  // centi degrees. Round before the cast to keep the decimals
+            return true;
         } else {
-            return -1;
+            return false;
         }
     }
 }
@@ -470,19 +472,22 @@ static void print_chip_fan(const sensors_chip_name *name, const sensors_feature 
     printf("\n");
 }
 
-int chip_fan_raw(const sensors_chip_name *name, const sensors_feature *feature) {
+// Returns false if the sensor reports a fault or cannot be read
+bool chip_fan_raw(const sensors_chip_name *name, const sensors_feature *feature, int *value) {
     const sensors_subfeature *sf;
     double val;
 
     sf = sensors_get_subfeature(name, feature, SENSORS_SUBFEATURE_FAN_FAULT);
     if (sf && get_value(name, sf)) {
-        return -1;
+        return false;
     } else {
         sf = sensors_get_subfeature(name, feature, SENSORS_SUBFEATURE_FAN_INPUT);
-        if (sf && get_input_value(name, sf, &val) == 0)
-            return (int)val;
-        else
-            return -1;
+        if (sf && get_input_value(name, sf, &val) == 0) {
+            *value = (int)val;
+            return true;
+        } else {
+            return false;
+        }
     }
 }
 

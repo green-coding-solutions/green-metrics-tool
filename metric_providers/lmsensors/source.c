@@ -357,12 +357,21 @@ int main(int argc, char *argv[]) {
                 chip_feature_str = g_string_prepend(chip_feature_str, "_");
                 chip_feature_str = g_string_prepend(chip_feature_str, sprintf_chip_name(tmp_chip_name));
 
+                int value;
                 switch (temp_feature->type) {
                     case SENSORS_FEATURE_TEMP:
-                        output_value(chip_temp_raw(tmp_chip_name, temp_feature), chip_feature_str->str);
+                        if (chip_temp_raw(tmp_chip_name, temp_feature, &value)) {
+                            output_value(value, chip_feature_str->str);
+                        } else {
+                            fprintf(stderr, "Could not read %s or sensor reports a fault\n", chip_feature_str->str);
+                        }
                         break;
                     case SENSORS_FEATURE_FAN:
-                        output_value(chip_fan_raw(tmp_chip_name, temp_feature), chip_feature_str->str);
+                        if (chip_fan_raw(tmp_chip_name, temp_feature, &value)) {
+                            output_value(value, chip_feature_str->str);
+                        } else {
+                            fprintf(stderr, "Could not read %s or sensor reports a fault\n", chip_feature_str->str);
+                        }
                         break;
                     default:
                         fprintf(stderr, "We currently only support SENSORS_FEATURE_TEMP & SENSORS_FEATURE_FAN!\n");

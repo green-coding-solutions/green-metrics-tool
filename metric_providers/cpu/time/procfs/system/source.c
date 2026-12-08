@@ -20,6 +20,10 @@ static unsigned int msleep_time=1000;
 static long int read_cpu_proc() {
     long int user_time, nice_time, system_time, idle_time, iowait_time, irq_time, softirq_time, steal_time;
     FILE* fd = fopen("/proc/stat", "r");
+    if (fd == NULL) {
+        fprintf(stderr, "Error - Could not open /proc/stat for reading. Errno: %d\n", errno);
+        exit(1);
+    }
 
     int match_result = fscanf(fd, "cpu %ld %ld %ld %ld %ld %ld %ld %ld", &user_time, &nice_time, &system_time, &idle_time, &iowait_time, &irq_time, &softirq_time, &steal_time);
     if (match_result != 8) {
