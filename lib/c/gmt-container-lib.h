@@ -6,12 +6,10 @@
 #include <string.h>
 #include <stdbool.h>
 
-#define DOCKER_CONTAINER_ID_BUFFER 65 // Docker container ID size is 64 + 1 byte for NUL termination
-
 typedef struct container_t {
     char *path;
     char *name;
-    char id[DOCKER_CONTAINER_ID_BUFFER];
+    char *id; // points into the -s string, which lives for the whole runtime. Not copied, so cgroup names have no length limit
     unsigned int pid; // will be empty in many usages as only network currently needs it
 } container_t;
 

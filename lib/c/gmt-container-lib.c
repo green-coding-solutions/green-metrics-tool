@@ -43,6 +43,11 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
 
     for (; id != NULL; id = strtok(NULL, ",")) {
         //printf("Token: %s\n", id);
+        // detect_cgroup_path() builds paths of up to ~120 chars + id + controller into PATH_MAX. Longer ids would be truncated silently
+        if (strlen(id) > PATH_MAX - 256) {
+            fprintf(stderr, "Container ID or cgroup name is too long (%zu characters)\n", strlen(id));
+            exit(1);
+        }
         if (!is_safe_container_id(id)) {
             fprintf(stderr, "Invalid container ID or cgroup name. Must be a relative path without '..' segments and without the characters ?#%%\\\n");
             exit(1);
@@ -55,8 +60,7 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
             exit(1);
         }
         *containers = resized;
-        strncpy((*containers)[length-1].id, id, DOCKER_CONTAINER_ID_BUFFER - 1);
-        (*containers)[length-1].id[DOCKER_CONTAINER_ID_BUFFER - 1] = '\0';
+        (*containers)[length-1].id = id; // the exact string that passed is_safe_container_id(). Truncating it could create a '..' segment
 
         (*containers)[length-1].name = get_container_name(id);
         (*containers)[length-1].path = detect_cgroup_path(cgroup_controller, user_id, (*containers)[length-1]);
