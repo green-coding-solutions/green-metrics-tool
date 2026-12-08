@@ -14,7 +14,11 @@ while getopts "i:c" o; do
     esac
 done
 
-i=$(bc <<< "scale=3; $i / 1000")
+if ! [[ "$i" =~ ^[0-9]+$ ]] || [[ "$i" -eq 0 ]]; then
+    echo "Interval -i must be a positive integer in milliseconds. Got '$i'">&2
+    exit 1
+fi
+interval_s="$((i / 1000)).$(printf '%03d' $((i % 1000)))"
 
 if $check_system; then
     first_line=$(sudo /usr/sbin/ipmi-dcmi --get-system-power-statistics | sed -n 1p)
@@ -33,7 +37,24 @@ if $check_system; then
 fi
 
 
+# We deliberately sleep the full interval after the query: providers must be quick enough that their own runtime is
+# negligible compared to the interval. If ipmi-dcmi is slow on a machine the effective interval grows and the
+# sampling rate check of the base provider fails, which is wanted, as it surfaces a general problem with the setup.
+# Should a deadline based schedule ever be needed, this compensates the query time:
+#
+#   next_ns=$(date +%s%N)
+#   while true; do
+#       ... query and echo ...
+#       next_ns=$((next_ns + interval_ns))
+#       remaining_ns=$((next_ns - $(date +%s%N)))
+#       if [[ $remaining_ns -gt 0 ]]; then
+#           sleep "$((remaining_ns / 1000000000)).$(printf '%09d' $((remaining_ns % 1000000000)))"
+#       else
+#           next_ns=$(date +%s%N) # query took longer than the interval. Restart instead of catching up with bursts
+#       fi
+#   done
 while true; do
-    echo -en $(date +"%s%6N") $(sudo /usr/sbin/ipmi-dcmi --get-system-power-statistics | head -1 |  awk '{print $4}')"\n"
-    sleep $i
+    current_power_watts=$(sudo /usr/sbin/ipmi-dcmi --get-system-power-statistics | head -1 | awk '{print $4}')
+    echo "$(date +%s%6N) ${current_power_watts}" # timestamp after the query, when the value was received
+    sleep "${interval_s}"
 done
