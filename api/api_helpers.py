@@ -566,11 +566,9 @@ def get_phase_stats(user, ids):
             SELECT
                 a.phase, a.metric, a.detail_name, a.value, a.type, a.max_value, a.min_value,
                 a.sampling_rate_avg, a.sampling_rate_max, a.sampling_rate_95p, a.unit, a.hidden,
-                b.uri, c.id, b.filename, b.commit_hash, b.branch,
-                b.id, b.usage_scenario_variables
+                a.run_id
             FROM phase_stats as a
             LEFT JOIN runs as b on b.id = a.run_id
-            LEFT JOIN machines as c on c.id = b.machine_id
 
             WHERE
                 (TRUE = %s OR b.user_id = ANY(%s::int[]) OR b.public = TRUE)
@@ -687,6 +685,11 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         phase_stats_object['comparison_details'] = transform_dict_to_list_two_level(comparison_details) # list, becase better parseable in echarts and lower overhead in JSON
         phase_stats_object['comparison_identifiers'] = list(comparison_details.keys())
 
+        # The comparison key of every run is determined only once, in get_comparison_details(). It must not be derived
+        # again from the run columns here, as a second derivation can disagree with it and then fails the lookup into
+        # comparison_details (e.g. a NULL commit_hash is the key 'None' there, but would be None here)
+        key_per_run = {run_id: key for key, runs in comparison_details.items() for run_id in runs}
+
     seen_phase_stats = set()
     seen_keys = OrderedDict() # used as ordered set
 
@@ -700,8 +703,7 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         [
             phase, metric_name, detail_name, value, metric_type, max_value, min_value,
             sampling_rate_avg, sampling_rate_max, sampling_rate_95p, unit, hidden,
-            repo, machine_id, filename, commit_hash, branch,
-            run_id, usage_scenario_variables
+            run_id
         ] = phase_stat
 
         run_id = str(run_id)
@@ -714,20 +716,12 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
 
         phase = phase.split('_', maxsplit=1)[-1] # remove the 001_ prepended stuff again, which is only for ordering. [-1] keeps the name intact if no prefix is present
 
-        if case == 'Repository':
-            key = repo # Case D : RequirementsEngineering Case
-        elif case == 'Branch':
-            key = branch # Case C_3 : SoftwareDeveloper Case
-        elif case == 'Usage Scenario':
-            key = filename # Case C_2 : SoftwareDeveloper Case
-        elif case == 'Machine':
-            key = str(machine_id) # Case C_1 : DataCenter Case
-        elif case in ('Commit', 'Repeated Run on same Commit Hash'):
-            key = commit_hash # Repeated Run
-        elif case == 'Usage Scenario Variables':
-            key = str(usage_scenario_variables) # Case E: Quick Development Case
+        if comparison_details:
+            if run_id not in key_per_run: # get_comparison_details() and get_phase_stats() must select the same runs
+                raise RuntimeError(f"Run {run_id} has phase stats but is missing in the comparison details")
+            key = key_per_run[run_id]
         else:
-            key = run_id # Single view (no comparison case) or DUO mode comparison (only ID)
+            key = run_id # Single view: every run is its own key
 
         seen_keys[key] = None
 

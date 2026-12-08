@@ -48,7 +48,7 @@ def _repeated_run_key_stats(values):
     comparison_details = OrderedDict({'abc': OrderedDict((run_id, {'run_id': run_id, 'index': i}) for i, run_id in enumerate(run_ids))})
     phase_stats = [
         ['005_[RUNTIME]', 'cpu_energy_rapl_msr_component', 'Package_0', value, 'TOTAL', value, value, 100, 100, 100, 'uJ', False,
-         'https://example.com/repo', 1, 'usage_scenario.yml', 'abc', 'main', run_id, {}]
+         run_id]
         for run_id, value in zip(run_ids, values) if value is not None
     ]
     phase_stats_object = api_helpers.get_phase_stats_object(phase_stats, 'Repeated Run on same Commit Hash', comparison_details)
@@ -92,8 +92,7 @@ def _phase_stat_row(run_id, phase, value):
     return [
         phase, 'psu_energy_ac_mcp_machine', '[MACHINE]', value, 'TOTAL', value, value,
         None, None, None, 'uJ', False,
-        'test-uri', 1, 'test-filename', 'test-commit', 'test-branch',
-        run_id, {}
+        run_id
     ]
 
 def test_get_phase_stats_object_rejects_duplicate_phase_stats():
@@ -116,6 +115,34 @@ def test_get_phase_stats_object_same_metric_in_different_phases_and_runs():
 
     assert phase_stats_object['data']['[BASELINE]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']['test-commit']['values'] == [10, 30]
     assert phase_stats_object['data']['[INSTALLATION]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']['test-commit']['values'] == [20, None]
+
+def test_get_phase_stats_object_takes_comparison_key_from_comparison_details():
+    # The comparison key of a run used to be derived a second time from the run columns. For a run without commit hash
+    # it was None there, but 'None' in comparison_details, which crashed with a KeyError
+    run_1 = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'
+    run_2 = 'f6167993-260e-41db-ab72-d9c3832f211d'
+    run_3 = 'f4ed967e-7c27-4055-815f-ea437fc11d25'
+    phase_stats = [_phase_stat_row(run_1, '000_[BASELINE]', 10), _phase_stat_row(run_2, '000_[BASELINE]', 20), _phase_stat_row(run_3, '000_[BASELINE]', 30)]
+    comparison_details = OrderedDict({
+        'abc': OrderedDict({run_1: {'index': 0}, run_3: {'index': 1}}),
+        'None': OrderedDict({run_2: {'index': 0}}),
+    })
+
+    phase_stats_object = api_helpers.get_phase_stats_object(phase_stats, 'Repeated Run on same Commit Hash', comparison_details)
+
+    assert phase_stats_object['comparison_identifiers'] == ['abc', 'None']
+    key_data = phase_stats_object['data']['[BASELINE]']['data']['psu_energy_ac_mcp_machine']['data']['[MACHINE]']['data']
+    assert key_data['abc']['values'] == [10, 30]
+    assert key_data['None']['values'] == [20]
+
+def test_get_phase_stats_object_rejects_run_missing_in_comparison_details():
+    run_1 = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'
+    run_2 = 'f6167993-260e-41db-ab72-d9c3832f211d'
+    phase_stats = [_phase_stat_row(run_1, '000_[BASELINE]', 10), _phase_stat_row(run_2, '000_[BASELINE]', 20)]
+    comparison_details = {'test-commit': {run_1: {'index': 0}}}
+
+    with pytest.raises(RuntimeError, match=f"Run {run_2} has phase stats but is missing in the comparison details"):
+        api_helpers.get_phase_stats_object(phase_stats, 'Repeated Run on same Commit Hash', comparison_details)
 
 def test_get_phase_stats_object_without_comparison_identifiers():
     run_1 = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'
