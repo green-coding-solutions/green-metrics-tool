@@ -1,5 +1,6 @@
 import os
 import re
+import uuid
 import orjson
 from typing import Annotated
 from xml.sax.saxutils import escape as xml_escape
@@ -608,19 +609,25 @@ async def get_phase_stats_single(run_id: str, user: User = Depends(authenticate)
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
-    if artifact := get_artifact(ArtifactType.STATS, f"{user._id}_{str(run_id)}"):
+    # uuid.UUID() also accepts uppercase, missing / misplaced hyphens, braces and an 'urn:uuid:' prefix. Postgres only
+    # accepts some of these. Normalizing makes them all work and caches one run only once and not once per spelling
+    run_id = str(uuid.UUID(run_id))
+
+    if artifact := get_artifact(ArtifactType.STATS, f"{user._id}_{run_id}"):
         return CustomORJSONResponse({'success': True, 'data': orjson.loads(artifact)}) # pylint: disable=no-member
 
     if not (phase_stats := get_phase_stats(user, [run_id])):
         return Response(status_code=204) # No-Content
 
     try:
-        phase_stats_object = get_phase_stats_object(phase_stats, None, None, [run_id])
+        # no comparison_identifiers are passed, so they are taken from the keys that actually occur in the data.
+        # A caller-supplied identifier that does not match these keys would make the frontend find no data at all
+        phase_stats_object = get_phase_stats_object(phase_stats)
         phase_stats_object = add_phase_stats_statistics(phase_stats_object)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    store_artifact(ArtifactType.STATS, f"{user._id}_{str(run_id)}", orjson.dumps(phase_stats_object)) # pylint: disable=no-member
+    store_artifact(ArtifactType.STATS, f"{user._id}_{run_id}", orjson.dumps(phase_stats_object)) # pylint: disable=no-member
 
     return ORJSONResponseObjKeep({'success': True, 'data': phase_stats_object})
 
