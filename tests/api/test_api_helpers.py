@@ -100,7 +100,17 @@ def test_get_phase_stats_object_rejects_duplicate_phase_stats():
     phase_stats = [_phase_stat_row(run_id, '000_[BASELINE]', 10), _phase_stat_row(run_id, '000_[BASELINE]', 20)]
 
     with pytest.raises(ValueError, match='duplicate phase stats'):
-        api_helpers.get_phase_stats_object(phase_stats, None, None, [run_id])
+        api_helpers.get_phase_stats_object(phase_stats)
+
+@pytest.mark.parametrize('case, comparison_details', [
+    ('Repeated Run on same Commit Hash', None), # would label per-run data as grouped
+    (None, {'test-commit': {'a416057b-235f-41d8-9fb8-9bcc70a308e7': {'index': 0}}}), # unlabeled comparison
+])
+def test_get_phase_stats_object_requires_case_and_comparison_details_together(case, comparison_details):
+    phase_stats = [_phase_stat_row('a416057b-235f-41d8-9fb8-9bcc70a308e7', '000_[BASELINE]', 10)]
+
+    with pytest.raises(RuntimeError, match='case and comparison_details must be given together or not at all'):
+        api_helpers.get_phase_stats_object(phase_stats, case, comparison_details)
 
 def test_get_phase_stats_object_same_metric_in_different_phases_and_runs():
     run_1 = 'a416057b-235f-41d8-9fb8-9bcc70a308e7'

@@ -672,12 +672,18 @@ def get_phase_stats(user, ids):
                                     values: list // the actual values
             ...
 '''
-def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comparison_identifiers=None):
+def get_phase_stats_object(phase_stats, case=None, comparison_details=None):
+
+    # Runs are only grouped into comparison keys through comparison_details. A case without them would label per-run
+    # data as grouped, and comparison_details without a case would be an unlabeled comparison.
+    # RuntimeError and not ValueError, as this is a programming error and the routes turn ValueError into a 422
+    if bool(case) != bool(comparison_details):
+        raise RuntimeError(f"case and comparison_details must be given together or not at all. Got case {case!r} and {'no ' if not comparison_details else ''}comparison_details")
 
     phase_stats_object = {
         'comparison_case': case,
-        'comparison_details': comparison_details,
-        'comparison_identifiers': comparison_identifiers,
+        'comparison_details': None,
+        'comparison_identifiers': None,
         'data': OrderedDict()
     }
 
@@ -804,8 +810,8 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
 
     phase_stats_object['data'] = OrderedDict((phase, phase_stats_object['data'][phase]) for phase in phase_order)
 
-    # Without comparison_details and comparison_identifiers the identifiers would stay None and
-    # add_phase_stats_statistics() would fail on len(None). So we use the keys that actually occur in the data
+    # Without comparison_details the identifiers are the keys that actually occur in the data. They must never be
+    # supplied by the caller, as a caller-supplied identifier that matches no key makes the frontend find no data at all
     if phase_stats_object['comparison_identifiers'] is None:
         phase_stats_object['comparison_identifiers'] = list(seen_keys)
 
