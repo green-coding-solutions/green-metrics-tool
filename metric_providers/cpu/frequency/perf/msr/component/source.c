@@ -27,40 +27,29 @@
  *   frequency [Hz] = base_ghz * 1e9 * delta(aperf) / delta(mperf)
  *
  * Uncore (-u):
- *   Uncore clockticks per uncore domain (package or die) from an uncore PMU.
- *   frequency [Hz] = delta(clockticks) / delta(time_running) [ns] * 1e9
- *   Using time_running from the kernel also takes care of counter multiplexing.
- *
- *   The uncore PMU that exposes clockticks differs between Intel generations. We try a list
- *   of known PMU / event combinations. PMU and event can also be passed with -p and -e.
+ *   Per uncore domain (package, or die on multi die packages) the current uncore ratio from
+ *   MSR_UNCORE_PERF_STATUS (0x621) via /dev/cpu/<cpu>/msr, read on the first CPU of the domain.
+ *   frequency [Hz] = ratio * 100 MHz
+ *   This is an instantaneous snapshot and Intel only (Haswell and newer). It shows the uncore clock while the
+ *   uncore is awake: reading the MSR runs on a CPU of the package and thus wakes it, so time the uncore spends
+ *   clock gated in package C-states is not visible.
+ *   Uncore PMU clockticks are not used: e.g. on Coffee Lake client the fixed counter behind
+ *   uncore_cbox_0/clockticks does not count uncore clock cycles (it falls under full core load).
  */
 
 #define SYSFS_PMU_DIR "/sys/bus/event_source/devices"
 #define MAX_CPUS 1024
-#define MAX_DOMAINS 64
+#define MAX_DOMAINS 256
 #define MAX_EVENT_STR 256
 #define MAX_LABEL 64
 
-// Plausibility range for the uncore -c check, to detect PMU events that do not count uncore clocks
-#define MIN_PLAUSIBLE_HZ 100000000.0   // 100 MHz
-#define MAX_PLAUSIBLE_HZ 10000000000.0 // 10 GHz
+#define MSR_UNCORE_PERF_STATUS 0x621
+#define UNCORE_RATIO_MASK 0x7F
+#define UNCORE_RATIO_HZ 100000000ULL
 
 struct pmu_event {
     int type;
     uint64_t config;
-};
-
-struct uncore_candidate {
-    const char *pmu;
-    const char *event_name; // name in <pmu>/events/ (preferred)
-    const char *raw_event;  // used if event_name is NULL
-};
-
-static const struct uncore_candidate uncore_candidates[] = {
-    {"uncore_clock", "clockticks", NULL}, // client: Ice Lake and newer
-    {"uncore_cbox_0", "clockticks", NULL}, // client: Sandy Bridge .. Comet Lake (fixed UNC_CLOCK counter)
-    {"uncore_ubox", NULL, "event=0xff"},   // server: fixed UCLK counter (Haswell-EP and newer)
-    {"uncore_cha_0", "clockticks", NULL},  // server: CHA clockticks, if the kernel exposes the alias
 };
 
 struct core {
@@ -71,13 +60,17 @@ struct core {
     uint64_t last_mperf;
 };
 
+/*
+ * One entry per discovered (package, die) pair, densely stored. The raw sysfs IDs are only kept for the labels and
+ * must never be used as array indices: depending on the kernel (e.g. Linux 6.12 derives die_id from the APIC ID
+ * without removing the package bits) die_id is not package local.
+ */
 struct uncore_domain {
-    int cpu;
     int package_id;
+    int die_id;
+    int cpu; // first cpu found in that domain, used to read the MSR
     int fd;
     char label[MAX_LABEL];
-    uint64_t last_value;
-    uint64_t last_running;
 };
 
 // PERF_FORMAT_GROUP layout without other read_format flags. Order is leader, then siblings in creation order
@@ -85,12 +78,6 @@ struct core_group_read_format {
     uint64_t nr;
     uint64_t aperf;
     uint64_t mperf;
-};
-
-struct uncore_read_format {
-    uint64_t value;
-    uint64_t time_enabled;
-    uint64_t time_running;
 };
 
 static unsigned int msleep_time = 1000;
@@ -101,9 +88,6 @@ static struct pmu_event aperf_event, mperf_event;
 static struct core cores[MAX_CPUS];
 static int total_cores = 0;
 
-static char uncore_pmu_name[NAME_MAX] = {0};
-static char uncore_event_str[MAX_EVENT_STR] = {0};
-static struct pmu_event uncore_event;
 static struct uncore_domain domains[MAX_DOMAINS];
 static int total_domains = 0;
 
@@ -339,103 +323,45 @@ static double sample_core(struct core *c) {
 
 /* ---------------- uncore ---------------- */
 
-// fills uncore_pmu_name, uncore_event_str, uncore_event
-static void resolve_uncore_event(void) {
-    char path[PATH_MAX];
-
-    if (uncore_pmu_name[0] == '\0') { // auto discovery
-        size_t n = sizeof(uncore_candidates) / sizeof(uncore_candidates[0]);
-        for (size_t i = 0; i < n; i++) {
-            if (!pmu_exists(uncore_candidates[i].pmu)) continue;
-
-            if (uncore_candidates[i].event_name) {
-                snprintf(path, PATH_MAX, SYSFS_PMU_DIR "/%s/events/%s", uncore_candidates[i].pmu, uncore_candidates[i].event_name);
-                if (read_line(path, uncore_event_str, sizeof(uncore_event_str)) != 0) continue;
-            } else {
-                snprintf(uncore_event_str, sizeof(uncore_event_str), "%s", uncore_candidates[i].raw_event);
-            }
-            snprintf(uncore_pmu_name, sizeof(uncore_pmu_name), "%s", uncore_candidates[i].pmu);
-            break;
-        }
-        if (uncore_pmu_name[0] == '\0') {
-            fprintf(stderr, "No supported uncore PMU with a clockticks event found in " SYSFS_PMU_DIR ". "
-                            "Uncore reporting only supports Intel CPUs on bare metal. "
-                            "You can specify the PMU and event manually with -p and -e.\n");
-            exit(1);
-        }
-    } else {
-        if (!pmu_exists(uncore_pmu_name)) {
-            fprintf(stderr, "PMU %s does not exist in " SYSFS_PMU_DIR "\n", uncore_pmu_name);
-            exit(1);
-        }
-        if (uncore_event_str[0] == '\0') {
-            snprintf(path, PATH_MAX, SYSFS_PMU_DIR "/%s/events/clockticks", uncore_pmu_name);
-            if (read_line(path, uncore_event_str, sizeof(uncore_event_str)) != 0) {
-                fprintf(stderr, "PMU %s has no 'clockticks' event. Please specify one with -e\n", uncore_pmu_name);
-                exit(1);
-            }
-        }
+static void add_uncore_domain(int package_id, int die_id, int cpu) {
+    for (int d = 0; d < total_domains; d++) {
+        if (domains[d].package_id == package_id && domains[d].die_id == die_id) return;
     }
-
-    if (encode_event(uncore_pmu_name, uncore_event_str, &uncore_event) != 0) exit(1);
+    if (total_domains >= MAX_DOMAINS) {
+        fprintf(stderr, "More than %d uncore domains (package/die pairs) found. Not supported.\n", MAX_DOMAINS);
+        exit(1);
+    }
+    domains[total_domains].package_id = package_id;
+    domains[total_domains].die_id = die_id;
+    domains[total_domains].cpu = cpu;
+    domains[total_domains].fd = -1;
+    total_domains++;
 }
 
-// Raw sysfs IDs, only used for the label. die_id is not necessarily package local (e.g. Linux 6.12 derives it from
-// the APIC ID without removing the package bits), so it does not tell if a package has more than one die
-static int build_uncore_label(int cpu, char *label, size_t len) {
-    char path[PATH_MAX];
-    int package = -1, die = -1;
-
-    snprintf(path, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
-    read_int_file(path, &package);
-    snprintf(path, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/die_id", cpu);
-    read_int_file(path, &die);
-
-    snprintf(label, len, "Uncore_Package_%d_Die_%d", package, die < 0 ? 0 : die);
-    return package;
-}
-
-// the uncore PMU's cpumask has one CPU per uncore domain (package or die), e.g. "0,56" or "0-1"
 static void detect_uncore_domains(void) {
     char path[PATH_MAX];
-    char mask[1024];
 
-    snprintf(path, PATH_MAX, SYSFS_PMU_DIR "/%s/cpumask", uncore_pmu_name);
-    if (read_line(path, mask, sizeof(mask)) != 0) {
-        // PMUs without cpumask are not uncore PMUs
-        fprintf(stderr, "Could not read %s\n", path);
-        exit(1);
-    }
+    for (int i = 0; i < total_cores; i++) {
+        int package, die = 0;
 
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(mask, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
-        int lo, hi;
-        if (sscanf(tok, "%d-%d", &lo, &hi) != 2) {
-            if (sscanf(tok, "%d", &lo) != 1) {
-                fprintf(stderr, "Could not parse cpumask '%s'\n", tok);
-                exit(1);
-            }
-            hi = lo;
+        snprintf(path, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cores[i].cpu);
+        if (read_int_file(path, &package) != 0) {
+            fprintf(stderr, "Could not read package id from %s\n", path);
+            exit(1);
         }
-        for (int cpu = lo; cpu <= hi; cpu++) {
-            if (total_domains >= MAX_DOMAINS) {
-                fprintf(stderr, "More than %d uncore domains found\n", MAX_DOMAINS);
-                exit(1);
-            }
-            domains[total_domains].cpu = cpu;
-            domains[total_domains].fd = -1;
-            domains[total_domains].package_id = build_uncore_label(cpu, domains[total_domains].label, MAX_LABEL);
-            total_domains++;
+
+        // die_id exists since Linux 5.3. Older kernels do not know dies, so treat the package as a single die
+        snprintf(path, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/die_id", cores[i].cpu);
+        if (access(path, F_OK) == 0 && read_int_file(path, &die) != 0) {
+            fprintf(stderr, "Could not read die id from %s\n", path);
+            exit(1);
         }
+
+        add_uncore_domain(package, die, cores[i].cpu);
     }
 
-    if (total_domains == 0) {
-        fprintf(stderr, "No CPUs found in %s\n", path);
-        exit(1);
-    }
-
-    // Shorten label to Uncore_Package_X if there is only one die per package. Decided by counting domains per
-    // package and not by die_id != 0, as raw die IDs need not start at 0 per package
+    // Only add the die to the label if any package has more than one. Decided by counting domains per package and
+    // not by die_id > 0, as raw die IDs need not start at 0 per package
     bool multi_die = false;
     for (int a = 0; a < total_domains && !multi_die; a++) {
         for (int b = a + 1; b < total_domains; b++) {
@@ -445,47 +371,44 @@ static void detect_uncore_domains(void) {
             }
         }
     }
-    if (!multi_die) {
-        for (int i = 0; i < total_domains; i++) {
-            char *p = strstr(domains[i].label, "_Die_");
-            if (p) *p = '\0';
+    for (int d = 0; d < total_domains; d++) {
+        if (multi_die) {
+            snprintf(domains[d].label, MAX_LABEL, "Uncore_Package_%d_Die_%d", domains[d].package_id, domains[d].die_id);
+        } else {
+            snprintf(domains[d].label, MAX_LABEL, "Uncore_Package_%d", domains[d].package_id);
         }
     }
 }
 
-static void read_uncore(struct uncore_domain *d, struct uncore_read_format *rf) {
-    if (read(d->fd, rf, sizeof(*rf)) != sizeof(*rf)) {
-        perror("perf uncore counter read");
+static void open_uncore(void) {
+    char path[PATH_MAX];
+
+    for (int i = 0; i < total_domains; i++) {
+        snprintf(path, PATH_MAX, "/dev/cpu/%d/msr", domains[i].cpu);
+        domains[i].fd = open(path, O_RDONLY);
+        if (domains[i].fd < 0) {
+            if (errno == ENOENT || errno == ENXIO) {
+                fprintf(stderr, "Could not open %s. Is the msr kernel module loaded? (sudo modprobe msr)\n", path);
+            } else if (errno == EIO) {
+                fprintf(stderr, "CPU %d has no MSR support (%s)\n", domains[i].cpu, path);
+            } else {
+                fprintf(stderr, "Could not open %s: %s\n", path, strerror(errno));
+                if (errno == EACCES || errno == EPERM) {
+                    fprintf(stderr, "Binary needs to run as root (setuid) for uncore reporting via /dev/cpu/*/msr\n");
+                }
+            }
+            exit(1);
+        }
+    }
+}
+
+static uint64_t sample_uncore(const struct uncore_domain *d) {
+    uint64_t v;
+    if (pread(d->fd, &v, sizeof(v), MSR_UNCORE_PERF_STATUS) != sizeof(v)) {
+        fprintf(stderr, "Could not read MSR_UNCORE_PERF_STATUS (0x%x) on CPU %d: %s\n", MSR_UNCORE_PERF_STATUS, d->cpu, strerror(errno));
         exit(1);
     }
-}
-
-static void open_uncore(void) {
-    for (int i = 0; i < total_domains; i++) {
-        domains[i].fd = open_event(&uncore_event, domains[i].cpu,
-                                   PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING, -1,
-                                   uncore_pmu_name);
-        struct uncore_read_format rf;
-        read_uncore(&domains[i], &rf);
-        domains[i].last_value = rf.value;
-        domains[i].last_running = rf.time_running;
-    }
-}
-
-// computes the uncore frequency since the last call. Returns false if counter did not run in the interval
-static bool sample_uncore(struct uncore_domain *d, double *hz) {
-    struct uncore_read_format rf;
-    read_uncore(d, &rf);
-
-    uint64_t d_value = rf.value - d->last_value;
-    uint64_t d_running = rf.time_running - d->last_running;
-    d->last_value = rf.value;
-    d->last_running = rf.time_running;
-
-    if (d_running == 0) return false;
-
-    *hz = (double)d_value * 1e9 / (double)d_running;
-    return true;
+    return (v & UNCORE_RATIO_MASK) * UNCORE_RATIO_HZ;
 }
 
 /* ---------------- main ---------------- */
@@ -503,14 +426,8 @@ static int check_system(void) {
     }
 
     for (int i = 0; i < total_domains; i++) {
-        if (!sample_uncore(&domains[i], &hz)) {
-            fprintf(stderr, "Uncore counter on %s did not run (multiplexed away or not scheduled)\n", domains[i].label);
-            return 1;
-        }
-        if (hz < MIN_PLAUSIBLE_HZ || hz > MAX_PLAUSIBLE_HZ) {
-            fprintf(stderr, "Implausible uncore frequency %.0f Hz on %s from PMU %s event '%s'. "
-                            "The event probably does not count uncore clockticks on this CPU. Specify the correct one with -p / -e\n",
-                    hz, domains[i].label, uncore_pmu_name, uncore_event_str);
+        if (sample_uncore(&domains[i]) == 0) {
+            fprintf(stderr, "MSR_UNCORE_PERF_STATUS (0x%x) returned ratio 0 on %s. Uncore frequency via MSR is not supported on this CPU. Disable uncore reporting.\n", MSR_UNCORE_PERF_STATUS, domains[i].label);
             return 1;
         }
     }
@@ -534,11 +451,10 @@ static void measure_freq(void) {
         }
 
         for (int i = 0; i < total_domains; i++) {
-            double hz;
-            if (!sample_uncore(&domains[i], &hz)) continue; // no data for this interval
+            uint64_t hz = sample_uncore(&domains[i]);
 
             get_time(&now);
-            printf("%ld%06ld %.0f %s\n", now.tv_sec, now.tv_usec, hz, domains[i].label);
+            printf("%ld%06ld %llu %s\n", now.tv_sec, now.tv_usec, (unsigned long long)hz, domains[i].label);
         }
         fflush(stdout); // write the complete sample in one write() call
     }
@@ -548,17 +464,15 @@ int main(int argc, char **argv) {
     int c;
     bool check_system_flag = false;
 
-    while ((c = getopt(argc, argv, "hi:f:cup:e:")) != -1) {
+    while ((c = getopt(argc, argv, "hi:f:cu")) != -1) {
         switch (c) {
         case 'h':
-            printf("Usage: %s [-h] [-i milliseconds] [-f base_ghz] [-c] [-u [-p pmu] [-e event]]\n", argv[0]);
+            printf("Usage: %s [-h] [-i milliseconds] [-f base_ghz] [-c] [-u]\n", argv[0]);
             printf("\t-h      : displays this help\n");
             printf("\t-i      : specifies the milliseconds sleep time that will be slept between measurements\n");
             printf("\t-f      : nominal (non-turbo) base clock of the CPU in GHz (default: 2.4)\n");
             printf("\t-c      : check system and exit\n");
-            printf("\t-u      : additionally report the uncore frequency (Intel only)\n");
-            printf("\t-p      : uncore PMU name in " SYSFS_PMU_DIR " (default: auto-detect)\n");
-            printf("\t-e      : event terms for the uncore PMU, e.g. 'event=0xff' (default: the PMU's clockticks event)\n\n");
+            printf("\t-u      : additionally report the uncore frequency per package / die via MSR_UNCORE_PERF_STATUS (Intel only, needs the msr kernel module)\n\n");
             exit(0);
         case 'i':
             msleep_time = parse_int(optarg);
@@ -572,29 +486,10 @@ int main(int argc, char **argv) {
         case 'u':
             uncore_flag = true;
             break;
-        case 'p':
-            if (!is_safe_path_component(optarg)) {
-                fprintf(stderr, "Invalid PMU name for -p. Must be a single path component\n");
-                exit(1);
-            }
-            snprintf(uncore_pmu_name, sizeof(uncore_pmu_name), "%s", optarg);
-            break;
-        case 'e':
-            snprintf(uncore_event_str, sizeof(uncore_event_str), "%s", optarg);
-            break;
         default:
             fprintf(stderr, "Unknown option %c\n", c);
             exit(-1);
         }
-    }
-
-    if ((uncore_pmu_name[0] != '\0' || uncore_event_str[0] != '\0') && !uncore_flag) {
-        fprintf(stderr, "-p and -e require -u\n");
-        exit(1);
-    }
-    if (uncore_event_str[0] != '\0' && uncore_pmu_name[0] == '\0') {
-        fprintf(stderr, "-e requires -p\n");
-        exit(1);
     }
 
     static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
@@ -604,7 +499,6 @@ int main(int argc, char **argv) {
     resolve_core_events();
 
     if (uncore_flag) {
-        resolve_uncore_event();
         detect_uncore_domains();
     }
 

@@ -2,12 +2,13 @@ import os
 
 from metric_providers.base import BaseMetricProvider
 
-class CpuFrequencyMsrComponentProvider(BaseMetricProvider):
+class CpuFrequencyPerfMsrComponentProvider(BaseMetricProvider):
     def __init__(self, sampling_rate, folder, base_ghz=2.4, uncore=False, skip_check=False):
         self._base_ghz = base_ghz
         self._uncore = uncore
+
         super().__init__(
-            metric_name='cpu_frequency_msr_component',
+            metric_name='cpu_frequency_perf_msr_component',
             metrics={'time': int, 'value': int, 'detail_name': str},
             sampling_rate=sampling_rate,
             unit='Hz',
