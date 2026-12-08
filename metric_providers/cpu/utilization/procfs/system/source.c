@@ -61,13 +61,12 @@ static void read_cpu_proc(procfs_time_t* procfs_time_struct) {
 }
 
 
-static void output_stats() {
+// main_cpu_reading_before is the after reading of the previous interval, so no ticks are lost between intervals
+static void output_stats(procfs_time_t *main_cpu_reading_before_ptr) {
 
-    procfs_time_t main_cpu_reading_before;
+    procfs_time_t main_cpu_reading_before = *main_cpu_reading_before_ptr;
     procfs_time_t main_cpu_reading_after;
     struct timeval now;
-
-    read_cpu_proc(&main_cpu_reading_before); // will set main_cpu_reading_before
 
     usleep(msleep_time*1000);
 
@@ -87,6 +86,8 @@ static void output_stats() {
     printf("%ld%06ld %ld irq\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.irq_time, main_cpu_reading_before.irq_time));
     printf("%ld%06ld %ld softirq\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.softirq_time, main_cpu_reading_before.softirq_time));
     fflush(stdout); // write the complete sample in one write() call
+
+    *main_cpu_reading_before_ptr = main_cpu_reading_after;
 }
 
 int main(int argc, char **argv) {
@@ -137,8 +138,10 @@ int main(int argc, char **argv) {
 
     validate_min_sleep_time(msleep_time, min_msleep_time_ms);
 
+    procfs_time_t main_cpu_reading_previous;
+    read_cpu_proc(&main_cpu_reading_previous);
     while(1) {
-        output_stats();
+        output_stats(&main_cpu_reading_previous);
     }
 
     return 0;

@@ -502,6 +502,7 @@ static void rapl_msr(int measurement_mode) {
     int fd[total_packages];
     struct timeval now;
     // The energy status counters are 32 bit wide (bits 32-63 are reserved) and wrap around
+    // The after reading of one interval is the before reading of the next one, so no energy is lost between intervals
     uint32_t counter_before[total_packages];
     uint32_t counter_after;
     double energy_output = 0.0;
@@ -509,13 +510,10 @@ static void rapl_msr(int measurement_mode) {
 
     for(int i=0;i<total_packages;i++) {
         fd[i]=open_msr(package_cpu[i]);
+        counter_before[i]=(uint32_t)read_msr(fd[i],energy_status);
     }
 
     while(1) {
-        for(int j=0;j<total_packages;j++) {
-            counter_before[j]=(uint32_t)read_msr(fd[j],energy_status);
-        }
-
         usleep(msleep_time*1000);
 
         for(int k=0;k<total_packages;k++) {
@@ -525,6 +523,7 @@ static void rapl_msr(int measurement_mode) {
             // A double wrap within one interval is not possible: With the smallest unit in use (15.3 uJ) the counter needs
             // more than 60 s to wrap even at 1000 W.
             energy_output = (double)(uint32_t)(counter_after-counter_before[k])*energy_units[k];
+            counter_before[k] = counter_after;
 
             get_time(&now);
 
