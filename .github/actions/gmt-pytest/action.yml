@@ -55,11 +55,27 @@ runs:
           echo "GMT Pytest task was called with ${{ inputs.task }} instead" >> $GITHUB_STEP_SUMMARY
           exit 1
 
+    # The host python must have the same major.minor version as the gunicorn docker image, so the docker build
+    # can reuse the host pip cache. The install script only warns on a mismatch (see check_python_version_matches_docker),
+    # so the pipeline forces the matching version here
+    - id: docker_python_version
+      if: inputs.task == 'setup' || inputs.task == 'all'
+      shell: bash
+      working-directory: ${{ inputs.gmt-directory }}
+      run: |
+        version=$(sed -n 's/^FROM python:\([0-9]*\.[0-9]*\).*/\1/p' docker/Dockerfile-gunicorn | head -n 1)
+        if [[ -z $version ]]; then
+          echo 'Could not determine the python version from docker/Dockerfile-gunicorn' >&2
+          exit 1
+        fi
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+
     - name: setup_python
+      id: setup_python # referenced by the cache keys below, so a python version change invalidates them
       if: inputs.task == 'setup' || inputs.task == 'all'
       uses: actions/setup-python@v7
       with:
-        python-version: '3.14'
+        python-version: ${{ steps.docker_python_version.outputs.version }}
 
     - id: python_cache
       if: inputs.task == 'setup' || inputs.task == 'all'
@@ -67,6 +83,20 @@ runs:
       with:
         path: .venv
         key: pip-${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}-${{ hashFiles('requirements-dev.txt') }}-${{ hashFiles('docker/requirements.txt') }}-${{ hashFiles('metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt') }}
+
+    # Filled by the host pip install of the install script and read by the gunicorn docker build
+    # (see docker/Dockerfile-gunicorn). Cached separately from the .venv: on a .venv cache hit the host pip install
+    # downloads nothing, but the docker build still needs the packages.
+    # restore-keys: when requirements change, most packages are still in the previous cache.
+    # On Blacksmith runners actions/cache is transparently served by their cache.
+    - id: gmt_pip_cache
+      if: inputs.task == 'setup' || inputs.task == 'all'
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/pip
+        key: pip-cache-${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}-${{ hashFiles('docker/requirements.txt') }}-${{ hashFiles('metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt') }}
+        restore-keys: |
+          pip-cache-${{ steps.setup_python.outputs.python-version }}-
 
     - name: install script and packages
       if: inputs.task == 'setup' || inputs.task == 'all'
