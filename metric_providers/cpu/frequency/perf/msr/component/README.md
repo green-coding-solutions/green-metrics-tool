@@ -1,4 +1,4 @@
-# cpu_frequency_perf_component
+# cpu_frequency_perf_msr_component
 
 Reports CPU frequencies in Hz.
 
@@ -29,7 +29,7 @@ Reports CPU frequencies in Hz.
   `uncore_cbox_0/clockticks` does not count uncore clock cycles (it drops under full core load).
 
 ```yaml
-cpu_frequency_perf_component:
+cpu_frequency_perf_msr_component:
   sampling_rate: 99
   base_ghz: 2.4
   uncore: true
