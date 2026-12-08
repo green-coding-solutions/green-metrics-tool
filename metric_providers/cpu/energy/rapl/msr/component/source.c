@@ -316,6 +316,7 @@ static int detect_packages(void) {
 
 int dram_avail=0;
 int different_units=0;
+int fixed_psys_unit=0;
 double cpu_energy_units[MAX_PACKAGES],dram_energy_units[MAX_PACKAGES];
 unsigned int energy_status;
 double energy_units[MAX_PACKAGES];
@@ -330,18 +331,26 @@ static int check_availability(int cpu_model, int measurement_mode) {
                 different_units=0;
                 break;
 
+            // Server DRAM domain with fixed 15.3 uJ unit. Same as rapl_defaults_hsw_server in the Linux kernel
+            // (drivers/powercap/intel_rapl_msr.c) and has_fixed_rapl_unit in turbostat
             case CPU_HASWELL_EP:
             case CPU_BROADWELL_EP:
             case CPU_SKYLAKE_X:
-            // Same server DRAM domain with fixed 15.3 uJ unit as in the Linux kernel intel_rapl driver
             case CPU_ICELAKE_X:
             case CPU_ICELAKE_D:
+                dram_avail=1;
+                different_units=1;
+                break;
+
+            // Since Sapphire Rapids the server DRAM domain uses the unit from MSR_RAPL_POWER_UNIT again.
+            // Kernel: rapl_defaults_spr_server has no dram_domain_energy_unit. turbostat: spr_features (also used for
+            // Granite Rapids, which the kernel reads via TPMI instead of MSRs) has no has_fixed_rapl_unit
             case CPU_SAPPHIRERAPIDS_X:
             case CPU_EMERALDRAPIDS_X:
             case CPU_GRANITERAPIDS_X:
             case CPU_GRANITERAPIDS_D:
                 dram_avail=1;
-                different_units=1;
+                different_units=0;
                 break;
 
             case CPU_KNIGHTS_LANDING:
@@ -383,6 +392,20 @@ static int check_availability(int cpu_model, int measurement_mode) {
             case CPU_TIGER_LAKE:
                 dram_avail=0;        // guess, find documentation
                 different_units=0;   // guess, find documentation
+                break;
+        }
+    }
+
+    if(measurement_mode == MEASURE_PSYS) {
+        switch(cpu_model) {
+            // The PSYS domain of these servers counts in fixed 1 J steps and not in the unit from MSR_RAPL_POWER_UNIT.
+            // Kernel: rapl_defaults_spr_server .psys_domain_energy_unit = NANOJOULE_PER_JOULE.
+            // turbostat: spr_features .has_fixed_rapl_psys_unit (rapl_psys_energy_units = 1.0)
+            case CPU_SAPPHIRERAPIDS_X:
+            case CPU_EMERALDRAPIDS_X:
+            case CPU_GRANITERAPIDS_X:
+            case CPU_GRANITERAPIDS_D:
+                fixed_psys_unit=1;
                 break;
         }
     }
@@ -444,7 +467,11 @@ static int setup_measurement_units(int measurement_mode) {
         }
         else if(measurement_mode == MEASURE_PSYS) {
             energy_status = MSR_PLATFORM_ENERGY_STATUS;
-            energy_units[j] = cpu_energy_units[j]; // are identical according to March 2024 Intel Dev Manual to CPU
+            if (fixed_psys_unit) {
+                energy_units[j] = 1.0; // Joule
+            } else {
+                energy_units[j] = cpu_energy_units[j]; // are identical according to March 2024 Intel Dev Manual to CPU
+            }
         }
         else {
             fprintf(stderr,"Unknown measurement mode: %d\n",measurement_mode);
