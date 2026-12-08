@@ -472,6 +472,23 @@ def test_phase_stats_single_non_canonical_run_id(spelling):
     assert phase_stats_object['comparison_identifiers'] == [run_id]
     assert run_id in phase_stats_object['data']['[RUNTIME]']['data']['cpu_energy_rapl_msr_component']['data']['Package_0']['data']
 
+def test_phase_stats_single_called_directly_with_uuid_object():
+    # optimization_providers/base.py calls the route function directly with runner._run_id, which is a uuid.UUID
+    # object and not a string. uuid.UUID() only accepts strings
+    import asyncio # pylint: disable=import-outside-toplevel
+    import orjson # pylint: disable=import-outside-toplevel
+    from api.scenario_runner import get_phase_stats_single # pylint: disable=import-outside-toplevel
+    from lib.user import User # pylint: disable=import-outside-toplevel
+
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_cpu_energy(run_id)
+    build_and_store_phase_stats(run_id, sci={})
+
+    response = asyncio.run(get_phase_stats_single(run_id, User(1)))
+
+    phase_stats_object = orjson.loads(response.body)['data'] # pylint: disable=no-member
+    assert phase_stats_object['comparison_identifiers'] == [str(run_id)]
+
 def _insert_run_with_logs(logs):
     return DB().fetch_one(
         """
