@@ -430,8 +430,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
                     throttle_kind = 'Thermal' if metric == 'cpu_throttling_thermal_msr_component' else 'Power limit'
                     phase_warnings.add(f"{throttle_kind} throttling detected on {detail_name} during phase '{phase['name']}'. Measurements might be inaccurate.")
 
-            elif metric in ['network_io_cgroup_system',
-                            'network_io_cgroup_container',
+            elif metric in ['network_io_cgroup_container',
                             'network_io_procfs_system',
                             'disk_io_read_procfs_system',
                             'disk_io_write_procfs_system',
