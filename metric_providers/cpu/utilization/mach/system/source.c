@@ -56,6 +56,7 @@ void loop_utilization(unsigned int msleep_time) {
             fprintf(stderr, "Error: %s\n", mach_error_string(err));
         }
 
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000);
     }
 }
@@ -86,7 +87,8 @@ int main(int argc, char **argv) {
     int c;
     unsigned int msleep_time=1000;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     while ((c = getopt (argc, argv, "i:hc")) != -1) {
         switch (c) {

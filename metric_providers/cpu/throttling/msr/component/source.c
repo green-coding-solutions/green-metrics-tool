@@ -145,6 +145,7 @@ static void measure_throttling() {
             get_time(&now);
             printf("%ld%06ld %d %d Package_%d\n", now.tv_sec, now.tv_usec, thermal_throttling_status, power_limit_throttling_status, package_id[j]);
         }
+        fflush(stdout); // write the complete sample in one write() call
         usleep(msleep_time * 1000);
     }
 
@@ -174,7 +175,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
     detect_packages();
 
     if (check_system_flag) {

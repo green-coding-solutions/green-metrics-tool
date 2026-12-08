@@ -129,6 +129,7 @@ static void output_stats(container_t* containers, int length) {
 
         printf("%ld%06ld %ld %s\n", now.tv_sec, now.tv_usec, reading, containers[i].id);
     }
+    fflush(stdout); // write the complete sample in one write() call
 }
 
 int main(int argc, char **argv) {
@@ -139,7 +140,8 @@ int main(int argc, char **argv) {
     char *containers_string = NULL;  // Dynamic buffer to store optarg
     container_t *containers = NULL;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
     user_hz = sysconf(_SC_CLK_TCK);
     user_id = getuid();
     min_msleep_time_ms = get_min_sleep_time_ms(); // must run before we validate -i

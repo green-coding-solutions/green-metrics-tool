@@ -316,7 +316,8 @@ int main(int argc, char *argv[])
     if (pkg_excluded)
         domains |= DOMAIN_PKG; /* re-add as silent canary */
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     /*
      * Auto-detect active domains at startup (1 sample x 100ms each).
@@ -462,6 +463,8 @@ int main(int argc, char *argv[])
             if ((domains & DOMAIN_PSYS)  && psys_uj >= 0)
                 printf("%llu %lld psys\n",        (unsigned long long)now_us(), psys_uj);
         }
+
+        fflush(stdout); // write the complete sample in one write() call
 
         if (curr.valid) { prev = curr; first = 0; }
 

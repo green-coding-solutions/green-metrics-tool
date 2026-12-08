@@ -100,6 +100,7 @@ static void output_get_disk_procfs() {
         printf("%ld%06ld %llu %llu %s\n", now.tv_sec, now.tv_usec, sectors_read, sectors_written, device_name);
     }
 
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000); // after we have looked at all interfaces
 
     fclose(fd);
@@ -111,7 +112,8 @@ int main(int argc, char **argv) {
     int c;
     bool check_system_flag = false;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     static struct option long_options[] =
     {
