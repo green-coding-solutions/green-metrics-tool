@@ -484,7 +484,7 @@ def test_monitors_check_runs_at_end():
 
 def _patch_login_sessions(monkeypatch, sessions, utmp=(), own_session='2', process_sessions=None, display_config=None,
                           own_uid=1000, own_pids=(4000, 3999, 1), dead_pids=(), loginctl_installed=True, loginctl_returncode=0):
-    # sessions maps logind session id -> (Name, UID, Class, Type, RemoteHost)
+    # sessions maps logind session id -> (Name, User (the uid), Class, Type, RemoteHost)
     # utmp is a list of (name, terminal, host, pid) as psutil.users() returns them
     # process_sessions maps pid -> logind session id read from /proc/<pid>/cgroup. own_session is the one of GMT
     process_sessions = {'self': own_session, **(process_sessions or {})}
@@ -494,7 +494,7 @@ def _patch_login_sessions(monkeypatch, sessions, utmp=(), own_session='2', proce
             return subprocess.CompletedProcess(cmd, loginctl_returncode, stdout=stdout, stderr='')
         if cmd[:2] == ['loginctl', 'show-session']:
             name, uid, session_class, session_type, remote_host = sessions[cmd[2]]
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"Name={name}\nUID={uid}\nClass={session_class}\nType={session_type}\nRemoteHost={remote_host}\n", stderr='')
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"Name={name}\nUser={uid}\nClass={session_class}\nType={session_type}\nRemoteHost={remote_host}\n", stderr='')
         raise AssertionError(f"unexpected command {cmd}")
     real_open = open
     def fake_open(file, *args, **kwargs):

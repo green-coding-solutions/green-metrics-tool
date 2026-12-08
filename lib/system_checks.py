@@ -309,17 +309,18 @@ def get_other_login_sessions():
             session_id = fields[0]
             logind_sessions.add(session_id)
             session = subprocess.run(
-                ['loginctl', 'show-session', session_id, '-p', 'Name', '-p', 'UID', '-p', 'Class', '-p', 'Type', '-p', 'RemoteHost'],
+                ['loginctl', 'show-session', session_id, '-p', 'Name', '-p', 'User', '-p', 'Class', '-p', 'Type', '-p', 'RemoteHost'],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 encoding='UTF-8', errors='replace', check=False, timeout=10,
             )
+            # The UID of a session's user is the property 'User' (show-session prints its uid). 'UID' only exists for show-user
             properties = dict(prop.split('=', 1) for prop in session.stdout.splitlines() if '=' in prop)
             if properties.get('Class') not in LOGIND_USER_SESSION_CLASSES or session_id == own_session:
                 continue
-            if allow_own_graphical_sessions and properties.get('UID') == own_uid and properties.get('Type') in ('x11', 'wayland'):
+            if allow_own_graphical_sessions and properties.get('User') == own_uid and properties.get('Type') in ('x11', 'wayland'):
                 continue
             remote_host = f" from {properties['RemoteHost']}" if properties.get('RemoteHost') else ''
-            other_sessions.add(f"{properties.get('Name') or 'uid ' + str(properties.get('UID'))} (session {session_id}, {properties.get('Type') or 'unknown'}{remote_host})")
+            other_sessions.add(f"{properties.get('Name') or 'uid ' + str(properties.get('User'))} (session {session_id}, {properties.get('Type') or 'unknown'}{remote_host})")
 
     for user in psutil.users():
         if user.pid is not None:
