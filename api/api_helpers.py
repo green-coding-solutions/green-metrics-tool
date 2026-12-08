@@ -22,6 +22,7 @@ from lib.db import DB
 from lib import error_helpers
 from lib.user import User, UserAuthenticationError
 from lib.secure_variable import SecureVariable
+from lib.stats_helpers import prediction_interval_p_value
 
 import redis
 from enum import Enum
@@ -875,23 +876,7 @@ def add_phase_stats_statistics(phase_stats_object):
 
                         if len(values_none_filtered) > 2:
                             # Is the newest value (last, as values are ordered by created_at) consistent with the previous ones?
-                            # This is a two-sided prediction-interval t-test for a single new observation:
-                            #   t = (x_new - mean_prev) / (stddev_prev * sqrt(1 + 1/n_prev)), dof = n_prev - 1
-                            # scipy.stats.ttest_1samp(previous, x_new) must NOT be used here: it treats x_new as a known
-                            # population mean and uses stddev_prev / sqrt(n_prev), which inflates t by sqrt(n_prev + 1)
-                            # and flags ~50% of unchanged runs as significant already for n_prev = 9
-                            previous_values = values_none_filtered[:-1]
-                            n_prev = len(previous_values)
-                            stddev_prev = np.std(previous_values, ddof=1).item()
-                            diff = values_none_filtered[-1] - np.mean(previous_values).item()
-
-                            if stddev_prev > 0:
-                                t_value = diff / (stddev_prev * math.sqrt(1 + 1/n_prev))
-                                p_value = scipy.stats.t.sf(abs(t_value), n_prev - 1).item() * 2
-                            elif diff != 0:
-                                p_value = 0.0 # previous values have no spread at all, so any deviation is significant
-                            else:
-                                p_value = None # all values identical: test is undefined
+                            p_value = prediction_interval_p_value(values_none_filtered[:-1], values_none_filtered[-1])
 
                             if p_value is not None:
                                 key_obj['p_value'] = p_value
