@@ -55,22 +55,18 @@ char* get_container_name(const char *container_id) {
     char url[512];
     snprintf(url, sizeof(url), "http://localhost/containers/%s/json", container_id);
 
-    // When running setuid root DOCKER_HOST is controlled by the unprivileged caller, so it would let them make
-    // root connect to any unix socket. Then we only accept the caller's own rootless docker socket.
+    // DOCKER_HOST is controlled by the caller. In a setuid binary it would let an unprivileged user make root connect
+    // to any unix socket. Checking the path is not enough, as e.g. /run/user/<uid>/docker.sock can be a symlink. So
+    // providers using the Docker API must not run setuid at all
+    if (getuid() != geteuid()) {
+        fprintf(stderr, "Providers using the Docker API must not run setuid. Please remove the setuid bit from the binary\n");
+        exit(1);
+    }
+
     const char* docker_host = getenv("DOCKER_HOST");
     const char* socket_path = "/var/run/docker.sock";
     if (docker_host && strncmp(docker_host, "unix://", 7) == 0) {
-        if (getuid() == geteuid()) {
-            socket_path = docker_host + 7; // skip "unix://"
-        } else {
-            char rootless_socket[PATH_MAX];
-            snprintf(rootless_socket, sizeof(rootless_socket), "/run/user/%d/docker.sock", (int)getuid());
-            if (strcmp(docker_host + 7, rootless_socket) == 0) {
-                socket_path = docker_host + 7;
-            } else {
-                fprintf(stderr, "Ignoring DOCKER_HOST as provider runs setuid and it is not the rootless docker socket of the calling user (%s)\n", rootless_socket);
-            }
-        }
+        socket_path = docker_host + 7; // skip "unix://"
     }
     curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socket_path);
 
@@ -80,7 +76,7 @@ char* get_container_name(const char *container_id) {
 
     CURLcode res = curl_easy_perform(curl);
     if(res != CURLE_OK) {
-        fprintf(stderr, "curl_easy_perform() failed: %s\nIf you are running a rootless docker maybe the DOCKER_HOST env is not correctly set?", curl_easy_strerror(res));
+        fprintf(stderr, "curl_easy_perform() failed: %s\nIf you are running a rootless docker maybe the DOCKER_HOST env is not correctly set?\n", curl_easy_strerror(res));
         exit(1);
     }
 
