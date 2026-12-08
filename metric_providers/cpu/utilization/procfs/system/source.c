@@ -85,6 +85,7 @@ static void output_stats() {
     printf("%ld%06ld %ld iowait\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.iowait_time, main_cpu_reading_before.iowait_time));
     printf("%ld%06ld %ld irq\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.irq_time, main_cpu_reading_before.irq_time));
     printf("%ld%06ld %ld softirq\n", now.tv_sec, now.tv_usec, clamped_delta(main_cpu_reading_after.softirq_time, main_cpu_reading_before.softirq_time));
+    fflush(stdout); // write the complete sample in one write() call
 }
 
 int main(int argc, char **argv) {
@@ -92,7 +93,8 @@ int main(int argc, char **argv) {
     int c;
     bool check_system_flag = false;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     min_msleep_time_ms = get_min_sleep_time_ms(); // must run before we validate -i
 

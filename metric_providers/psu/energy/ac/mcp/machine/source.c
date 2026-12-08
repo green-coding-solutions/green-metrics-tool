@@ -500,7 +500,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     fd = f511_init("/dev/ttyACM0", energy_mode);
 
@@ -546,6 +547,7 @@ int main(int argc, char **argv) {
             } else {
                 printf("%ld%06ld %" PRIu64 "\n", now.tv_sec, now.tv_usec, (uint64_t)(((uint64_t)power_data[0] * 10000u + (1ull << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
             }
+            fflush(stdout); // write the complete sample in one write() call
             usleep(msleep_time*1000);
         }
     }

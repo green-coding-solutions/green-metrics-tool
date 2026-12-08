@@ -42,6 +42,7 @@ static void output_stats() {
     get_time(&now);
 
     printf("%ld%06ld %ld\n", now.tv_sec, now.tv_usec, read_cpu_proc());
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000);
 }
 
@@ -50,7 +51,8 @@ int main(int argc, char **argv) {
     int c;
     bool check_system_flag = false;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     user_hz = sysconf(_SC_CLK_TCK);
 

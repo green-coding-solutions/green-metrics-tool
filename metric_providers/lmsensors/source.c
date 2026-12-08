@@ -205,6 +205,9 @@ int main(int argc, char *argv[]) {
 
     setlocale(LC_CTYPE, "");
 
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
+
     while (1) {
         c = getopt_long(argc, argv, "c:f:hts:i:n:", long_opts, NULL);
         if (c == EOF) break;
@@ -369,6 +372,8 @@ int main(int argc, char *argv[]) {
                  g_string_free(chip_feature_str, 1);
                  free(tmp_label);
             }
+
+            fflush(stdout); // write the complete sample in one write() call
 
             if (measurement_amount != -1) measurement_amount--; // only decrement if switch was given to not overflow.
             if (!measurement_amount) break;
