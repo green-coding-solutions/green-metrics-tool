@@ -611,7 +611,7 @@ async def get_phase_stats_single(run_id: str, user: User = Depends(authenticate)
 
     # uuid.UUID() also accepts uppercase, missing / misplaced hyphens, braces and an 'urn:uuid:' prefix. Postgres only
     # accepts some of these. Normalizing makes them all work and caches one run only once and not once per spelling
-    run_id = str(uuid.UUID(run_id))
+    run_id = str(uuid.UUID(str(run_id))) # str() as internal callers (optimization providers) pass a UUID object
 
     if artifact := get_artifact(ArtifactType.STATS, f"{user._id}_{run_id}"):
         return CustomORJSONResponse({'success': True, 'data': orjson.loads(artifact)}) # pylint: disable=no-member

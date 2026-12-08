@@ -453,6 +453,9 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
                 csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric.replace('_io_', '_total_'), detail_name, f"{idx:03}_{phase['name']}", metric_stats['value_sum'], 'TOTAL', metric_stats['max_value'], metric_stats['min_value'], metric_stats['sampling_rate_avg'], metric_stats['sampling_rate_max'], metric_stats['sampling_rate_95p'], unit))
 
                 if metric == 'network_io_cgroup_container': # save to calculate CO2 later. We do this only for the cgroups. Not for the system to not double count
+                    # Traffic between two containers of the run is deliberately counted for both (tx of the sender + rx of the receiver),
+                    # although it never leaves the machine. The containers are benchmarked on one machine, but accounted for as if
+                    # each of them ran on a physically distant machine. See network/io/cgroup/container/source.c
                     network_bytes_total.append(metric_stats['value_sum'])
 
             elif metric in ('cpu_time_powermetrics_vm', ):

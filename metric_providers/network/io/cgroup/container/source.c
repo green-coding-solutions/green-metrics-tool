@@ -109,6 +109,10 @@ static net_io_t read_net_dev(int fd, container_t *container) {
             pos = endptr;
         }
 
+        // rx and tx are both reported (and later summed) on purpose, also for traffic between two containers of the run,
+        // where the same bytes show up as tx in one container and rx in the other. GMT benchmarks the containers on one
+        // machine, but accounts for them as if every container ran on a physically distant machine. In that
+        // deployment the traffic would go over the network once for the sender and once for the receiver.
         if (!is_lo) {
             net_io.r_bytes += fields[0];
             net_io.t_bytes += fields[8];
