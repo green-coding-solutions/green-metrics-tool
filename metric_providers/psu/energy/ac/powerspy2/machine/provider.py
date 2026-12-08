@@ -19,11 +19,10 @@ class PsuEnergyAcPowerspy2MachineProvider(BaseMetricProvider):
 
         file_path = "/dev/rfcomm0"
         if os.path.exists(file_path):
-            try:
-                with open(file_path, 'r', encoding='utf-8') as file:
-                    file.read()
-            except PermissionError as exc:
-                raise MetricProviderConfigurationError(f"{self._metric_name} provider could not be started.\nCannot read device at {file_path}.\n\nAre you running in a VM / cloud / shared hosting?\nIf so please disable the {self._metric_name} provider in the config.yml") from exc
+            # Only check the permissions. Reading the serial device would block forever, as a tty never reaches EOF.
+            # Opening it would already initiate the Bluetooth connection. The provider needs to read and write
+            if not os.access(file_path, os.R_OK | os.W_OK):
+                raise MetricProviderConfigurationError(f"{self._metric_name} provider could not be started.\nCannot read and write device at {file_path}.\n\nAre you running in a VM / cloud / shared hosting?\nIf so please disable the {self._metric_name} provider in the config.yml")
         else:
             raise MetricProviderConfigurationError(f"{self._metric_name} provider could not be started.\nCould not find device at {file_path}.\n\nAre you running in a VM / cloud / shared hosting? \nIf so please disable the {self._metric_name} provider in the config.yml")
 
