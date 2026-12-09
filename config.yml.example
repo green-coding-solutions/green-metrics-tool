@@ -68,33 +68,59 @@ cluster:
       uri: "https://github.com/green-coding-solutions/measurement-control-workload"
       filename: "usage_scenario.yml"
       branch: "event-bound"
+      # Amount of previous control workload runs the new run is compared against
       comparison_window: 5
-      phase: "004_[RUNTIME]"
-      metrics:
-        psu_energy_ac_mcp_machine:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        psu_power_ac_mcp_machine:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        cpu_power_rapl_msr_component:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        cpu_energy_rapl_msr_component:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        psu_carbon_ac_mcp_machine:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        network_total_cgroup_container:
-          threshold: 10000 # 10 kB
-          type: stddev
-        custom_sysbench_events_sci_global:
-          threshold: 0.01
-          type: stddev_rel
-        phase_time_syscall_system:
-          threshold: 0.01 # 1%
-          type: stddev_rel
+      # alpha of the t-test that checks if the new run is significantly different from the previous runs.
+      # Kept low, as every metric in every phase is one test and validations run every few hours
+      significance_level: 0.01
+      # Metrics to validate per phase. Every metric is checked per detail_name
+      # type: relative (fraction of the reference mean) | absolute (in the unit of the metric)
+      # max_stddev: Maximum STDDEV of the previous runs (noise of the measurement setup)
+      # max_deviation: The new run fails if it is significantly different AND deviates more than this from the mean of the previous runs
+      phases:
+        "004_[RUNTIME]":
+          psu_energy_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          psu_power_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          cpu_power_rapl_msr_component:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          cpu_energy_rapl_msr_component:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          psu_carbon_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          network_total_cgroup_container:
+            type: absolute
+            max_stddev: 10000 # 10 kB
+            max_deviation: 10000 # 10 kB
+          custom_sysbench_events_sci_global:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          phase_time_syscall_system:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+        # The baseline has a fixed duration, so energy is only power times a constant. Power metrics suffice here
+        "000_[BASELINE]":
+          psu_power_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          cpu_power_rapl_msr_component:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
 
 
 machine:

@@ -217,19 +217,18 @@ def do_measurement_control():
     set_status('measurement_control_start')
     # run in child process so that memory used by the measurement is handed back to the OS afterwards
     # and does not inflate the GMT Overhead of all following measurements. See lib/process_isolation.py
-    run_isolated(validate.run_workload, cwl['name'], cwl['uri'], cwl['filename'], cwl['branch'])
+    run_id = run_isolated(validate.run_workload, cwl['name'], cwl['uri'], cwl['filename'], cwl['branch'])
     set_status('measurement_control_end')
 
-    stddev_data = validate.get_workload_stddev(cwl['uri'], cwl['filename'], cwl['branch'], config['machine']['id'], cwl['comparison_window'], cwl['phase'], cwl['metrics'])
-    print('get_workload_stddev returned: ', stddev_data)
-
     try:
-        message = validate.validate_workload_stddev(stddev_data, cwl['metrics'])
+        # also isolated, as the statistics pull in numpy / scipy, which should not stay loaded in the client
+        message = run_isolated(validate.validate_workload, cwl, config['machine']['id'], expected_run_id=run_id)
+        print('validate_workload returned:\n', '\n'.join(message))
         if config['cluster']['client']['send_control_workload_status_mail'] and config['admin']['notification_email']:
             EmailSimpleJob.insert(
                 user_id=0, # User 0 is the [GMT-SYSTEM] user
                 email=config['admin']['notification_email'],
-                name=f"{config['machine']['description']} is operating normally. All STDDEV fine.",
+                name=f"{config['machine']['description']} is operating normally. Control workload within limits.",
                 message='\n'.join(message)
             )
 
@@ -295,6 +294,12 @@ if __name__ == '__main__':
         GlobalConfig(config_location=args.config_override) # will create a singleton and subsequent calls will retrieve object with altered default config file
 
     config = GlobalConfig().config
+
+    try:
+        validate.check_control_workload_config(config['cluster']['client']['control_workload'])
+    except validate.ValidationWorkloadConfigError as exc:
+        error_helpers.log_error('Control workload config is invalid', exception=exc, machine=config['machine']['description'])
+        sys.exit(1)
 
     needs_revalidation = False
     last_24h_maintenance = 0
