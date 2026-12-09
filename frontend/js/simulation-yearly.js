@@ -16,7 +16,6 @@ const flagHtmlForZone = (zoneCode) => {
 
 const yearlyState = {
     runId: null,
-    measurements: [],
     availableMetrics: [],
     selectedMetric: null,
     selectedYear: null,
@@ -52,11 +51,11 @@ const fetchRunData = async (runId) => {
     return run?.data;
 };
 
-const fetchMeasurements = async (runId) => {
+const fetchMeasurementMetrics = async (runId) => {
     const safeRunId = encodeURIComponent(String(runId));
     try {
-        const measurements = await makeAPICall(`/v1/measurements/single/${safeRunId}`);
-        return measurements?.data || [];
+        const metrics = await makeAPICall(`/v1/measurements/metrics/${safeRunId}`);
+        return metrics?.data || [];
     } catch (err) {
         if (err instanceof APIHTTPError && err.status === 204) return [];
         throw err;
@@ -74,20 +73,8 @@ const fetchPhaseStats = async (runId) => {
     }
 };
 
-const getMeasurementMetrics = (measurements) => {
-    const metrics = [];
-    if (!Array.isArray(measurements)) return metrics;
-    measurements.forEach((entry) => {
-        const metric = entry?.[2];
-        if (typeof metric !== 'string') return;
-        if (!metrics.includes(metric)) metrics.push(metric);
-    });
-    return metrics;
-};
-
-const buildEnergyMetricOptions = (measurements) => {
-    const metrics = getMeasurementMetrics(measurements);
-    if (metrics.length === 0) return [];
+const buildEnergyMetricOptions = (metrics) => {
+    if (!Array.isArray(metrics) || metrics.length === 0) return [];
     const psuMetrics = metrics.filter((metric) => metric.startsWith('psu_energy_'));
     if (psuMetrics.length > 0) return psuMetrics;
     return metrics.filter((metric) => metric.includes('_energy_'));
@@ -470,18 +457,17 @@ $(document).ready(() => {
         yearlyState.runId = runId;
 
         try {
-            const [runData, measurements, phaseStats] = await Promise.all([
+            const [runData, measurementMetrics, phaseStats] = await Promise.all([
                 fetchRunData(runId),
-                fetchMeasurements(runId),
+                fetchMeasurementMetrics(runId),
                 fetchPhaseStats(runId)
             ]);
 
-            yearlyState.measurements = measurements;
             yearlyState.phaseStats = phaseStats;
             yearlyState.phases = Array.isArray(runData?.phases) ? runData.phases : [];
             populatePhases(yearlyState.phases);
             queryY('#phase-dropdown')?.classList.remove('loading');
-            const metricOptions = buildEnergyMetricOptions(measurements);
+            const metricOptions = buildEnergyMetricOptions(measurementMetrics);
             yearlyState.availableMetrics = metricOptions;
 
             if (metricOptions.length === 0) {

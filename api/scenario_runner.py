@@ -625,9 +625,36 @@ async def get_phase_stats_single(run_id: str, user: User = Depends(authenticate)
     return ORJSONResponseObjKeep({'success': True, 'data': phase_stats_object})
 
 
+# This route gets the names of all metrics that have measurements in a run.
+# The frontend uses it to fetch the measurements of one metric after the other, as all of them in one
+# response can need more than a GB of memory for long runs
+@router.get('/v1/measurements/metrics/{run_id}')
+async def get_measurement_metrics(run_id: str, user: User = Depends(authenticate)):
+    if run_id is None or not is_valid_uuid(run_id):
+        raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
+
+    query = '''
+            SELECT DISTINCT mm.metric
+            FROM measurement_metrics as mm
+            JOIN runs as r ON mm.run_id = r.id
+            WHERE
+                (TRUE = %s OR r.user_id = ANY(%s::int[]) or r.public = TRUE)
+                AND mm.run_id = %s
+            ORDER BY mm.metric ASC
+    '''
+
+    params = (user.is_super_user(), user.visible_users(), run_id)
+
+    data = DB().fetch_all(query, params=params)
+    if data is None or data == []:
+        return Response(status_code=204) # No-Content
+
+    return ORJSONResponseObjKeep({'success': True, 'data': [row[0] for row in data]})
+
 # This route gets the measurements to be displayed in a timeline chart
+# Without metric it returns all metrics of the run at once. This can be a very large response for long runs
 @router.get('/v1/measurements/single/{run_id}')
-async def get_measurements_single(run_id: str, user: User = Depends(authenticate)):
+async def get_measurements_single(run_id: str, user: User = Depends(authenticate), metric: str | None = None):
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
@@ -644,6 +671,10 @@ async def get_measurements_single(run_id: str, user: User = Depends(authenticate
     '''
 
     params = (user.is_super_user(), user.visible_users(), run_id)
+
+    if metric is not None:
+        query = f"{query} AND mm.metric = %s"
+        params = params + (metric, )
 
     # extremely important to order here, cause the charting library in JS cannot do that automatically!
     # Furthermore we do time-lag caclulations and need the order of metric first and then time in stats.js:179... . Please do not change

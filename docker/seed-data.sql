@@ -61,6 +61,7 @@ VALUES (
                 "/v1/compare",
                 "/v1/phase_stats/single/{run_id}",
                 "/v1/measurements/single/{run_id}",
+                "/v1/measurements/metrics/{run_id}",
                 "/v1/diff",
                 "/v2/run/{run_id}",
                 "/v1/logs/{run_id}",

@@ -452,6 +452,41 @@ def test_phase_stats_single_returns_component_carbon():
     operational_carbon_expected = int(cpu_energy * MICROJOULES_TO_KWH * carbon_intensity_value * 1_000_000)
     assert detail['mean'] == pytest.approx(operational_carbon_expected, abs=10)
 
+
+def test_measurements_metrics():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_machine_energy(run_id)
+    Tests.import_cpu_energy(run_id)
+
+    response = requests.get(f"{API_URL}/v1/measurements/metrics/{run_id}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert response.json()['data'] == ['cpu_energy_rapl_msr_component', 'psu_energy_ac_mcp_machine']
+
+def test_measurements_metrics_empty_run():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+
+    response = requests.get(f"{API_URL}/v1/measurements/metrics/{run_id}", timeout=15)
+    assert response.status_code == 204, Tests.assertion_info('success', response.text)
+
+def test_measurements_single_filtered_by_metric():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    df_machine = Tests.import_machine_energy(run_id)
+    df_cpu = Tests.import_cpu_energy(run_id)
+
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert len(response.json()['data']) == len(df_machine) + len(df_cpu)
+
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric=psu_energy_ac_mcp_machine", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    data = response.json()['data']
+    assert len(data) == len(df_machine)
+    assert {row[2] for row in data} == {'psu_energy_ac_mcp_machine'}
+    assert [row[1] for row in data] == sorted(row[1] for row in data)
+
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric=does_not_exist", timeout=15)
+    assert response.status_code == 204, Tests.assertion_info('success', response.text)
+
 def _insert_run_with_logs(logs):
     return DB().fetch_one(
         """

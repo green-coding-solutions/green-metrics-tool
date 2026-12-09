@@ -57,7 +57,9 @@ const simulationState = {
     runId: null,
     runTimes: null,
     chart: null,
-    measurements: [],
+    measurements: [], // only holds the measurements of measurementsMetric
+    measurementsMetric: null,
+    metricRequestId: 0,
     availableMetrics: [],
     providers: [],
     selectedProvider: null,
@@ -540,10 +542,23 @@ const fetchRunData = async (runId) => {
     return run?.data;
 };
 
-const fetchMeasurements = async (runId) => {
+const fetchMeasurementMetrics = async (runId) => {
     const safeRunId = encodeURIComponent(String(runId));
     try {
-        const measurements = await makeAPICall(`/v1/measurements/single/${safeRunId}`);
+        const metrics = await makeAPICall(`/v1/measurements/metrics/${safeRunId}`);
+        return metrics?.data || [];
+    } catch (err) {
+        if (err instanceof APIHTTPError && err.status === 204) {
+            return [];
+        }
+        throw err;
+    }
+};
+
+const fetchMeasurements = async (runId, metric) => {
+    const safeRunId = encodeURIComponent(String(runId));
+    try {
+        const measurements = await makeAPICall(`/v1/measurements/single/${safeRunId}?metric=${encodeURIComponent(metric)}`);
         return measurements?.data || [];
     } catch (err) {
         if (err instanceof APIHTTPError && err.status === 204) {
@@ -553,21 +568,8 @@ const fetchMeasurements = async (runId) => {
     }
 };
 
-const getMeasurementMetrics = (measurements) => {
-    const metrics = [];
-    if (!Array.isArray(measurements)) return metrics;
-    measurements.forEach((entry) => {
-        const metric = entry?.[2];
-        if (typeof metric !== 'string') return;
-        if (!metrics.includes(metric)) metrics.push(metric);
-    });
-    return metrics;
-};
-
-const buildEnergyMetricOptions = (measurements) => {
-    const metrics = getMeasurementMetrics(measurements);
-
-    if (metrics.length === 0){
+const buildEnergyMetricOptions = (metrics) => {
+    if (!Array.isArray(metrics) || metrics.length === 0){
         return [];
     }
 
@@ -1344,8 +1346,22 @@ const populateMetrics = (metrics) => {
     $('#metric-dropdown')
         .dropdown({
             clearable: false,
-            onChange: (value) => {
+            onChange: async (value) => {
                 if (!value || value === simulationState.selectedMetric) return;
+                if (value !== simulationState.measurementsMetric) {
+                    const requestId = ++simulationState.metricRequestId;
+                    let measurements = [];
+                    setMetricDropdownLoading(true);
+                    try {
+                        measurements = await fetchMeasurements(simulationState.runId, value);
+                    } catch (err) {
+                        showNotification('Could not load metric data', err);
+                    }
+                    if (requestId !== simulationState.metricRequestId) return; // another metric was selected in the meantime
+                    setMetricDropdownLoading(false);
+                    simulationState.measurements = measurements;
+                    simulationState.measurementsMetric = value;
+                }
                 simulationState.selectedMetric = value;
                 simulationState.metricTimeOffsetMs = 0;
                 resetBestRuntimeSummary();
@@ -1719,21 +1735,26 @@ $(document).ready(() => {
         simulationState.runId = runId;
 
         try {
-            const [runData, measurements] = await Promise.all([
+            const [runData, measurementMetrics] = await Promise.all([
                 fetchRunData(runId),
-                fetchMeasurements(runId)
+                fetchMeasurementMetrics(runId)
             ]);
+            const metricOptions = buildEnergyMetricOptions(measurementMetrics);
+            simulationState.availableMetrics = metricOptions;
 
-            simulationState.runTimes = getRunTimes(runData, measurements);
+            // The default metric is fetched here already, as the run times fall back to its measurements
+            const defaultMetric = getDefaultMetric(metricOptions);
+            if (defaultMetric) {
+                simulationState.measurements = await fetchMeasurements(runId, defaultMetric);
+                simulationState.measurementsMetric = defaultMetric;
+            }
+
+            simulationState.runTimes = getRunTimes(runData, simulationState.measurements);
             renderRunDetails(runData, simulationState.runTimes);
             if (simulationState.runTimes?.endMs != null) {
                 const defaultRange = getDefaultProviderHistoryRangeMs();
                 setProviderHistoryRange(defaultRange.startMs, defaultRange.endMs, false);
             }
-
-            simulationState.measurements = measurements;
-            const metricOptions = buildEnergyMetricOptions(measurements);
-            simulationState.availableMetrics = metricOptions;
 
             if (metricOptions.length === 0) {
                 setChartLoadFailureVisible(true, 'No metric data', NO_METRIC_DATA_DETAIL);

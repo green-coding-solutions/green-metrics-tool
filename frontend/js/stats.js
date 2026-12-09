@@ -871,18 +871,7 @@ const displayTimelineCharts = (metrics, notes) => {
     const t1 = performance.now();
     console.log(`buildTimelineCharts took ${t1 - t0} milliseconds.`);
 
-    $(window).on('resize', () => { // set callback when ever the user changes the viewport. Adds to and does not replace other resize handlers
-        chart_instances.forEach(chart_instance => {
-            chart_instance.resize();
-        })
-    });
-
-    document.querySelector('#api-loader').remove();
-
-    // after all charts instances have been placed
-    // the flexboxes might have rearranged. We need to trigger resize
-    setTimeout(function(){console.log("Resize"); window.dispatchEvent(new Event('resize'))}, 500);
-
+    return chart_instances;
 }
 
 const renderBadges = (run_id, phase_stats) => {
@@ -1160,33 +1149,59 @@ function copyTextToClipboard(text) {
     }
 }
 
-const fetchTimelineData = async (run_id) => {
-    document.querySelector('#api-loader').classList.remove('hidden');
-    document.querySelector('#loader-question').remove();
+const fetchTimelineMetrics = async (run_id) => {
+    let metrics = null;
+    try {
+        metrics = await makeAPICall('/v1/measurements/metrics/' + run_id)
+    } catch (err) {
+        showNotification('Could not get metrics from API', err);
+    }
+    return metrics?.data;
+}
 
+const fetchTimelineData = async (run_id, metric_name) => {
     let measurements = null;
     try {
-        measurements = await makeAPICall('/v1/measurements/single/' + run_id)
+        measurements = await makeAPICall(`/v1/measurements/single/${run_id}?metric=${encodeURIComponent(metric_name)}`)
     } catch (err) {
-        showNotification('Could not get stats data from API', err);
+        showNotification(`Could not get stats data for metric ${metric_name} from API`, err);
     }
     return measurements?.data;
-
 }
 
 const fetchAndShowTimelineCharts = async (run_id) => {
-    const [timeline_data, timeline_notes] = await Promise.all([
-        fetchTimelineData(run_id),
+    document.querySelector('#api-loader').classList.remove('hidden');
+    document.querySelector('#loader-question').remove();
+
+    const [metric_names, timeline_notes] = await Promise.all([
+        fetchTimelineMetrics(run_id),
         fetchTimelineNotes(run_id)
     ]);
 
-    if (timeline_data == null) {
+    if (metric_names == null) {
         document.querySelector('#api-loader').remove()
         document.querySelector('#message-chart-load-failure').classList.remove('hidden');
         return
     }
-    const timeline_chart_data = buildTimelineChartData(timeline_data);
-    displayTimelineCharts(timeline_chart_data, timeline_notes);
+
+    const chart_instances = [];
+    for (const metric_name of metric_names) {
+        const timeline_data = await fetchTimelineData(run_id, metric_name);
+        if (timeline_data == null) continue;
+        chart_instances.push(...displayTimelineCharts(buildTimelineChartData(timeline_data), timeline_notes));
+    }
+
+    $(window).on('resize', () => { // set callback when ever the user changes the viewport. Adds to and does not replace other resize handlers
+        chart_instances.forEach(chart_instance => {
+            chart_instance.resize();
+        })
+    });
+
+    document.querySelector('#api-loader').remove();
+
+    // after all charts instances have been placed
+    // the flexboxes might have rearranged. We need to trigger resize
+    setTimeout(function(){console.log("Resize"); window.dispatchEvent(new Event('resize'))}, 500);
 }
 
 
