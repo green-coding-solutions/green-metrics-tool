@@ -1,9 +1,12 @@
+import copy
 import os
+import pickle
 import signal
 from concurrent.futures.process import BrokenProcessPool
 
 import pytest
 
+from lib.global_config import GlobalConfig, FrozenDict
 from lib.process_isolation import run_isolated
 
 # Functions must be on module level, as the spawned child imports them by name
@@ -19,6 +22,9 @@ def _kill_self(signum):
 
 def _exit_hard(code):
     os._exit(code) # pylint: disable=protected-access
+
+def _describe_config(config_part):
+    return type(config_part).__name__, config_part['comparison_window']
 
 
 def test_returns_result():
@@ -48,3 +54,20 @@ def test_hard_exit_reports_exit_code():
         run_isolated(_exit_hard, 3)
 
     assert 'exited with code 3' in str(e.value)
+
+def test_config_parts_can_be_passed_to_child():
+    # GlobalConfig hands out FrozenDicts. Unpickling them in the child called __setitem__, which raises,
+    # so the child died with exit code 1 before running the function (BrokenProcessPool in cron/client.py)
+    cwl = GlobalConfig().config['cluster']['client']['control_workload']
+
+    assert run_isolated(_describe_config, cwl) == ('FrozenDict', cwl['comparison_window'])
+
+def test_frozen_dict_pickle_and_deepcopy_stay_frozen():
+    config = GlobalConfig().config
+
+    for clone in (pickle.loads(pickle.dumps(config)), copy.deepcopy(config)):
+        assert clone == config
+        assert isinstance(clone, FrozenDict)
+        assert isinstance(clone['cluster'], FrozenDict) # nested dicts stay frozen as well
+        with pytest.raises(TypeError, match='immutable'):
+            clone['cluster'] = 'changed'
