@@ -103,7 +103,10 @@ cluster:
             type: absolute
             max_stddev: 10000 # 10 kB
             max_deviation: 10000 # 10 kB
-          custom_sysbench_events_sci_global:
+          # Work done by the control workload (sysbench events in a fixed time). Checks the throughput of the machine.
+          # Do not use the SCI variant (custom_sysbench_events_sci_global): it moves with the grid carbon intensity and
+          # is stored as an integer of only ~2 digits, so it says little about the stability of the machine
+          custom_sysbench_events:
             type: relative
             max_stddev: 0.01 # 1%
             max_deviation: 0.01 # 1%
