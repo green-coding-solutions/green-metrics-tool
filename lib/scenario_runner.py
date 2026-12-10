@@ -3244,9 +3244,13 @@ class ScenarioRunner:
         self.__network_name_map.clear()
 
         print('Removing ephemeral volumes')
+        # An ephemeral volume that cannot be removed would linger on the system, so this fails the cleanup.
+        # We only raise at the end though, so that all other volumes and resources are still cleaned up.
+        volume_errors = []
         for volume in self.__volumes:
-            # check=True as an ephemeral volume that cannot be removed would linger on the system
-            subprocess.run(['docker', 'volume', 'rm', volume], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=True)
+            ps = subprocess.run(['docker', 'volume', 'rm', volume], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=False)
+            if ps.returncode != 0:
+                volume_errors.append(f"- {volume}: {ps.stderr.strip()}")
         self.__volumes.clear()
         self.__volume_name_map.clear()
 
@@ -3286,6 +3290,9 @@ class ScenarioRunner:
         self.__sci_metrics.clear()
         self.__uri_userinfo = None
         self.__clean_uri = None
+
+        if volume_errors:
+            raise RuntimeError('Could not remove ephemeral volumes:\n' + '\n'.join(volume_errors))
 
         print(TerminalColors.OKBLUE, '-Cleanup gracefully completed', TerminalColors.ENDC)
 

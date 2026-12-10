@@ -520,6 +520,32 @@ def test_ephemeral_volume_unique_name_and_removed_on_failure():
     assert not _ephemeral_volumes(), Tests.assertion_info('no ephemeral volumes', _ephemeral_volumes())
 
 @pytest.mark.xdist_group(name="volume-loading")
+def test_ephemeral_volume_removal_failure_finishes_cleanup_and_raises():
+    assert not _ephemeral_volumes(), 'Lingering ephemeral volumes found on system. Cannot execute test safely'
+
+    runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral.yml')
+    blocker = container_name('gmt-test-volume-blocker')
+
+    try:
+        with pytest.raises(RuntimeError) as e:
+            with Tests.RunUntilManager(runner) as context:
+                context.run_until('setup_volumes')
+
+                volumes = _ephemeral_volumes()
+                assert len(volumes) == 1, volumes
+                # a container not started by GMT holds the volume, so docker cannot remove it. Only created, never started
+                subprocess.check_output(['docker', 'create', '--name', blocker, '-v', f"{volumes[0]}:/data", 'alpine'])
+
+        assert str(e.value).startswith(f"Could not remove ephemeral volumes:\n- {volumes[0]}: "), Tests.assertion_info('volume removal error', str(e.value))
+        assert 'volume is in use' in str(e.value), Tests.assertion_info('docker error in message', str(e.value))
+        # the error is only raised after the remaining cleanup ran
+        assert not runner._ScenarioRunner__usage_scenario, 'Cleanup did not finish before raising'
+    finally:
+        subprocess.run(['docker', 'rm', '-f', blocker], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for volume in _ephemeral_volumes():
+            subprocess.run(['docker', 'volume', 'rm', volume], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+@pytest.mark.xdist_group(name="volume-loading")
 def test_ephemeral_volume_does_not_touch_existing_volume():
     ps = subprocess.run(['docker', 'volume', 'inspect', EPHEMERAL_VOLUME], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert ps.returncode == 1, f"docker volume {EPHEMERAL_VOLUME} seems to be present on system. Cannot execute test safely"
