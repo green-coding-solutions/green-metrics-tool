@@ -752,27 +752,46 @@ class ScenarioRunner:
         runner_join_paths = self._join_paths
         usage_scenario_file = self._join_paths(self._repo_folder, self._original_filename)
 
-        def uc_string_replace(uc_string, old, new, key):
-            new_uc = uc_string.replace(old, new)
-            if new_uc != uc_string:
-                if key in self.__usage_scenario_variables_used_buffer:
-                    self.__usage_scenario_variables_used_buffer.remove(key)
+        # Usage scenario variables are replaced in the scalars of the parsed yml and not in the raw file text.
+        # So a value can contain newlines, quotes, : or # without breaking the YAML, and it is never parsed as YAML.
+        usage_scenario_variables = self.__usage_scenario_variables_resolved
+        # Longest names first, so that a variable whose name is a prefix of another one cannot take its match
+        variables_regex = re.compile(
+            '(' + '|'.join(re.escape(key) for key in sorted(usage_scenario_variables, key=len, reverse=True)) + r')(\|quote)?'
+        ) if usage_scenario_variables else None
+        leftover_variables = set()
 
-            return new_uc
+        def replace_variable(match):
+            key = match.group(1)
+            self.__usage_scenario_variables_used_buffer.discard(key)
+            if match.group(2): # |quote modifier
+                return utils.quote_for_single_quotes(usage_scenario_variables[key])
+            return usage_scenario_variables[key]
 
-        def replace_usage_scenario_variables(usage_scenario, usage_scenario_variables):
-            for key, value in usage_scenario_variables.items():
-                # The |quote modifier must be replaced first, as otherwise the plain replacement would leave a dangling |quote behind
-                usage_scenario = uc_string_replace(usage_scenario, f"{key}|quote", utils.quote_for_single_quotes(value), key)
-                usage_scenario = uc_string_replace(usage_scenario, key, value, key)
+        def replace_usage_scenario_variables(value):
+            if '__GMT_VAR_' not in value:
+                return value
+            text_outside_variables = value
+            if variables_regex:
+                text_outside_variables = variables_regex.sub('', value)
+                value = variables_regex.sub(replace_variable, value)
+            # Only the text outside of the given variables is checked, as their values may contain __GMT_VAR_ themselves
+            leftover_variables.update(re.findall(r'__GMT_VAR_\w+__', text_outside_variables))
+            return value
 
-            if matches := re.findall(r'^(?![\s]*#).*__GMT_VAR_\w+__', usage_scenario, re.MULTILINE):
-                raise ValueError(f"Unreplaced leftover variables are still in usage_scenario: {matches} \n\n {utils.filter_sensitive_data(usage_scenario)}. \n\n Please add variables when submitting run.")
-
-            return usage_scenario
-
-        def make_loader(replacer, usage_scenario_variables, usage_scenario_file):
+        def make_loader(replacer, usage_scenario_file):
             class Loader(yaml.SafeLoader):
+                # Every scalar is constructed through this method: keys, values and the arguments of !include.
+                # This also applies to included files, as they are loaded with this Loader as well.
+                # The variables are always replaced in the raw node value, so a replaced value is never replaced again.
+                def construct_scalar(self, node):
+                    value = super().construct_scalar(node)
+                    # SafeLoader also passes MappingNodes here and then calls construct_scalar for one of their
+                    # values again. That inner call already replaced the variables.
+                    if isinstance(node, yaml.nodes.ScalarNode):
+                        return replacer(value)
+                    return value
+
                 def get_constructed_nodes(self, node):
                     # We allow two types of includes
                     # !include <filename> => ScalarNode
@@ -790,8 +809,6 @@ class ScenarioRunner:
                 def process_include(self, filename, nodes):
                     with open(filename, 'r', encoding='UTF-8') as f:
                         usage_scenario = f.read()
-
-                    usage_scenario = replacer(usage_scenario, usage_scenario_variables)
 
                     # We want to enable a deep search for keys
                     def recursive_lookup(k, d):
@@ -844,11 +861,9 @@ class ScenarioRunner:
 
         with open(usage_scenario_file, 'r', encoding='utf-8') as f:
             usage_scenario = f.read()
-            usage_scenario = replace_usage_scenario_variables(usage_scenario, self.__usage_scenario_variables_resolved)
 
             Loader = make_loader(
                 replacer=replace_usage_scenario_variables,
-                usage_scenario_variables=self.__usage_scenario_variables_resolved,
                 usage_scenario_file=usage_scenario_file,
             )
 
@@ -859,9 +874,9 @@ class ScenarioRunner:
             # We can use load here as the Loader extends SafeLoader
             yml_obj = yaml.load(usage_scenario, Loader)
 
-            #Check that all variables have been replaced
-            if matches := re.findall(r'^(?![\s]*#).*__GMT_VAR_\w+__', usage_scenario, re.MULTILINE):
-                raise ValueError(f"Unreplaced leftover variables are still in usage_scenario: {matches}. \n\n {utils.filter_sensitive_data(usage_scenario)}. \n\n Please add variables when submitting run.")
+            #Check that all variables have been replaced. Comments are not checked, as they are not part of the parsed yml
+            if leftover_variables:
+                raise ValueError(f"Unreplaced leftover variables are still in usage_scenario: {sorted(leftover_variables)}. Please add variables when submitting run.")
 
             if len(self.__usage_scenario_variables_used_buffer) > 0:
                 raise ValueError(f"Usage Scenario Variables '{self.__usage_scenario_variables_used_buffer}' was not used in usage scenario. Please remove it or add it to the usage scenario.")
