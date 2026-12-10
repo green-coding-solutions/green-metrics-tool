@@ -74,6 +74,8 @@ def test_env_variable_allowed_characters():
         assert 'TEST1_ALLOWED=alpha-key-num123_' in env_var_output, Tests.assertion_info('TEST1_ALLOWED=alpha-key-num123_', env_var_output)
         assert 'TEST2_ALLOWED=http://localhost:8080' in env_var_output, Tests.assertion_info('TEST2_ALLOWED=http://localhost:8080', env_var_output)
         assert 'TEST3_ALLOWED=example.com' in env_var_output, Tests.assertion_info('TEST3_ALLOWED=example.com', env_var_output)
+        assert 'TEST4-ALLOWED=dash-key' in env_var_output, Tests.assertion_info('TEST4-ALLOWED=dash-key', env_var_output)
+        assert 'test5.allowed=dot-key' in env_var_output, Tests.assertion_info('test5.allowed=dot-key', env_var_output)
 
 # Test forbidden keys
 def test_env_variable_forbidden_key():
@@ -82,7 +84,7 @@ def test_env_variable_forbidden_key():
         with Tests.RunUntilManager(runner) as context:
             context.run_until('setup_services')
 
-    assert "- key 'TEST-FORBIDDEN-KEY' has wrong format. Only ^[A-Za-z_]+[A-Za-z0-9_]*$ is allowed - Maybe consider using --allow-unsafe or --skip-unsafe" == str(e.value), Tests.assertion_info("Env var key has wrong format", str(e.value))
+    assert "- key '1TEST_FORBIDDEN_KEY' has wrong format. Only ^[A-Za-z_][A-Za-z0-9_.-]*$ is allowed - Maybe consider using --allow-unsafe or --skip-unsafe" == str(e.value), Tests.assertion_info("Env var key has wrong format", str(e.value))
 
 # Test skip_unsafe=true
 def test_env_variable_skip_unsafe_true():
@@ -94,7 +96,7 @@ def test_env_variable_skip_unsafe_true():
 
     # Only allowed keys should be in env vars, forbidden ones should be skipped
     assert 'TEST_ALLOWED' in env_var_output, Tests.assertion_info('TEST_ALLOWED in env vars', env_var_output)
-    assert 'TEST-FORBIDDEN-KEY' not in env_var_output, Tests.assertion_info('TEST-FORBIDDEN-KEY not in env vars', env_var_output)
+    assert '1TEST_FORBIDDEN_KEY' not in env_var_output, Tests.assertion_info('1TEST_FORBIDDEN_KEY not in env vars', env_var_output)
 
 # Test allow_unsafe=true
 def test_env_variable_allow_unsafe_true():
@@ -105,7 +107,7 @@ def test_env_variable_allow_unsafe_true():
 
     # Both allowed and forbidden keys should be in env vars
     assert 'TEST_ALLOWED' in env_var_output, Tests.assertion_info('TEST_ALLOWED in env vars', env_var_output)
-    assert 'TEST-FORBIDDEN-KEY' in env_var_output, Tests.assertion_info('TEST-FORBIDDEN-KEY in env vars', env_var_output)
+    assert '1TEST_FORBIDDEN_KEY' in env_var_output, Tests.assertion_info('1TEST_FORBIDDEN_KEY in env vars', env_var_output)
 
 # Test values up to the Linux limit: TEST_LARGE=<value> may be at most 128 KiB minus the terminating NUL byte
 def test_env_variable_max_size():
