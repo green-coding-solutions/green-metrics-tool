@@ -23,8 +23,6 @@
     - https://ww1.microchip.com/downloads/aemDocuments/documents/OTH/ProductDocuments/DataSheets/20005473B.pdf
 */
 
-// we read both channels in one frame here, so 8 byte
-const unsigned char f511_read_active_power[] = { 0x41, 0x0, 0x16, 0x4E, 8 };
 // read both import-active energy counters in one frame here, so 16 byte
 const unsigned char f511_read_import_active_energy[] = { 0x41, 0x00, 0x2E, 0x4E, 16 };
 // read system configuration register
@@ -44,6 +42,15 @@ const unsigned char f511_read_range2[] = { 0x41, 0x00, 0xBE, 0x4E, 4 };
 // setting N = 1 should be the smallest value
 // factory default is N = 4. It is unclear if this has any accuracy benefit since it was used in factory calibration.
 
+// We deliberately do not read the Active Power register (0x0016). It only holds the average of the last computation cycle
+// (2^N line cycles). Reading it every 100 ms thus only looks at 40 ms of each interval and misses the rest. Loads that
+// fluctuate within a few line cycles (e.g. a PSU at light load) get aliased and even averages over whole phases wander.
+// The energy counters (0x002E) instead accumulate the energy of every computation cycle without gaps (Datasheet 5.6).
+// This is why -p derives the power from the difference of two energy readings.
+// Caveat: The counter only moves at the end of a computation cycle. A reading thus always covers a whole number of
+// cycles (2 or 3 with N = 1 and 100 ms intervals) while the time between two readings does not. Single power values
+// jitter by up to +/- 1 cycle / interval (~ +/- 20 % at 100 ms, ~ +/- 4 % at 1000 ms). Energy and averages are exact.
+
 // 0x41 instructs to set address pointer for next command; 00A8 is regi register for Accumulation Interval
 const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x01, 0x00 };  // N = 1
 // const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x02, 0x00 };  // N = 2
@@ -56,6 +63,25 @@ static unsigned int msleep_time=1000;
 enum mcp_states { init, wait_ack, get_len, get_data, validate_checksum };
 
 #define MCP_POWER_RANGE_SHIFT (19u - MCP_DEFAULT_POWER_RANGE)
+
+static uint64_t energy_raw_to_uj(uint64_t raw)
+{
+    return (uint64_t)(((__uint128_t)raw * 1000000u + ((__uint128_t)1 << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT);
+}
+
+// Same scaling as energy_raw_to_uj, divided by the elapsed time. Done in one 128-bit division so that
+// no resolution is lost by converting the energy delta to uJ first
+static uint64_t energy_delta_to_uw(uint64_t energy_delta_raw, uint64_t time_delta_us)
+{
+    __uint128_t numerator = (__uint128_t)energy_delta_raw * 1000000u * 1000000u;
+    __uint128_t denominator = (__uint128_t)time_delta_us << MCP_POWER_RANGE_SHIFT;
+    return (uint64_t)((numerator + denominator / 2) / denominator);
+}
+
+static int64_t timeval_to_us(const struct timeval *tv)
+{
+    return (int64_t)tv->tv_sec * 1000000 + tv->tv_usec;
+}
 
 static uint32_t parse_le32(const unsigned char *buf)
 {
@@ -219,22 +245,6 @@ int mcp_cmd(unsigned char *cmd, unsigned int cmd_length, unsigned char *reply, i
     }
 }
 
-
-
-int f511_get_power(uint32_t *ch1, uint32_t *ch2, int fd)
-{
-    int res;
-    unsigned char reply[40];
-    res = mcp_cmd((unsigned char *)&f511_read_active_power,
-            sizeof(f511_read_active_power), (unsigned char *)&reply, fd);
-    if (res > 0) {
-        *ch1 = parse_le32(reply);
-        *ch2 = parse_le32(reply + 4);
-        return 0;
-    } else {
-        return -1;
-    }
-}
 
 
 int f511_get_energy(uint64_t *ch1, uint64_t *ch2, int fd)
@@ -425,7 +435,7 @@ void f511_check_range_registers(int fd)
     }
 }
 
-int f511_init(const char *port, bool enable_energy)
+int f511_init(const char *port)
 {
     unsigned char reply[80];
     int res;
@@ -451,13 +461,45 @@ int f511_init(const char *port, bool enable_energy)
         return -1;
     }
 
-    res = f511_set_energy_counting(fd, enable_energy);
+    res = f511_set_energy_counting(fd, true);
     if (res < 0) {
-        fprintf(stderr, "Error. Could not %s MCP energy counting\n", enable_energy ? "enable" : "disable");
+        fprintf(stderr, "Error. Could not enable MCP energy counting\n");
         return -1;
     }
 
     return fd;
+}
+
+// Reads the import active energy counter of channel 1 and the time right after the reading
+static int read_energy(int fd, uint64_t *energy_raw, int64_t *time_us)
+{
+    uint64_t energy_data[2];
+    struct timeval now;
+
+    if (f511_get_energy(&energy_data[0], &energy_data[1], fd) != 0) {
+        fprintf(stderr, "Error. Could not read the MCP energy counter\n");
+        return -1;
+    }
+    get_time(&now);
+
+    *energy_raw = energy_data[0];
+    *time_us = timeval_to_us(&now);
+    return 0;
+}
+
+static int energy_readings_to_uw(uint64_t previous_energy_raw, int64_t previous_time_us, uint64_t energy_raw, int64_t time_us, uint64_t *power_uw)
+{
+    if (energy_raw < previous_energy_raw) {
+        fprintf(stderr, "Error. MCP energy counter went backwards from %" PRIu64 " to %" PRIu64 ". Was energy counting reset by another process?\n", previous_energy_raw, energy_raw);
+        return -1;
+    }
+    if (time_us <= previous_time_us) {
+        fprintf(stderr, "Error. Time did not advance between two MCP energy readings: %" PRId64 " -> %" PRId64 "\n", previous_time_us, time_us);
+        return -1;
+    }
+
+    *power_uw = energy_delta_to_uw(energy_raw - previous_energy_raw, (uint64_t)(time_us - previous_time_us));
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -466,23 +508,25 @@ int main(int argc, char **argv) {
     bool check_system_flag = false;
     bool dump_range_registers = false;
     bool oneshot = false;
-    bool energy_mode = false;
-    struct timeval now;
+    bool power_mode = false;
     int fd;
-    int result;
-    uint32_t power_data[2]; // The MCP has two outlets where you can measure.
-    uint64_t energy_data[2];
+    uint64_t energy_raw;
+    uint64_t previous_energy_raw = 0;
+    int64_t time_us;
+    int64_t previous_time_us = 0;
+    uint64_t power_uw;
 
 
-    while ((c = getopt (argc, argv, "hi:dceox")) != -1) {
+    while ((c = getopt (argc, argv, "hi:dcpox")) != -1) {
         switch (c) {
         case 'h':
-            printf("Usage: %s [-h] [-m]\n\n",argv[0]);
+            printf("Usage: %s [-h] [-i milliseconds] [-c] [-p] [-o] [-x]\n\n",argv[0]);
+            printf("By default the cumulative import-active energy counter is output in uJ\n\n");
             printf("\t-h      : displays this help\n");
             printf("\t-i      : specifies the milliseconds sleep time that will be slept between measurements\n");
             printf("\t-c      : check system and exit\n");
-            printf("\t-e      : enable energy counting and read the import-active energy counter\n");
-            printf("\t-o      : Output only current value and exit (One-Shot)\n");
+            printf("\t-p      : output the average power in uW between two energy counter readings, -i milliseconds apart\n");
+            printf("\t-o      : Output only one value and exit (One-Shot). With -p the energy counter is read twice, -i milliseconds apart\n");
             printf("\t-x      : dump Range1 (0x00AE) and Range2 (0x00BE) register contents and exit\n");
             printf("\n");
             exit(0);
@@ -492,8 +536,8 @@ int main(int argc, char **argv) {
         case 'c':
             check_system_flag = true;
             break;
-        case 'e':
-            energy_mode = true;
+        case 'p':
+            power_mode = true;
             break;
         case 'o':
             oneshot = true;
@@ -510,7 +554,7 @@ int main(int argc, char **argv) {
     static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
     setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
-    fd = f511_init("/dev/ttyACM0", energy_mode);
+    fd = f511_init("/dev/ttyACM0");
 
     if(fd < 0) {
         fprintf(stderr, "Error. Connection could not be opened\n");
@@ -528,33 +572,41 @@ int main(int argc, char **argv) {
 
     f511_check_range_registers(fd);
 
-    if (oneshot) {
-        if (energy_mode) {
-            result = f511_get_energy(&energy_data[0], &energy_data[1], fd);
-            printf("%" PRIu64 "\n", (uint64_t)(((__uint128_t)energy_data[0] * 1000000u + ((__uint128_t)1 << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
-        } else {
-            result = f511_get_power(&power_data[0], &power_data[1], fd);
-            printf("%" PRIu64 "\n", (uint64_t)(((uint64_t)power_data[0] * 10000u + (1ull << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
+    if (power_mode) {
+        // The first reading is only the reference for the first power value
+        if (read_energy(fd, &previous_energy_raw, &previous_time_us) != 0) {
+            close(fd);
+            return 1;
         }
-    } else {
         while (1) {
-            if (energy_mode) {
-                result = f511_get_energy(&energy_data[0], &energy_data[1], fd);
-            } else {
-                result = f511_get_power(&power_data[0], &power_data[1], fd);
-            }
-            if(result != 0) {
-                fprintf(stderr, "Error. Result was not 0 but %d\n", result);
+            usleep(msleep_time*1000);
+            if (read_energy(fd, &energy_raw, &time_us) != 0
+                || energy_readings_to_uw(previous_energy_raw, previous_time_us, energy_raw, time_us, &power_uw) != 0) {
                 close(fd);
                 return 1;
             }
-            get_time(&now);
-
-            if (energy_mode) {
-                printf("%ld%06ld %" PRIu64 "\n", now.tv_sec, now.tv_usec, (uint64_t)(((__uint128_t)energy_data[0] * 1000000u + ((__uint128_t)1 << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
-            } else {
-                printf("%ld%06ld %" PRIu64 "\n", now.tv_sec, now.tv_usec, (uint64_t)(((uint64_t)power_data[0] * 10000u + (1ull << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
+            if (oneshot) {
+                printf("%" PRIu64 "\n", power_uw);
+                break;
             }
+            printf("%" PRId64 " %" PRIu64 "\n", time_us, power_uw);
+            fflush(stdout); // write the complete sample in one write() call
+            previous_energy_raw = energy_raw;
+            previous_time_us = time_us;
+        }
+    } else if (oneshot) {
+        if (read_energy(fd, &energy_raw, &time_us) != 0) {
+            close(fd);
+            return 1;
+        }
+        printf("%" PRIu64 "\n", energy_raw_to_uj(energy_raw));
+    } else {
+        while (1) {
+            if (read_energy(fd, &energy_raw, &time_us) != 0) {
+                close(fd);
+                return 1;
+            }
+            printf("%" PRId64 " %" PRIu64 "\n", time_us, energy_raw_to_uj(energy_raw));
             fflush(stdout); // write the complete sample in one write() call
             usleep(msleep_time*1000);
         }
