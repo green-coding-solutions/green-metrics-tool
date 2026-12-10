@@ -781,7 +781,7 @@ class ScenarioRunner:
             leftover_variables.update(re.findall(r'__GMT_VAR_\w+__', text_outside_variables))
             return value
 
-        def make_loader(replacer, usage_scenario_file):
+        def make_loader(replacer, usage_scenario_file, on_playwright_helper_include):
             class Loader(yaml.SafeLoader):
                 # Every scalar is constructed through this method: keys, values and the arguments of !include.
                 # This also applies to included files, as they are loaded with this Loader as well.
@@ -836,6 +836,10 @@ class ScenarioRunner:
 
                 filename = runner_join_paths(f"{GMT_ROOT_DIR}/templates/partials/", nodes[0], force_path_as_root=True, force_path_in_repo=False)
 
+                # Signalled here and not by searching the file text, as the filename may come from a usage scenario
+                # variable and is only known after the replacement
+                on_playwright_helper_include()
+
                 return loader.process_include(filename, nodes)
 
             def include(loader: Loader, node):
@@ -861,17 +865,17 @@ class ScenarioRunner:
             print("Working folder changed to ", self.__working_folder.as_posix())
 
 
+        def enable_playwright_ipc():
+            self.__include_playwright_ipc = True
+
         with open(usage_scenario_file, 'r', encoding='utf-8') as f:
             usage_scenario = f.read()
 
             Loader = make_loader(
                 replacer=replace_usage_scenario_variables,
                 usage_scenario_file=usage_scenario_file,
+                on_playwright_helper_include=enable_playwright_ipc,
             )
-
-            # must be here, bc if we put it in include_gmt_helper() we cannot access self.__ of the Runner anymore
-            if re.search(r'!include-gmt-helper gmt-playwright(?:-headful)?(?:-with-cache)?\.yml', usage_scenario):
-                self.__include_playwright_ipc = True
 
             # We can use load here as the Loader extends SafeLoader
             yml_obj = yaml.load(usage_scenario, Loader)
