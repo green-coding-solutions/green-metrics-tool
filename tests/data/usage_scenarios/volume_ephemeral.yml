@@ -1,0 +1,40 @@
+---
+name: Test ephemeral named volume
+author: Arne Tarara
+description: Named volume declared in top-level volumes is created by GMT for the run, shared between containers and removed afterwards
+
+services:
+  test-container:
+    build:
+      context: ../stress-application
+    image: gcb_stress
+    entrypoint: sleep infinity
+    container_name: test-container
+    volumes:
+      - gmt-test-ephemeral-volume:/tmp/ephemeral
+
+  test-container-2:
+    build:
+      context: ../stress-application
+    image: gcb_stress
+    entrypoint: sleep infinity
+    container_name: test-container-2
+    volumes:
+      - gmt-test-ephemeral-volume:/tmp/ephemeral-2
+
+volumes:
+  gmt-test-ephemeral-volume:
+
+flow:
+  - name: Write
+    container: test-container
+    commands:
+      - type: console
+        command: echo GMT_EPHEMERAL > /tmp/ephemeral/test-file
+        shell: sh
+
+  - name: Read
+    container: test-container-2
+    commands:
+      - type: console
+        command: grep -q GMT_EPHEMERAL /tmp/ephemeral-2/test-file

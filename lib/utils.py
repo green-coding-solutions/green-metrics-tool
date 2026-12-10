@@ -93,6 +93,18 @@ GMT_KANIKO_BUILD_CACHE_VOLUME = 'green-metrics-tool_kaniko-build-cache'
 # shared by container_name() and that cleanup fixture, so both sides always agree.
 GMT_TEST_CONTAINER_MARKER = 'gmt-test'
 
+# Labels attached to every container GMT starts. They are attached on creation, so also a container
+# that failed to start is labeled. ScenarioRunner.cleanup() reaps containers by these labels.
+# The run marker is only set under pytest-xdist, so that parallel workers only reap their own containers.
+GMT_CONTAINER_LABEL = 'green-metrics-tool.container'
+GMT_RUN_MARKER_LABEL = 'green-metrics-tool.run-marker'
+
+def container_labels():
+    labels = ['--label', f"{GMT_CONTAINER_LABEL}=true"]
+    if worker_id := get_test_worker_id():
+        labels += ['--label', f"{GMT_RUN_MARKER_LABEL}={worker_id}"]
+    return labels
+
 def get_test_worker_id():
     # pytest-xdist sets this to 'gw0', 'gw1', ... in each worker process, and leaves it
     # unset when pytest is run without -n (or when not running under pytest at all).
@@ -315,15 +327,6 @@ def is_secret_usage_scenario_variable(key):
     the __GMT_VAR_SECRET_*__ convention.
     """
     return SECRET_USAGE_SCENARIO_VARIABLE_RE.fullmatch(key) is not None
-
-def quote_for_single_quotes(value):
-    """
-    Escape a value so it can be placed inside a single-quoted POSIX shell string, as done by the
-    __GMT_VAR_*__|quote modifier in a usage_scenario: '__GMT_VAR_PROMPT__|quote'.
-    Each ' closes the quoted string, adds a double-quoted ' and reopens it, like shlex.quote() does.
-    The surrounding single quotes must be put in the usage_scenario itself.
-    """
-    return value.replace("'", "'\"'\"'")
 
 def encrypt_secret_usage_scenario_variables(usage_scenario_variables):
     """

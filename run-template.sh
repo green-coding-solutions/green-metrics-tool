@@ -26,6 +26,9 @@ elif [[ "$1" == "ai" ]]; then
       echo "Please supply the prompt as second argument in single quotes. Example: 'How cool is the GMT?' "
       exit 1
     fi
+    # The template uses the external volume 'ollama' as persistent model cache. GMT never creates external volumes.
+    # docker volume create is a no-op if the volume already exists
+    docker volume create ollama > /dev/null
     if [[ -n "${3-}" && "${3-}" == '--quick' ]]; then
         python3 "${GMT_ROOT_DIR}/runner.py" --uri ${GMT_ROOT_DIR} --filename 'templates/ai/usage_scenario.yml' --variable __GMT_VAR_MODEL__="gemma3:1b" --variable __GMT_VAR_PROMPT__="${2}"  --dev-no-sleeps --dev-no-system-checks --dev-cache-build --allow-unsafe ${4-} ${5-} ${6-} ${7-} ${8-}
     else

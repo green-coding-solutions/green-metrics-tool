@@ -52,3 +52,30 @@ class TestYML(unittest.TestCase):
         runner = ScenarioRunner(name=name, uri=GMT_DIR, uri_type='folder', filename=test_root_file, dev_no_system_checks=['check_steal_time'])
         runner._checkout_repository() # We need to do this to setup the file paths correctly
         self.assertRaises(ValueError, runner._load_yml_file)
+
+    def test_include_gmt_helper_literal_enables_playwright_ipc(self):
+        runner = ScenarioRunner(name='test_' + utils.randomword(12), uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/include_gmt_helper_literal.yml', dev_no_system_checks=['check_steal_time'])
+        runner._checkout_repository() # We need to do this to setup the file paths correctly
+
+        runner._load_yml_file()
+
+        self.assertIn('gmt-playwright-nodejs', runner._usage_scenario_original['services'])
+        self.assertTrue(runner._ScenarioRunner__include_playwright_ipc)
+
+    def test_include_gmt_helper_from_variable_enables_playwright_ipc(self):
+        # The filename is only known after the variable is replaced, so the file text does not contain it
+        runner = ScenarioRunner(name='test_' + utils.randomword(12), uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/include_gmt_helper_variable.yml', dev_no_system_checks=['check_steal_time'], usage_scenario_variables={'__GMT_VAR_HELPER__': 'gmt-playwright.yml'})
+        runner._checkout_repository() # We need to do this to setup the file paths correctly
+
+        runner._load_yml_file()
+
+        self.assertIn('gmt-playwright-nodejs', runner._usage_scenario_original['services'])
+        self.assertTrue(runner._ScenarioRunner__include_playwright_ipc)
+
+    def test_plain_include_does_not_enable_playwright_ipc(self):
+        runner = ScenarioRunner(name='test_' + utils.randomword(12), uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/import_one_root.yml', dev_no_system_checks=['check_steal_time'])
+        runner._checkout_repository() # We need to do this to setup the file paths correctly
+
+        runner._load_yml_file()
+
+        self.assertFalse(runner._ScenarioRunner__include_playwright_ipc)

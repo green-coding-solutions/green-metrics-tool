@@ -1,0 +1,21 @@
+---
+name: Test undeclared named volume
+author: Arne Tarara
+description: Named volume only referenced in a service but not declared in the top-level volumes key. GMT must never create it
+
+services:
+  test-container:
+    build:
+      context: ../stress-application
+    image: gcb_stress
+    entrypoint: sleep infinity
+    container_name: test-container
+    volumes:
+      - __GMT_VAR_VOLUME__
+
+flow:
+  - name: Stress
+    container: test-container
+    commands:
+      - type: console
+        command: echo 1

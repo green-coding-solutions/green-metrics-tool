@@ -1,0 +1,22 @@
+---
+name: Test Stress
+author: Dan Mateas
+description: test
+
+services:
+  test-container:
+    image: gcb_stress
+    entrypoint: sleep infinity
+    build:
+      context: ../stress-application
+    environment:
+      MY_TEXT: __GMT_VAR_TEXT__
+
+flow:
+  - name: Stress
+    container: test-container
+    commands:
+      - type: console
+        shell: sh
+        command: printf '%s' "$MY_TEXT"
+        note: Printing variable from the environment

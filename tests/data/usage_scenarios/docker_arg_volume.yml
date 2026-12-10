@@ -1,0 +1,19 @@
+---
+name: Docker arg volume test
+author: Arne Tarara
+description: Volume mounts are never allowed in docker-run-args
+
+services:
+  test:
+    image: alpine
+    entrypoint: sleep infinity
+    docker-run-args:
+      - __GMT_VAR_ARG__
+
+flow:
+  - name: Small-Test
+    container: test
+    commands:
+      - type: console
+        command: echo "Volume mounts in docker-run-args should be rejected. You should never see this"
+        shell: /bin/sh

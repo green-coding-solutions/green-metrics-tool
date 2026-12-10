@@ -223,3 +223,32 @@ def test_flow_runs_on_host_only_for_yaml_null():
     # the literal string 'None' is a valid container name and must not trigger host execution
     assert flow_runs_on_host({'name': 'flow', 'container': 'None'}) is False
     assert flow_runs_on_host({'name': 'flow', 'container': 'my-container'}) is False
+
+
+def _volumes_usage_scenario(volumes):
+    usage_scenario_path = os.path.join(CURRENT_DIR, '../data/usage_scenarios/schema_checker/schema_checker_valid.yml')
+    with open(usage_scenario_path, encoding='utf8') as file:
+        usage_scenario = yaml.safe_load(file)
+    usage_scenario['volumes'] = volumes
+    return usage_scenario
+
+@pytest.mark.parametrize('volumes', [
+    'my-volume',
+    {'my-volume': None},
+    {'my-volume': None, 'my_other_volume': {'external': True}},
+    {'my-volume': {'external': False}},
+])
+def test_schema_checker_volumes_valid(volumes):
+    SchemaChecker(validate_compose_flag=True).check_usage_scenario(_volumes_usage_scenario(volumes))
+
+@pytest.mark.parametrize('volumes, expected_error', [
+    ('my/volume', 'my/volume does not use valid characters! (a-zA-Z0-9_-)'),
+    ({'my.volume': None}, 'my.volume does not use valid characters! (a-zA-Z0-9_-)'),
+    ({'../escape': None}, '../escape does not use valid characters! (a-zA-Z0-9_-)'),
+    ({'my-volume': {'external': 'yes'}}, "volumes modifier 'external' of volume 'my-volume' must be boolean"),
+    ({'my-volume': 'external'}, "volume 'my-volume' must either have no value or a dictionary as value"),
+])
+def test_schema_checker_volumes_invalid(volumes, expected_error):
+    with pytest.raises(SchemaError) as e:
+        SchemaChecker(validate_compose_flag=True).check_usage_scenario(_volumes_usage_scenario(volumes))
+    assert expected_error in str(e.value), Tests.assertion_info(expected_error, str(e.value))
