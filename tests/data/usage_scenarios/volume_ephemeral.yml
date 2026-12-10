@@ -30,7 +30,8 @@ flow:
     container: test-container
     commands:
       - type: console
-        command: sh -c 'echo GMT_EPHEMERAL > /tmp/ephemeral/test-file'
+        command: echo GMT_EPHEMERAL > /tmp/ephemeral/test-file
+        shell: sh
 
   - name: Read
     container: test-container-2
