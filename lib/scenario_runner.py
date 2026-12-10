@@ -2163,11 +2163,14 @@ class ScenarioRunner:
                 # CalledProcessError only stringifies the command and the returncode, so the reason docker
                 # refused the container would never show up in the logs. We print it separately.
                 print(TerminalColors.FAIL, f"\nCould not start container '{container_name}'\n\n========== Stdout ==========\n{utils.filter_sensitive_data(ps.stdout)}\n\n========== Stderr ==========\n{utils.filter_sensitive_data(ps.stderr)}", TerminalColors.ENDC, file=sys.stderr)
+                # The argv carries the replaced usage scenario variables, secrets included. str() of the exception
+                # repr()-escapes the list elements (e.g. a newline becomes \n), so a secret could no longer be
+                # matched once the exception is formatted. Hence the structure is filtered before it goes in.
                 raise subprocess.CalledProcessError(
                             ps.returncode,
-                            docker_run_string,
-                            output=ps.stdout,
-                            stderr=ps.stderr
+                            utils.filter_sensitive_data_structure(docker_run_string),
+                            output=utils.filter_sensitive_data(ps.stdout),
+                            stderr=utils.filter_sensitive_data(ps.stderr)
                         )
 
             container_id = ps.stdout.strip()

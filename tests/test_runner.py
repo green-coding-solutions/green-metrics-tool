@@ -762,6 +762,26 @@ def test_usage_scenario_secret_variable_is_redacted_from_run_logs():
     assert secret_value not in logged
     assert logged.count(utils.REDACTED) == 3
 
+def test_usage_scenario_multiline_secret_variable_is_redacted_when_docker_run_fails():
+    # str(CalledProcessError) repr()-escapes the argv, which turns the newline into \n. If the argv was only
+    # filtered after formatting, the escaped secret would not match anymore and end up in the exception log
+    secret_value = 'first-line-secret\nsecond-line-secret'
+
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/invalid_container_name_with_secret_variable.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, dev_no_phase_stats=True, usage_scenario_variables={'__GMT_VAR_SECRET_PASSWORD__': secret_value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err), pytest.raises(subprocess.CalledProcessError) as e:
+        runner.run()
+
+    assert e.value.returncode == 125, Tests.assertion_info('returncode: 125', e.value.returncode)
+    assert f"MY_SECRET={utils.REDACTED}" in e.value.cmd, Tests.assertion_info('redacted env in cmd', e.value.cmd)
+    assert 'line-secret' not in str(e.value), Tests.assertion_info('no secret in str(exc)', str(e.value))
+
+    logs = DB().fetch_one('SELECT logs FROM runs WHERE id = %s', params=(runner._run_id,))[0]
+    assert 'line-secret' not in json.dumps(logs), Tests.assertion_info('no secret in run logs', logs)
+    assert 'line-secret' not in out.getvalue() + err.getvalue()
+
 ## Check if metrics provider are already running
 # Starts real metric providers with dev_no_system_checks=False, so it must never overlap with any
 # other test that also starts real metric providers - see the comment on pytestmark in
