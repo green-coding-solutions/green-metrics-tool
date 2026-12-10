@@ -8,6 +8,11 @@ services:
     image: ollama/ollama:latest
     docker-run-args:
       - -v ollama:/root/.ollama
+    # The prompt is passed as environment variable and used as "$PROMPT" in the shell command below.
+    # So it can contain quotes and newlines without being interpreted by the shell.
+    environment:
+      MODEL: __GMT_VAR_MODEL__
+      PROMPT: __GMT_VAR_PROMPT__
 
 flow:
   - name: Download model
@@ -34,6 +39,6 @@ flow:
       - type: console
         shell: bash
         command: >-
-          ollama run --nowordwrap '__GMT_VAR_MODEL__|quote' '__GMT_VAR_PROMPT__|quote'
+          ollama run --nowordwrap "$MODEL" "$PROMPT"
         read-notes-stdout: true
         log-stdout: true

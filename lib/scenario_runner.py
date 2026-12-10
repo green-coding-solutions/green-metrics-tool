@@ -74,6 +74,9 @@ def arrows(text):
 
 HOST_EXECUTION_DETAIL_NAME = '[HOST]'
 
+# Max size in bytes of a KEY=value environment string. Linux limits it to 128 KiB including the terminating NUL byte (MAX_ARG_STRLEN)
+MAX_ENV_VAR_SIZE = 128 * 1024 - 1
+
 def validate_usage_scenario_variables(usage_scenario_variables):
     for key, _ in usage_scenario_variables.items():
         if not re.fullmatch(r'__GMT_VAR_[\w]+__', key):
@@ -233,8 +236,6 @@ class ScenarioRunner:
             if not utils.is_secret_usage_scenario_variable(key):
                 continue
             sensitive_values.append(value)
-            # The |quote modifier puts an escaped form of the value into the usage_scenario, which must be redacted as well
-            sensitive_values.append(utils.quote_for_single_quotes(value))
         utils.register_sensitive_values(sensitive_values)
         self._carbon_simulation = carbon_simulation
         self._category_ids = set(category_ids) if category_ids else None # deduplicate
@@ -757,20 +758,21 @@ class ScenarioRunner:
         usage_scenario_variables = self.__usage_scenario_variables_resolved
         # Longest names first, so that a variable whose name is a prefix of another one cannot take its match
         variables_regex = re.compile(
-            '(' + '|'.join(re.escape(key) for key in sorted(usage_scenario_variables, key=len, reverse=True)) + r')(\|quote)?'
+            '|'.join(re.escape(key) for key in sorted(usage_scenario_variables, key=len, reverse=True))
         ) if usage_scenario_variables else None
         leftover_variables = set()
+        removed_quote_modifiers = set()
 
         def replace_variable(match):
-            key = match.group(1)
+            key = match.group(0)
             self.__usage_scenario_variables_used_buffer.discard(key)
-            if match.group(2): # |quote modifier
-                return utils.quote_for_single_quotes(usage_scenario_variables[key])
             return usage_scenario_variables[key]
 
         def replace_usage_scenario_variables(value):
             if '__GMT_VAR_' not in value:
                 return value
+            # The |quote modifier was removed. Without this check it would silently end up in the command as text
+            removed_quote_modifiers.update(re.findall(r'__GMT_VAR_\w+__\|quote', value))
             text_outside_variables = value
             if variables_regex:
                 text_outside_variables = variables_regex.sub('', value)
@@ -877,6 +879,9 @@ class ScenarioRunner:
             #Check that all variables have been replaced. Comments are not checked, as they are not part of the parsed yml
             if leftover_variables:
                 raise ValueError(f"Unreplaced leftover variables are still in usage_scenario: {sorted(leftover_variables)}. Please add variables when submitting run.")
+
+            if removed_quote_modifiers:
+                raise ValueError(f"The |quote modifier is not supported anymore: {sorted(removed_quote_modifiers)}. Put the variable into the environment of the service and use it as \"$NAME\" in a command with a shell instead.")
 
             if len(self.__usage_scenario_variables_used_buffer) > 0:
                 raise ValueError(f"Usage Scenario Variables '{self.__usage_scenario_variables_used_buffer}' was not used in usage scenario. Please remove it or add it to the usage scenario.")
@@ -1849,13 +1854,13 @@ class ScenarioRunner:
                         continue # do not add to append string if not conformant
 
                     # Check the value of the environment var
-                    # We only forbid long values (>1024), every character is allowed.
-                    # The value is directly passed to the container and is not evaluated on the host system, so there is no security related reason to forbid special characters.
-                    if not self._allow_unsafe and len(env_value) > 1024:
-                        if self._skip_unsafe:
-                            print(TerminalColors.WARNING, arrows(f"Found environment var value with size {len(env_value)} (max allowed length is 1024) - Skipping env var '{env_key}'"), TerminalColors.ENDC)
-                            continue
-                        env_var_check_errors.append(f"- value of environment var '{env_key}' is too long {len(env_value)} (max allowed length is 1024) - Maybe consider using --allow-unsafe or --skip-unsafe")
+                    # Every character is allowed. The value is directly passed to the container and is not evaluated on the host system, so there is no security related reason to forbid special characters.
+                    # Linux limits a single argument or environment string (KEY=value) to 128 KiB including the terminating NUL byte (MAX_ARG_STRLEN).
+                    # A longer one can neither be passed to docker run nor to the processes in the container. This is thus always an error, also with
+                    # --allow-unsafe or --skip-unsafe, as skipping the variable would silently measure something else than intended.
+                    env_var_size = len(f"{env_key}={env_value}".encode('UTF-8'))
+                    if env_var_size > MAX_ENV_VAR_SIZE:
+                        env_var_check_errors.append(f"- environment var '{env_key}' is too large: {env_var_size} bytes as {env_key}=<value> (max allowed size is {MAX_ENV_VAR_SIZE} bytes, which is 128 KiB minus the terminating NUL byte). This is a limit of Linux and cannot be lifted with --allow-unsafe or --skip-unsafe")
                         continue # do not add to append string if not conformant
 
                     docker_run_string.append('-e')

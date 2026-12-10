@@ -75,14 +75,14 @@ def test_env_variable_allowed_characters():
         assert 'TEST2_ALLOWED=http://localhost:8080' in env_var_output, Tests.assertion_info('TEST2_ALLOWED=http://localhost:8080', env_var_output)
         assert 'TEST3_ALLOWED=example.com' in env_var_output, Tests.assertion_info('TEST3_ALLOWED=example.com', env_var_output)
 
-# Test too long values
-def test_env_variable_too_long():
+# Test forbidden keys
+def test_env_variable_forbidden_key():
     runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/env_vars_stress_forbidden.yml', dev_no_system_checks=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_sleeps=True, dev_cache_build=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
     with pytest.raises(RuntimeError) as e:
         with Tests.RunUntilManager(runner) as context:
             context.run_until('setup_services')
 
-    assert "- value of environment var 'TEST_TOO_LONG' is too long 1025 (max allowed length is 1024) - Maybe consider using --allow-unsafe or --skip-unsafe" == str(e.value), Tests.assertion_info("Env var value is too long", str(e.value))
+    assert "- key 'TEST-FORBIDDEN-KEY' has wrong format. Only ^[A-Za-z_]+[A-Za-z0-9_]*$ is allowed - Maybe consider using --allow-unsafe or --skip-unsafe" == str(e.value), Tests.assertion_info("Env var key has wrong format", str(e.value))
 
 # Test skip_unsafe=true
 def test_env_variable_skip_unsafe_true():
@@ -92,9 +92,9 @@ def test_env_variable_skip_unsafe_true():
         context.run_until('setup_services')
         env_var_output = get_env_vars()
 
-    # Only allowed values should be in env vars, forbidden ones should be skipped
+    # Only allowed keys should be in env vars, forbidden ones should be skipped
     assert 'TEST_ALLOWED' in env_var_output, Tests.assertion_info('TEST_ALLOWED in env vars', env_var_output)
-    assert 'TEST_TOO_LONG' not in env_var_output, Tests.assertion_info('TEST_TOO_LONG not in env vars', env_var_output)
+    assert 'TEST-FORBIDDEN-KEY' not in env_var_output, Tests.assertion_info('TEST-FORBIDDEN-KEY not in env vars', env_var_output)
 
 # Test allow_unsafe=true
 def test_env_variable_allow_unsafe_true():
@@ -103,9 +103,31 @@ def test_env_variable_allow_unsafe_true():
         context.run_until('setup_services')
         env_var_output = get_env_vars()
 
-    # Both allowed and forbidden values should be in env vars
+    # Both allowed and forbidden keys should be in env vars
     assert 'TEST_ALLOWED' in env_var_output, Tests.assertion_info('TEST_ALLOWED in env vars', env_var_output)
-    assert 'TEST_TOO_LONG' in env_var_output, Tests.assertion_info('TEST_TOO_LONG in env vars', env_var_output)
+    assert 'TEST-FORBIDDEN-KEY' in env_var_output, Tests.assertion_info('TEST-FORBIDDEN-KEY in env vars', env_var_output)
+
+# Test values up to the Linux limit: TEST_LARGE=<value> may be at most 128 KiB minus the terminating NUL byte
+def test_env_variable_max_size():
+    value = 'a' * (128 * 1024 - 1 - len('TEST_LARGE='))
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/env_vars_stress_too_large.yml', usage_scenario_variables={'__GMT_VAR_VALUE__': value}, dev_no_system_checks=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_sleeps=True, dev_cache_build=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+    with Tests.RunUntilManager(runner) as context:
+        context.run_until('setup_services')
+        env_var_output = get_env_vars()
+
+    assert f"TEST_LARGE={value}\n" in env_var_output, Tests.assertion_info('TEST_LARGE with max size in env vars', f"{len(env_var_output)} bytes of env output")
+
+# Test too large values. This is a limit of Linux, so neither --allow-unsafe nor --skip-unsafe may lift or silently skip it
+@pytest.mark.parametrize('unsafe_args', [{}, {'skip_unsafe': True}, {'allow_unsafe': True}])
+def test_env_variable_too_large(unsafe_args):
+    value = 'ä' * (64 * 1024) # 2 bytes each in UTF-8, so 128 KiB. The size is counted in bytes, not characters
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/env_vars_stress_too_large.yml', usage_scenario_variables={'__GMT_VAR_VALUE__': value}, **unsafe_args, dev_no_system_checks=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_sleeps=True, dev_cache_build=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+    with pytest.raises(RuntimeError) as e:
+        with Tests.RunUntilManager(runner) as context:
+            context.run_until('setup_services')
+
+    expected = f"- environment var 'TEST_LARGE' is too large: {128 * 1024 + len('TEST_LARGE=')} bytes as TEST_LARGE=<value> (max allowed size is 131071 bytes, which is 128 KiB minus the terminating NUL byte). This is a limit of Linux and cannot be lifted with --allow-unsafe or --skip-unsafe"
+    assert expected == str(e.value), Tests.assertion_info(expected, str(e.value))
 
 # labels: [object] (optional)
 # Key-Value pairs for labels on the container

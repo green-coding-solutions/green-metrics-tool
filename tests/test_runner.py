@@ -668,25 +668,10 @@ def test_usage_scenario_variable_replacement_done_correctly():
 
     assert runner._usage_scenario_original['flow'][0]['commands'][0]['command'] == 'stress-ng -c 1 -t 1 -q'
 
-def test_usage_scenario_variable_quote_modifier():
-
-    value = '''This is a "string for ' me to know.'''
-
-    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_quoted_variables.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_TEXT__': value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
-
-    with Tests.RunUntilManager(runner) as context:
-        context.run_until('setup_services')
-
-    # the plain variable is replaced as is ...
-    assert runner._usage_scenario_original['services']['test-container']['environment']['MY_TEXT'] == value
-
-    # ... and the |quote one is escaped so that the shell gets back the original value as one argument
-    command = runner._usage_scenario_original['flow'][0]['commands'][0]['command']
-    assert command == '''echo 'This is a "string for '"'"' me to know.\''''
-    assert subprocess.check_output(['sh', '-c', command], encoding='UTF-8') == f"{value}\n"
-
 @pytest.mark.parametrize('value', [
     'First line\n  second line: indented # not a comment\n\nlast line',
+    '''This is a "string for ' me to know.''',
+    "it's $HOME `id` $(id) \\ ; | & *",
     '"starts with a quote',
     "key: value # comment",
     '- not a list item',
@@ -695,29 +680,28 @@ def test_usage_scenario_variable_quote_modifier():
     '',
     'contains __GMT_VAR_TEXT__ and __GMT_VAR_NOT_GIVEN__ itself',
 ])
-def test_usage_scenario_variable_value_is_never_parsed_as_yaml(value):
+def test_usage_scenario_variable_value_reaches_shell_unchanged(value):
 
-    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_quoted_variables.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_TEXT__': value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_variable_in_env.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_TEXT__': value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
 
     with Tests.RunUntilManager(runner) as context:
         context.run_until('setup_services')
+        command = runner._usage_scenario_original['flow'][0]['commands'][0]['command']
+        output = subprocess.check_output(['docker', 'exec', container_name('test-container'), 'sh', '-c', command], encoding='UTF-8')
 
     # the value is put into the parsed yml as is: no YAML breakage, no type conversion and no second replacement ...
     assert runner._usage_scenario_original['services']['test-container']['environment']['MY_TEXT'] == value
 
-    # ... and the |quote form also keeps line breaks, so that the shell gets back the original value as one argument
-    command = runner._usage_scenario_original['flow'][0]['commands'][0]['command']
-    assert command == f"echo '{utils.quote_for_single_quotes(value)}'"
-    assert subprocess.check_output(['sh', '-c', command], encoding='UTF-8') == f"{value}\n"
+    # ... and used as "$MY_TEXT" the shell gets back exactly the original value as one argument, newlines included
+    assert output == value
 
-def test_usage_scenario_secret_variable_quoted_form_is_redacted():
+def test_usage_scenario_variable_removed_quote_modifier():
 
-    secret_value = "my-super-secret-pass'word"
+    with pytest.raises(ValueError) as e:
+        runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_removed_quote_modifier.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_TEXT__': 'text'}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+        runner.run()
 
-    # instantiating the runner registers the secret, so anything it logs afterwards gets scrubbed
-    ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_secret_variables.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_SECRET_PASSWORD__': secret_value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
-
-    assert utils.filter_sensitive_data(f"echo '{utils.quote_for_single_quotes(secret_value)}'") == f"echo '{utils.REDACTED}'"
+    assert "The |quote modifier is not supported anymore: ['__GMT_VAR_TEXT__|quote']" in str(e.value)
 
 def test_usage_scenario_secret_variable_replaced_but_never_stored_in_plaintext():
 
