@@ -302,6 +302,8 @@ class ScenarioRunner:
         self.__containers = {}
         self.__networks = []
         self.__network_name_map = {} # raw YAML network name -> actual (worker-suffixed) docker network name
+        self.__volumes = [] # ephemeral docker volumes created by GMT for this run. Removed in cleanup()
+        self.__volume_name_map = {} # raw YAML volume name -> actual unique docker volume name (ephemeral volumes only)
         self.__ps_to_kill = []
         self.__ps_to_read = []
         self.__metric_providers = []
@@ -1577,15 +1579,22 @@ class ScenarioRunner:
         # This call is guarded with --allow-unsafe bc volume information reveals host filesystem paths
         # and potentially also volumes from other users can be probed through this
         if not self._skip_volume_inspect and self._allow_unsafe and platform.system() not in ('Darwin', 'Windows'):
-            for volume in self.__usage_scenario.get('volumes', {}):
+            ephemeral_volumes = self._get_ephemeral_volume_names()
+            for volume in self._get_declared_volumes():
+                # Ephemeral volumes are only created in [BOOT] and are thus empty / not yet existing at this point
+                if volume in ephemeral_volumes:
+                    continue
+                # A missing volume is not an inspection problem. If it is mounted, setting up the service fails with a clear error
+                ps = subprocess.run(
+                    ['docker', 'volume', 'inspect', self._resolve_volume_name(volume), '--format={{.Mountpoint}}'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='UTF-8', errors='replace', check=False
+                )
+                if ps.returncode != 0:
+                    continue
                 # This will report bogus values on macOS sadly that do not align with "docker images" size info ...
                 try:
                     output = subprocess.check_output(
-                        ['docker', 'volume', 'inspect', volume, '--format={{.Mountpoint}}'],
-                        encoding='UTF-8', errors='replace'
-                    )
-                    output = subprocess.check_output(
-                        ['du', '-s', '-b', output.strip()],
+                        ['du', '-s', '-b', ps.stdout.strip()],
                         encoding='UTF-8', errors='replace'
                     )
 
@@ -1640,6 +1649,75 @@ class ScenarioRunner:
             subprocess.run(['docker', 'network', 'create', network], check=True)
             self.__networks.append(network)
             self.__join_default_network = True
+
+    def _get_declared_volumes(self):
+        # Top-level 'volumes' can either be a dict of volume names or a single volume name as string
+        volumes = self.__usage_scenario.get('volumes', {})
+        if isinstance(volumes, str):
+            return {volumes: None}
+        return volumes or {}
+
+    def _is_allow_listed_volume(self, volume):
+        return volume in self._allowed_volume_mounts or f"{volume},readonly" in self._allowed_volume_mounts
+
+    def _get_ephemeral_volume_names(self):
+        # A named volume is ephemeral if it is declared in the top-level 'volumes' key, not marked as external
+        # and not allow-listed for the user. GMT creates it under a unique name at the start of the run and removes it in cleanup().
+        # Allow-listed and external volumes must already exist on the machine and are never created or removed by GMT.
+        ephemeral = []
+        for volume, volume_config in self._get_declared_volumes().items():
+            if isinstance(volume_config, dict) and volume_config.get('external', False) is True:
+                continue
+            if self._is_allow_listed_volume(volume):
+                continue
+            ephemeral.append(volume)
+        return ephemeral
+
+    def _resolve_volume_name(self, volume):
+        # Single source of truth to translate a raw YAML volume name into the actual docker volume name.
+        # Every place that hands a volume name to docker must go through this function.
+        return self.__volume_name_map.get(volume, volume)
+
+    def _check_named_volume_exists(self, volume, service_name):
+        # Pre-existing volumes (allow-listed or external) must exist. docker would otherwise silently create
+        # a volume that lingers on the system
+        ps = subprocess.run(
+            ["docker", "volume", "inspect", volume],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding='UTF-8',
+            errors='replace'
+        )
+        if ps.returncode != 0:
+            raise RuntimeError(f"Could not find volume '{volume}' locally from service: {service_name}. The volume must be created manually before it can be loaded. GMT does not create named volumes. - Error from Docker: {ps.stderr}")
+
+    def _setup_volumes(self):
+        ephemeral_volumes = self._get_ephemeral_volume_names()
+        if not ephemeral_volumes:
+            return
+
+        print(TerminalColors.HEADER, '\nSetting up ephemeral volumes', TerminalColors.ENDC)
+
+        # Docker volumes can neither be renamed nor aliased. Containers only see the mount target though,
+        # so we create the volume under a unique name per run to never collide with volumes already present
+        # on the machine or with volumes of concurrent runs. Same approach as docker compose (<project>_<volume>).
+        run_marker = uuid.uuid4().hex[:12]
+        for volume in ephemeral_volumes:
+            resolved_volume = utils.container_name(f"gmt_{run_marker}_{volume}")
+            print('Creating volume: ', resolved_volume)
+            # remove first if present to not get error, but do not make check=True
+            subprocess.run(['docker', 'volume', 'rm', '-f', resolved_volume], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.check_output(
+                ['docker', 'volume', 'create',
+                    '--label', 'gmt.ephemeral=true',
+                    '--label', f"gmt.run_id={self._run_id}",
+                    '--label', f"gmt.volume={volume}",
+                    resolved_volume],
+                encoding='UTF-8', errors='replace'
+            )
+            self.__volumes.append(resolved_volume)
+            self.__volume_name_map[volume] = resolved_volume
 
     def _order_services(self, services):
         names_ordered = []
@@ -1701,7 +1779,7 @@ class ScenarioRunner:
 
             # docker_run_string must stay as list, cause this forces items to be quoted and escaped and prevents
             # injection of unwawnted params
-            docker_run_string = ['docker', 'run', '-d', '--name', container_name]
+            docker_run_string = ['docker', 'run', '-d', '--name', container_name, *utils.container_labels()]
 
 
             repo_mount_path = service.get('folder-destination', '/tmp/repo')
@@ -1733,7 +1811,11 @@ class ScenarioRunner:
                     for volume in service['volumes']:
                         docker_run_string.append('-v') # since the volume can be bind or anonymous we use the more flexible -v syntax here
                         vol = host_platform.split_volume_spec(volume, 1) # there might be an :ro etc at the end, so only split once
-                        if not Path(vol[0]).is_absolute(): # we have a bind-mount with relative path
+                        if vol[0] in self._get_declared_volumes(): # named volume declared in the top-level volumes key
+                            if vol[0] not in self.__volume_name_map: # external volume. Ephemeral ones were already created by GMT
+                                self._check_named_volume_exists(vol[0], service_name)
+                            docker_run_string.append(f"{self._resolve_volume_name(vol[0])}:{vol[1]}")
+                        elif not Path(vol[0]).is_absolute(): # we have a bind-mount with relative path
                             path = Path(self.__working_folder, vol[0]).resolve()
                             if not path.exists():
                                 raise RuntimeError(f"Service '{service_name}' volume path does not exist: {path}")
@@ -1768,22 +1850,17 @@ class ScenarioRunner:
                             if mount_string in self._allowed_volume_mounts:
                                 if not Path(mount_src).is_absolute() and not mount_src.startswith(('.', '..')): # volume case. should exist
                                     mount_type = 'volume'
-                                    ps = subprocess.run(
-                                        ["docker", "volume", "inspect", mount_src],
-                                        check=False,
-                                        stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.PIPE,
-                                        encoding='UTF-8',
-                                        errors='replace'
-                                    )
-                                    if ps.returncode != 0:
-                                        raise RuntimeError(f"Could not find volume '{mount_src}' locally from service: {service_name}. The volume must be created manually before it can be loaded. GMT does not create named volumes. - Error from Docker: {ps.stderr}")
+                                    self._check_named_volume_exists(mount_src, service_name)
 
                                 else: # path case. Check path if on machine as -v will create folder otherwise
                                     mount_type = 'bind'
                                     if not Path(mount_src).is_absolute():
                                         raise ValueError(f"Mount path in allow listed volume mounts must be absolute. Value was: {mount_src}")
                                     mount_src = Path(mount_src).resolve(strict=True).as_posix()
+
+                            elif mount_src in self.__volume_name_map: # ephemeral named volume created by GMT for this run. read-write is allowed
+                                mount_type = 'volume'
+                                mount_src = self._resolve_volume_name(mount_src)
 
                             else:
                                 mount_type = 'bind'
@@ -1824,6 +1901,10 @@ class ScenarioRunner:
 
             if 'docker-run-args' in service:
                 for arg in service['docker-run-args']:
+                    # Volumes must always go through the service 'volumes' key, as only there names are mapped to ephemeral volumes
+                    # and checked against the allow list. Otherwise docker would create volumes that linger on the system.
+                    if any(re.fullmatch(r'(-v|--volume|--mount)(=.*)?|-v.+', part, re.DOTALL) for part in shlex.split(arg)):
+                        raise RuntimeError(f"Argument '{arg}' is not allowed in the docker-run-args list. Volume mounts (-v, --volume, --mount) are never allowed here. Please use the 'volumes' key of the service instead.")
                     if self._allow_unsafe or any(re.fullmatch(allow_item, arg) for allow_item in self._allowed_run_args):
                         docker_run_string.extend(shlex.split(arg))
                     else:
@@ -3134,6 +3215,33 @@ class ScenarioRunner:
             self._post_process(index+1)
             raise exc
 
+    def _reap_gmt_containers(self):
+        # Removes all containers started by GMT, including containers that failed to start and are thus
+        # not tracked in self.__containers. Containers not started by GMT (e.g. dev containers) are never touched.
+        # Under pytest-xdist only the containers of the own worker are reaped. Otherwise all GMT containers
+        # that do NOT carry a run marker, so that containers of xdist test workers are left alone.
+        if worker_id := utils.get_test_worker_id():
+            ps = subprocess.run(
+                ['docker', 'ps', '-aq', '--filter', f"label={utils.GMT_RUN_MARKER_LABEL}={worker_id}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=True
+            )
+            container_ids = ps.stdout.split()
+        else:
+            ps = subprocess.run(
+                ['docker', 'ps', '-a', '--filter', f"label={utils.GMT_CONTAINER_LABEL}",
+                    '--format', f"{{{{.ID}}}}\t{{{{.Label \"{utils.GMT_RUN_MARKER_LABEL}\"}}}}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=True
+            )
+            # docker filters cannot express "label is absent", so we filter on the run marker here
+            container_ids = []
+            for line in ps.stdout.splitlines():
+                container_id, _, run_marker = line.partition('\t')
+                if container_id and not run_marker.strip():
+                    container_ids.append(container_id)
+
+        for container_id in container_ids:
+            subprocess.run(['docker', 'rm', '-f', container_id], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=True)
+
     def cleanup(self):
         """Clean up all resources including containers, networks, processes, and metric providers."""
         print(TerminalColors.OKCYAN, '\nStarting cleanup routine', TerminalColors.ENDC)
@@ -3153,6 +3261,7 @@ class ScenarioRunner:
         for container_id in self.__containers:
             subprocess.run(['docker', 'rm', '-f', container_id], check=True, stderr=subprocess.DEVNULL)
         self.__containers.clear()
+        self._reap_gmt_containers()
 
         print('Removing network')
         for network in self.__networks:
@@ -3160,6 +3269,17 @@ class ScenarioRunner:
             subprocess.run(['docker', 'network', 'rm', network], stderr=subprocess.DEVNULL, check=False)
         self.__networks.clear()
         self.__network_name_map.clear()
+
+        print('Removing ephemeral volumes')
+        # An ephemeral volume that cannot be removed would linger on the system, so this fails the cleanup.
+        # We only raise at the end though, so that all other volumes and resources are still cleaned up.
+        volume_errors = []
+        for volume in self.__volumes:
+            ps = subprocess.run(['docker', 'volume', 'rm', volume], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=False)
+            if ps.returncode != 0:
+                volume_errors.append(f"- {volume}: {ps.stderr.strip()}")
+        self.__volumes.clear()
+        self.__volume_name_map.clear()
 
         self._remove_docker_images()
 
@@ -3197,6 +3317,9 @@ class ScenarioRunner:
         self.__sci_metrics.clear()
         self.__uri_userinfo = None
         self.__clean_uri = None
+
+        if volume_errors:
+            raise RuntimeError('Could not remove ephemeral volumes:\n' + '\n'.join(volume_errors))
 
         print(TerminalColors.OKBLUE, '-Cleanup gracefully completed', TerminalColors.ENDC)
 
@@ -3308,6 +3431,7 @@ class ScenarioRunner:
 
             self._start_phase('[BOOT]')
             self._setup_networks()
+            self._setup_volumes()
             self._setup_services()
             self._end_phase('[BOOT]')
 

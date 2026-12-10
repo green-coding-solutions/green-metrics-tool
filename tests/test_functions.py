@@ -556,6 +556,10 @@ class RunUntilManager:
             yield 'setup_networks'
             if stop_at == 'setup_networks':
                 return
+            self.__runner._setup_volumes()
+            yield 'setup_volumes'
+            if stop_at == 'setup_volumes':
+                return
             self.__runner._setup_services()
             yield 'setup_services'
             if stop_at == 'setup_services':
