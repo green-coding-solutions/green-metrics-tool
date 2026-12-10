@@ -6,22 +6,25 @@
 #include <limits.h>
 #include <unistd.h>
 #include <errno.h>
-#include <curl/curl.h>
 
-bool is_croup_system_provider(void) {
-    char exe_path[PATH_MAX];
-    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (len == -1) {
-        fprintf(stderr, "Could not check if provider is system provider due to fail in opening /proc/self/exe\n");
-        exit(1);
+/*
+ * Some providers using this lib are installed setuid root. The container ID / cgroup name ends up in
+ * /sys/fs/cgroup paths and in the Docker API URL, so it must not be able to escape these.
+ * Slashes are allowed, as the full cgroup name mode needs them (e.g. system.slice/foo.service),
+ * but no absolute paths, no '..' segments and no characters that alter the URL.
+ */
+static bool is_safe_container_id(const char* id) {
+    if (id[0] == '\0' || id[0] == '/') return false;
+    if (strpbrk(id, "?#%\\") != NULL) return false;
+
+    const char* segment = id;
+    while (segment != NULL) {
+        const char* next = strchr(segment, '/');
+        size_t len = next ? (size_t)(next - segment) : strlen(segment);
+        if (len == 2 && segment[0] == '.' && segment[1] == '.') return false;
+        segment = next ? next + 1 : NULL;
     }
-
-    exe_path[len] = '\0';
-
-    if (strstr(exe_path, "/cgroup/system/metric-provider-binary") != NULL) {
-        return true;
-    }
-    return false;
+    return true;
 }
 
 int parse_containers(const char* cgroup_controller, int user_id, container_t** containers, char* containers_string, bool get_container_pid) {
@@ -31,7 +34,7 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
     }
 
     *containers = malloc(sizeof(container_t));
-    if (!containers) {
+    if (!*containers) {
         fprintf(stderr, "Could not allocate memory for containers string\n");
         exit(1);
     }
@@ -40,30 +43,39 @@ int parse_containers(const char* cgroup_controller, int user_id, container_t** c
 
     for (; id != NULL; id = strtok(NULL, ",")) {
         //printf("Token: %s\n", id);
+        // detect_cgroup_path() builds paths of up to ~120 chars + id + controller into PATH_MAX. Longer ids would be truncated silently
+        if (strlen(id) > PATH_MAX - 256) {
+            fprintf(stderr, "Container ID or cgroup name is too long (%zu characters)\n", strlen(id));
+            exit(1);
+        }
+        if (!is_safe_container_id(id)) {
+            fprintf(stderr, "Invalid container ID or cgroup name. Must be a relative path without '..' segments and without the characters ?#%%\\\n");
+            exit(1);
+        }
+
         length++;
-        *containers = realloc(*containers, length * sizeof(container_t));
-        if (!containers) {
+        container_t* resized = realloc(*containers, length * sizeof(container_t));
+        if (!resized) {
             fprintf(stderr, "Could not allocate memory for containers string\n");
             exit(1);
         }
-        strncpy((*containers)[length-1].id, id, DOCKER_CONTAINER_ID_BUFFER - 1);
-        (*containers)[length-1].id[DOCKER_CONTAINER_ID_BUFFER - 1] = '\0';
+        *containers = resized;
+        (*containers)[length-1].id = id; // the exact string that passed is_safe_container_id(). Truncating it could create a '..' segment
 
-        if (is_croup_system_provider()) {
-            (*containers)[length-1].name = id;
-        } else {
-            (*containers)[length-1].name = get_container_name(id);
-        }
+        (*containers)[length-1].name = get_container_name(id);
         (*containers)[length-1].path = detect_cgroup_path(cgroup_controller, user_id, (*containers)[length-1]);
+        (*containers)[length-1].pid = 0;
         if (get_container_pid) {
             FILE* fd = fopen((*containers)[length-1].path, "r");
-            if (fd != NULL) {
-                int match_result = fscanf(fd, "%u", &(*containers)[length-1].pid);
-                if (match_result != 1) {
-                    fprintf(stderr, "Could not match container PID\n");
-                    exit(1);
-                }
-                fclose(fd);
+            if (fd == NULL) {
+                fprintf(stderr, "Could not open %s to read the PID of container %s: %s\n", (*containers)[length-1].path, (*containers)[length-1].name, strerror(errno));
+                exit(1);
+            }
+            int match_result = fscanf(fd, "%u", &(*containers)[length-1].pid);
+            fclose(fd);
+            if (match_result != 1 || (*containers)[length-1].pid == 0) {
+                fprintf(stderr, "Could not match container PID for container %s. Maybe the container has no running processes anymore?\n", (*containers)[length-1].name);
+                exit(1);
             }
         }
     }
@@ -169,84 +181,4 @@ char* detect_cgroup_path(const char* controller, int user_id, container_t contai
     fprintf(stderr, "Error - Could not open container '%s' (%s) for reading. Maybe the container is not running anymore? Errno: %d\n", container.name, container.id, errno);
     exit(1);
 
-}
-
-/*
-    Stuff for curl requests to the Docker API
-*/
-
-void init_string(struct string *s) {
-    s->len = 0;
-    s->ptr = malloc(1);
-    s->ptr[0] = '\0';
-}
-
-size_t writefunc(void *ptr, size_t size, size_t nmemb, struct string *s) {
-    size_t new_len = s->len + size * nmemb;
-    s->ptr = realloc(s->ptr, new_len + 1);
-    memcpy(s->ptr + s->len, ptr, size * nmemb);
-    s->ptr[new_len] = '\0';
-    s->len = new_len;
-    return size * nmemb;
-}
-
-char* get_container_name(const char *container_id) {
-
-    char *result = NULL;
-    bool parsing_error = false;
-
-    CURL *curl = curl_easy_init();
-    if (!curl) {
-        fprintf(stderr, "Could not instantiate curl for metric provider. Is libcurl installed?\n");
-        exit(1);
-    }
-
-    struct string s;
-    init_string(&s);
-
-    char url[512];
-    snprintf(url, sizeof(url), "http://localhost/containers/%s/json", container_id);
-
-    const char* docker_host = getenv("DOCKER_HOST");
-    if (docker_host && strncmp(docker_host, "unix://", 7) == 0) {
-        curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, docker_host + 7); // skip "unix://"
-    } else {
-        curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, "/var/run/docker.sock");
-    }
-
-    curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writefunc);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
-
-    CURLcode res = curl_easy_perform(curl);
-    if(res != CURLE_OK) {
-        fprintf(stderr, "curl_easy_perform() failed: %s\nIf you are running a rootless docker maybe the DOCKER_HOST env is not correctly set?", curl_easy_strerror(res));
-        exit(1);
-    }
-
-    // Simple parsing to extract the "Name" field
-    char *name_pos = strstr(s.ptr, "\"Name\":\"");
-    if (name_pos) {
-        name_pos += strlen("\"Name\":\"");
-        char *end = strchr(name_pos, '"');
-        if (end) {
-            *end = '\0';
-            // Remove leading slash if present
-            char *clean_name = (*name_pos == '/') ? name_pos + 1 : name_pos;
-            result = strdup(clean_name); // caller must free
-        } else {
-            fprintf(stderr, "Could not parse result from Docker API for container ID: %s. Result: %s\n", container_id, s.ptr);
-            parsing_error = true;
-        }
-    } else {
-        fprintf(stderr, "Container name not found for ID: %s. Maybe the container is not running anymore? Or if you are running a rootless docker maybe the DOCKER_HOST env is not correctly set?\n", container_id);
-        parsing_error = true;
-    }
-
-    free(s.ptr);
-    curl_easy_cleanup(curl);
-
-    if (parsing_error) exit(1);
-
-    return result;
 }

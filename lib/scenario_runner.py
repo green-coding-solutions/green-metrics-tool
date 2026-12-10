@@ -23,6 +23,7 @@ import math
 import yaml
 import platform
 import psutil
+import stat
 
 from pathlib import Path
 from urllib.parse import urlparse
@@ -73,6 +74,9 @@ def arrows(text):
 
 HOST_EXECUTION_DETAIL_NAME = '[HOST]'
 
+# Max size in bytes of a KEY=value environment string. Linux limits it to 128 KiB including the terminating NUL byte (MAX_ARG_STRLEN)
+MAX_ENV_VAR_SIZE = 128 * 1024 - 1
+
 def validate_usage_scenario_variables(usage_scenario_variables):
     for key, _ in usage_scenario_variables.items():
         if not re.fullmatch(r'__GMT_VAR_[\w]+__', key):
@@ -115,7 +119,7 @@ class ScenarioRunner:
 
         # These switches do not alter proper measurements, but might result in data not being generated
         skip_volume_inspect=False, skip_download_dependencies=False, skip_unsafe=False,
-        skip_optimizations=False,
+        optimizations=False,
         ):
 
         self._arguments = locals() # safe the argument as first step before anything else to not expose local created variables
@@ -150,7 +154,7 @@ class ScenarioRunner:
         self._skip_unsafe = skip_unsafe
         self._skip_volume_inspect = skip_volume_inspect
         self._skip_download_dependencies = skip_download_dependencies
-        self._skip_optimizations = skip_optimizations
+        self._optimizations = optimizations
         self._dev_no_container_dependency_collection = dev_no_container_dependency_collection
 
         self._dev_no_sleeps = dev_no_sleeps
@@ -168,7 +172,9 @@ class ScenarioRunner:
         self._dev_no_system_checks = system_checks.normalize_disabled_checks(dev_no_system_checks)
         self._dev_no_resource_limits = dev_no_resource_limits
 
-        self._uri = uri
+        # URLs are normalized (e.g. trailing .git / slash removed) so that the same repository is
+        # always stored under the same runs.uri - see utils.normalize_repo_url()
+        self._uri = utils.normalize_repo_url(uri) if uri_type == 'URL' else uri
         self._uri_type = uri_type
         self._original_filename = Path(filename)
         self._branch = branch
@@ -180,6 +186,9 @@ class ScenarioRunner:
         worker_id = utils.get_test_worker_id()
         tmp_folder_name = f'green-metrics-tool-{worker_id}' if worker_id else 'green-metrics-tool'
         self._tmp_folder = host_platform.get_tmp_root().joinpath(tmp_folder_name)
+        # Repository and relation checkouts can be hundreds of MB. They live in the disk-backed temporary folder of the
+        # OS, as /tmp is typically a tmpfs and they would otherwise stay in RAM for the whole run - see host_platform.get_repo_tmp_root()
+        self._repo_tmp_folder = host_platform.get_repo_tmp_root().joinpath(tmp_folder_name)
 
         if isinstance(ssh_private_key, SecureVariable):
             self._ssh_private_key = ssh_private_key
@@ -198,8 +207,8 @@ class ScenarioRunner:
         else:
             raise ValueError('docker_credentials must be a list or None')
 
-        self._relations_folder = self._tmp_folder.joinpath('relations')
-        self._repo_folder = self._tmp_folder.joinpath('repo') # default if not changed in checkout_repository
+        self._relations_folder = self._repo_tmp_folder.joinpath('relations')
+        self._repo_folder = self._repo_tmp_folder.joinpath('repo') # default if not changed in checkout_repository
         self._metrics_folder = self._tmp_folder.joinpath('metrics')
         self._build_dir = self._tmp_folder.joinpath('docker_images')
         self._ssh_private_key_file = self._tmp_folder.joinpath('user_ssh_key')
@@ -227,8 +236,6 @@ class ScenarioRunner:
             if not utils.is_secret_usage_scenario_variable(key):
                 continue
             sensitive_values.append(value)
-            # The |quote modifier puts an escaped form of the value into the usage_scenario, which must be redacted as well
-            sensitive_values.append(utils.quote_for_single_quotes(value))
         utils.register_sensitive_values(sensitive_values)
         self._carbon_simulation = carbon_simulation
         self._category_ids = set(category_ids) if category_ids else None # deduplicate
@@ -295,6 +302,8 @@ class ScenarioRunner:
         self.__containers = {}
         self.__networks = []
         self.__network_name_map = {} # raw YAML network name -> actual (worker-suffixed) docker network name
+        self.__volumes = [] # ephemeral docker volumes created by GMT for this run. Removed in cleanup()
+        self.__volume_name_map = {} # raw YAML volume name -> actual unique docker volume name (ephemeral volumes only)
         self.__ps_to_kill = []
         self.__ps_to_read = []
         self.__metric_providers = []
@@ -659,7 +668,7 @@ class ScenarioRunner:
             return
 
         if not self._dev_cache_repos:
-            self._initialize_folder(self._relations_folder)
+            self._empty_relations_folder()
 
         git_env_vars = self._get_git_environment()
 
@@ -746,27 +755,47 @@ class ScenarioRunner:
         runner_join_paths = self._join_paths
         usage_scenario_file = self._join_paths(self._repo_folder, self._original_filename)
 
-        def uc_string_replace(uc_string, old, new, key):
-            new_uc = uc_string.replace(old, new)
-            if new_uc != uc_string:
-                if key in self.__usage_scenario_variables_used_buffer:
-                    self.__usage_scenario_variables_used_buffer.remove(key)
+        # Usage scenario variables are replaced in the scalars of the parsed yml and not in the raw file text.
+        # So a value can contain newlines, quotes, : or # without breaking the YAML, and it is never parsed as YAML.
+        usage_scenario_variables = self.__usage_scenario_variables_resolved
+        # Longest names first, so that a variable whose name is a prefix of another one cannot take its match
+        variables_regex = re.compile(
+            '|'.join(re.escape(key) for key in sorted(usage_scenario_variables, key=len, reverse=True))
+        ) if usage_scenario_variables else None
+        leftover_variables = set()
+        removed_quote_modifiers = set()
 
-            return new_uc
+        def replace_variable(match):
+            key = match.group(0)
+            self.__usage_scenario_variables_used_buffer.discard(key)
+            return usage_scenario_variables[key]
 
-        def replace_usage_scenario_variables(usage_scenario, usage_scenario_variables):
-            for key, value in usage_scenario_variables.items():
-                # The |quote modifier must be replaced first, as otherwise the plain replacement would leave a dangling |quote behind
-                usage_scenario = uc_string_replace(usage_scenario, f"{key}|quote", utils.quote_for_single_quotes(value), key)
-                usage_scenario = uc_string_replace(usage_scenario, key, value, key)
+        def replace_usage_scenario_variables(value):
+            if '__GMT_VAR_' not in value:
+                return value
+            # The |quote modifier was removed. Without this check it would silently end up in the command as text
+            removed_quote_modifiers.update(re.findall(r'__GMT_VAR_\w+__\|quote', value))
+            text_outside_variables = value
+            if variables_regex:
+                text_outside_variables = variables_regex.sub('', value)
+                value = variables_regex.sub(replace_variable, value)
+            # Only the text outside of the given variables is checked, as their values may contain __GMT_VAR_ themselves
+            leftover_variables.update(re.findall(r'__GMT_VAR_\w+__', text_outside_variables))
+            return value
 
-            if matches := re.findall(r'^(?![\s]*#).*__GMT_VAR_\w+__', usage_scenario, re.MULTILINE):
-                raise ValueError(f"Unreplaced leftover variables are still in usage_scenario: {matches} \n\n {utils.filter_sensitive_data(usage_scenario)}. \n\n Please add variables when submitting run.")
-
-            return usage_scenario
-
-        def make_loader(replacer, usage_scenario_variables, usage_scenario_file):
+        def make_loader(replacer, usage_scenario_file, on_playwright_helper_include):
             class Loader(yaml.SafeLoader):
+                # Every scalar is constructed through this method: keys, values and the arguments of !include.
+                # This also applies to included files, as they are loaded with this Loader as well.
+                # The variables are always replaced in the raw node value, so a replaced value is never replaced again.
+                def construct_scalar(self, node):
+                    value = super().construct_scalar(node)
+                    # SafeLoader also passes MappingNodes here and then calls construct_scalar for one of their
+                    # values again. That inner call already replaced the variables.
+                    if isinstance(node, yaml.nodes.ScalarNode):
+                        return replacer(value)
+                    return value
+
                 def get_constructed_nodes(self, node):
                     # We allow two types of includes
                     # !include <filename> => ScalarNode
@@ -784,8 +813,6 @@ class ScenarioRunner:
                 def process_include(self, filename, nodes):
                     with open(filename, 'r', encoding='UTF-8') as f:
                         usage_scenario = f.read()
-
-                    usage_scenario = replacer(usage_scenario, usage_scenario_variables)
 
                     # We want to enable a deep search for keys
                     def recursive_lookup(k, d):
@@ -810,6 +837,10 @@ class ScenarioRunner:
                     raise ValueError(f"You tried include unallowed files with !include-gmt-helper function. Included files must conform to regex gmt-playwright(?:-headful)?(?:-with-cache)?\\.yml but actually is {nodes[0]}")
 
                 filename = runner_join_paths(f"{GMT_ROOT_DIR}/templates/partials/", nodes[0], force_path_as_root=True, force_path_in_repo=False)
+
+                # Signalled here and not by searching the file text, as the filename may come from a usage scenario
+                # variable and is only known after the replacement
+                on_playwright_helper_include()
 
                 return loader.process_include(filename, nodes)
 
@@ -836,26 +867,27 @@ class ScenarioRunner:
             print("Working folder changed to ", self.__working_folder.as_posix())
 
 
+        def enable_playwright_ipc():
+            self.__include_playwright_ipc = True
+
         with open(usage_scenario_file, 'r', encoding='utf-8') as f:
             usage_scenario = f.read()
-            usage_scenario = replace_usage_scenario_variables(usage_scenario, self.__usage_scenario_variables_resolved)
 
             Loader = make_loader(
                 replacer=replace_usage_scenario_variables,
-                usage_scenario_variables=self.__usage_scenario_variables_resolved,
                 usage_scenario_file=usage_scenario_file,
+                on_playwright_helper_include=enable_playwright_ipc,
             )
-
-            # must be here, bc if we put it in include_gmt_helper() we cannot access self.__ of the Runner anymore
-            if re.search(r'!include-gmt-helper gmt-playwright(?:-headful)?(?:-with-cache)?\.yml', usage_scenario):
-                self.__include_playwright_ipc = True
 
             # We can use load here as the Loader extends SafeLoader
             yml_obj = yaml.load(usage_scenario, Loader)
 
-            #Check that all variables have been replaced
-            if matches := re.findall(r'^(?![\s]*#).*__GMT_VAR_\w+__', usage_scenario, re.MULTILINE):
-                raise ValueError(f"Unreplaced leftover variables are still in usage_scenario: {matches}. \n\n {utils.filter_sensitive_data(usage_scenario)}. \n\n Please add variables when submitting run.")
+            #Check that all variables have been replaced. Comments are not checked, as they are not part of the parsed yml
+            if leftover_variables:
+                raise ValueError(f"Unreplaced leftover variables are still in usage_scenario: {sorted(leftover_variables)}. Please add variables when submitting run.")
+
+            if removed_quote_modifiers:
+                raise ValueError(f"The |quote modifier is not supported anymore: {sorted(removed_quote_modifiers)}. Put the variable into the environment of the service and use it as \"$NAME\" in a command with a shell instead.")
 
             if len(self.__usage_scenario_variables_used_buffer) > 0:
                 raise ValueError(f"Usage Scenario Variables '{self.__usage_scenario_variables_used_buffer}' was not used in usage scenario. Please remove it or add it to the usage scenario.")
@@ -1547,15 +1579,22 @@ class ScenarioRunner:
         # This call is guarded with --allow-unsafe bc volume information reveals host filesystem paths
         # and potentially also volumes from other users can be probed through this
         if not self._skip_volume_inspect and self._allow_unsafe and platform.system() not in ('Darwin', 'Windows'):
-            for volume in self.__usage_scenario.get('volumes', {}):
+            ephemeral_volumes = self._get_ephemeral_volume_names()
+            for volume in self._get_declared_volumes():
+                # Ephemeral volumes are only created in [BOOT] and are thus empty / not yet existing at this point
+                if volume in ephemeral_volumes:
+                    continue
+                # A missing volume is not an inspection problem. If it is mounted, setting up the service fails with a clear error
+                ps = subprocess.run(
+                    ['docker', 'volume', 'inspect', self._resolve_volume_name(volume), '--format={{.Mountpoint}}'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='UTF-8', errors='replace', check=False
+                )
+                if ps.returncode != 0:
+                    continue
                 # This will report bogus values on macOS sadly that do not align with "docker images" size info ...
                 try:
                     output = subprocess.check_output(
-                        ['docker', 'volume', 'inspect', volume, '--format={{.Mountpoint}}'],
-                        encoding='UTF-8', errors='replace'
-                    )
-                    output = subprocess.check_output(
-                        ['du', '-s', '-b', output.strip()],
+                        ['du', '-s', '-b', ps.stdout.strip()],
                         encoding='UTF-8', errors='replace'
                     )
 
@@ -1610,6 +1649,75 @@ class ScenarioRunner:
             subprocess.run(['docker', 'network', 'create', network], check=True)
             self.__networks.append(network)
             self.__join_default_network = True
+
+    def _get_declared_volumes(self):
+        # Top-level 'volumes' can either be a dict of volume names or a single volume name as string
+        volumes = self.__usage_scenario.get('volumes', {})
+        if isinstance(volumes, str):
+            return {volumes: None}
+        return volumes or {}
+
+    def _is_allow_listed_volume(self, volume):
+        return volume in self._allowed_volume_mounts or f"{volume},readonly" in self._allowed_volume_mounts
+
+    def _get_ephemeral_volume_names(self):
+        # A named volume is ephemeral if it is declared in the top-level 'volumes' key, not marked as external
+        # and not allow-listed for the user. GMT creates it under a unique name at the start of the run and removes it in cleanup().
+        # Allow-listed and external volumes must already exist on the machine and are never created or removed by GMT.
+        ephemeral = []
+        for volume, volume_config in self._get_declared_volumes().items():
+            if isinstance(volume_config, dict) and volume_config.get('external', False) is True:
+                continue
+            if self._is_allow_listed_volume(volume):
+                continue
+            ephemeral.append(volume)
+        return ephemeral
+
+    def _resolve_volume_name(self, volume):
+        # Single source of truth to translate a raw YAML volume name into the actual docker volume name.
+        # Every place that hands a volume name to docker must go through this function.
+        return self.__volume_name_map.get(volume, volume)
+
+    def _check_named_volume_exists(self, volume, service_name):
+        # Pre-existing volumes (allow-listed or external) must exist. docker would otherwise silently create
+        # a volume that lingers on the system
+        ps = subprocess.run(
+            ["docker", "volume", "inspect", volume],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding='UTF-8',
+            errors='replace'
+        )
+        if ps.returncode != 0:
+            raise RuntimeError(f"Could not find volume '{volume}' locally from service: {service_name}. The volume must be created manually before it can be loaded. GMT does not create named volumes. - Error from Docker: {ps.stderr}")
+
+    def _setup_volumes(self):
+        ephemeral_volumes = self._get_ephemeral_volume_names()
+        if not ephemeral_volumes:
+            return
+
+        print(TerminalColors.HEADER, '\nSetting up ephemeral volumes', TerminalColors.ENDC)
+
+        # Docker volumes can neither be renamed nor aliased. Containers only see the mount target though,
+        # so we create the volume under a unique name per run to never collide with volumes already present
+        # on the machine or with volumes of concurrent runs. Same approach as docker compose (<project>_<volume>).
+        run_marker = uuid.uuid4().hex[:12]
+        for volume in ephemeral_volumes:
+            resolved_volume = utils.container_name(f"gmt_{run_marker}_{volume}")
+            print('Creating volume: ', resolved_volume)
+            # remove first if present to not get error, but do not make check=True
+            subprocess.run(['docker', 'volume', 'rm', '-f', resolved_volume], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.check_output(
+                ['docker', 'volume', 'create',
+                    '--label', 'gmt.ephemeral=true',
+                    '--label', f"gmt.run_id={self._run_id}",
+                    '--label', f"gmt.volume={volume}",
+                    resolved_volume],
+                encoding='UTF-8', errors='replace'
+            )
+            self.__volumes.append(resolved_volume)
+            self.__volume_name_map[volume] = resolved_volume
 
     def _order_services(self, services):
         names_ordered = []
@@ -1671,7 +1779,7 @@ class ScenarioRunner:
 
             # docker_run_string must stay as list, cause this forces items to be quoted and escaped and prevents
             # injection of unwawnted params
-            docker_run_string = ['docker', 'run', '-d', '--name', container_name]
+            docker_run_string = ['docker', 'run', '-d', '--name', container_name, *utils.container_labels()]
 
 
             repo_mount_path = service.get('folder-destination', '/tmp/repo')
@@ -1703,7 +1811,11 @@ class ScenarioRunner:
                     for volume in service['volumes']:
                         docker_run_string.append('-v') # since the volume can be bind or anonymous we use the more flexible -v syntax here
                         vol = host_platform.split_volume_spec(volume, 1) # there might be an :ro etc at the end, so only split once
-                        if not Path(vol[0]).is_absolute(): # we have a bind-mount with relative path
+                        if vol[0] in self._get_declared_volumes(): # named volume declared in the top-level volumes key
+                            if vol[0] not in self.__volume_name_map: # external volume. Ephemeral ones were already created by GMT
+                                self._check_named_volume_exists(vol[0], service_name)
+                            docker_run_string.append(f"{self._resolve_volume_name(vol[0])}:{vol[1]}")
+                        elif not Path(vol[0]).is_absolute(): # we have a bind-mount with relative path
                             path = Path(self.__working_folder, vol[0]).resolve()
                             if not path.exists():
                                 raise RuntimeError(f"Service '{service_name}' volume path does not exist: {path}")
@@ -1738,22 +1850,17 @@ class ScenarioRunner:
                             if mount_string in self._allowed_volume_mounts:
                                 if not Path(mount_src).is_absolute() and not mount_src.startswith(('.', '..')): # volume case. should exist
                                     mount_type = 'volume'
-                                    ps = subprocess.run(
-                                        ["docker", "volume", "inspect", mount_src],
-                                        check=False,
-                                        stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.PIPE,
-                                        encoding='UTF-8',
-                                        errors='replace'
-                                    )
-                                    if ps.returncode != 0:
-                                        raise RuntimeError(f"Could not find volume '{mount_src}' locally from service: {service_name}. The volume must be created manually before it can be loaded. GMT does not create named volumes. - Error from Docker: {ps.stderr}")
+                                    self._check_named_volume_exists(mount_src, service_name)
 
                                 else: # path case. Check path if on machine as -v will create folder otherwise
                                     mount_type = 'bind'
                                     if not Path(mount_src).is_absolute():
                                         raise ValueError(f"Mount path in allow listed volume mounts must be absolute. Value was: {mount_src}")
                                     mount_src = Path(mount_src).resolve(strict=True).as_posix()
+
+                            elif mount_src in self.__volume_name_map: # ephemeral named volume created by GMT for this run. read-write is allowed
+                                mount_type = 'volume'
+                                mount_src = self._resolve_volume_name(mount_src)
 
                             else:
                                 mount_type = 'bind'
@@ -1794,6 +1901,10 @@ class ScenarioRunner:
 
             if 'docker-run-args' in service:
                 for arg in service['docker-run-args']:
+                    # Volumes must always go through the service 'volumes' key, as only there names are mapped to ephemeral volumes
+                    # and checked against the allow list. Otherwise docker would create volumes that linger on the system.
+                    if any(re.fullmatch(r'(-v|--volume|--mount)(=.*)?|-v.+', part, re.DOTALL) for part in shlex.split(arg)):
+                        raise RuntimeError(f"Argument '{arg}' is not allowed in the docker-run-args list. Volume mounts (-v, --volume, --mount) are never allowed here. Please use the 'volumes' key of the service instead.")
                     if self._allow_unsafe or any(re.fullmatch(allow_item, arg) for allow_item in self._allowed_run_args):
                         docker_run_string.extend(shlex.split(arg))
                     else:
@@ -1819,22 +1930,22 @@ class ScenarioRunner:
                         raise RuntimeError('Environment variable needs to be a string with = or dict and non-empty. We do not allow the feature of forwarding variables from the host OS!')
 
                     # Check the key of the environment var
-                    if not self._allow_unsafe and re.fullmatch(r'[A-Za-z_]+[A-Za-z0-9_]*', env_key) is None:
+                    if not self._allow_unsafe and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*', env_key) is None:
                         if self._skip_unsafe:
-                            warn_message= arrows(f"Found environment var key with wrong format. Only ^[A-Za-z_]+[A-Za-z0-9_]*$ allowed: {env_key} - Skipping")
+                            warn_message= arrows(f"Found environment var key with wrong format. Only ^[A-Za-z_][A-Za-z0-9_.-]*$ allowed: {env_key} - Skipping")
                             print(TerminalColors.WARNING, warn_message, TerminalColors.ENDC)
                             continue
-                        env_var_check_errors.append(f"- key '{env_key}' has wrong format. Only ^[A-Za-z_]+[A-Za-z0-9_]*$ is allowed - Maybe consider using --allow-unsafe or --skip-unsafe")
+                        env_var_check_errors.append(f"- key '{env_key}' has wrong format. Only ^[A-Za-z_][A-Za-z0-9_.-]*$ is allowed - Maybe consider using --allow-unsafe or --skip-unsafe")
                         continue # do not add to append string if not conformant
 
                     # Check the value of the environment var
-                    # We only forbid long values (>1024), every character is allowed.
-                    # The value is directly passed to the container and is not evaluated on the host system, so there is no security related reason to forbid special characters.
-                    if not self._allow_unsafe and len(env_value) > 1024:
-                        if self._skip_unsafe:
-                            print(TerminalColors.WARNING, arrows(f"Found environment var value with size {len(env_value)} (max allowed length is 1024) - Skipping env var '{env_key}'"), TerminalColors.ENDC)
-                            continue
-                        env_var_check_errors.append(f"- value of environment var '{env_key}' is too long {len(env_value)} (max allowed length is 1024) - Maybe consider using --allow-unsafe or --skip-unsafe")
+                    # Every character is allowed. The value is directly passed to the container and is not evaluated on the host system, so there is no security related reason to forbid special characters.
+                    # Linux limits a single argument or environment string (KEY=value) to 128 KiB including the terminating NUL byte (MAX_ARG_STRLEN).
+                    # A longer one can neither be passed to docker run nor to the processes in the container. This is thus always an error, also with
+                    # --allow-unsafe or --skip-unsafe, as skipping the variable would silently measure something else than intended.
+                    env_var_size = len(f"{env_key}={env_value}".encode('UTF-8'))
+                    if env_var_size > MAX_ENV_VAR_SIZE:
+                        env_var_check_errors.append(f"- environment var '{env_key}' is too large: {env_var_size} bytes as {env_key}=<value> (max allowed size is {MAX_ENV_VAR_SIZE} bytes, which is 128 KiB minus the terminating NUL byte). This is a limit of Linux and cannot be lifted with --allow-unsafe or --skip-unsafe")
                         continue # do not add to append string if not conformant
 
                     docker_run_string.append('-e')
@@ -2137,11 +2248,14 @@ class ScenarioRunner:
                 # CalledProcessError only stringifies the command and the returncode, so the reason docker
                 # refused the container would never show up in the logs. We print it separately.
                 print(TerminalColors.FAIL, f"\nCould not start container '{container_name}'\n\n========== Stdout ==========\n{utils.filter_sensitive_data(ps.stdout)}\n\n========== Stderr ==========\n{utils.filter_sensitive_data(ps.stderr)}", TerminalColors.ENDC, file=sys.stderr)
+                # The argv carries the replaced usage scenario variables, secrets included. str() of the exception
+                # repr()-escapes the list elements (e.g. a newline becomes \n), so a secret could no longer be
+                # matched once the exception is formatted. Hence the structure is filtered before it goes in.
                 raise subprocess.CalledProcessError(
                             ps.returncode,
-                            docker_run_string,
-                            output=ps.stdout,
-                            stderr=ps.stderr
+                            utils.filter_sensitive_data_structure(docker_run_string),
+                            output=utils.filter_sensitive_data(ps.stdout),
+                            stderr=utils.filter_sensitive_data(ps.stderr)
                         )
 
             container_id = ps.stdout.strip()
@@ -2705,10 +2819,12 @@ class ScenarioRunner:
             if isinstance(df, list):
                 for i, dfi in enumerate(df):
                     metric_importer.import_measurements(dfi, metric_provider._sub_metrics_name[i], self._run_id)
+                imported_count = sum(len(dfi) for dfi in df)
             else:
                 metric_importer.import_measurements(df, metric_provider._metric_name, self._run_id)
+                imported_count = len(df)
 
-            print('Imported', TerminalColors.HEADER, len(df), TerminalColors.ENDC, 'metrics from ', metric_provider.__class__.__name__)
+            print('Imported', TerminalColors.HEADER, imported_count, TerminalColors.ENDC, 'metrics from ', metric_provider.__class__.__name__)
 
         self.__metric_providers.clear()
         if errors:
@@ -2850,9 +2966,41 @@ class ScenarioRunner:
             print('Imported', TerminalColors.HEADER, len(custom_metric['data']), TerminalColors.ENDC, f"metrics from {metric_name}")
 
 
+    def _check_private_folder(self, folder: Path):
+        # Check only, creates nothing. The tmp folders sit in world-writable locations. We refuse to work in them if they
+        # were pre-planted by another user or are symlinks, as they hold secrets (ssh key, docker credentials) and the checked out code
+        folder_stat = os.lstat(folder)
+        if stat.S_ISLNK(folder_stat.st_mode) or not stat.S_ISDIR(folder_stat.st_mode):
+            raise RuntimeError(f"GMT temporary folder {folder} is a symlink or not a directory. Please remove it.")
+        if hasattr(os, 'getuid') and folder_stat.st_uid != os.getuid():
+            raise RuntimeError(f"GMT temporary folder {folder} is owned by another user (uid {folder_stat.st_uid}). Please remove it.")
+
+    def _empty_repo_folder(self):
+        # repo/ is a bind mount source and must thus never be deleted, only emptied - see _initialize_folder()
+        # We deliberately do not use self._repo_folder, as it points to the folder of the user for local folder runs
+        repo_folder = self._repo_tmp_folder.joinpath('repo')
+        if repo_folder.exists():
+            self._initialize_folder(repo_folder)
+
+    def _empty_relations_folder(self):
+        # The checkouts in relations/ are bind mount sources. They are emptied in place, but the folders themselves are kept - see _initialize_folder()
+        relations_folder = self._repo_tmp_folder.joinpath('relations')
+        if not relations_folder.exists():
+            return
+        for child in relations_folder.iterdir():
+            # same as in _initialize_folder(): a symlink is removed itself and its target is never touched
+            if child.is_symlink() or not child.is_dir():
+                child.unlink()
+            else:
+                self._initialize_folder(child)
+
     def _create_folders(self):
         ''' Must be here and not in init, as it must be created for every iteration'''
         self._tmp_folder.mkdir(parents=False, exist_ok=True)
+        self._repo_tmp_folder.mkdir(parents=False, exist_ok=True)
+        self._check_private_folder(self._tmp_folder)
+        self._check_private_folder(self._repo_tmp_folder)
+
         self._relations_folder.mkdir(parents=False, exist_ok=True)
         self._repo_folder.mkdir(parents=False, exist_ok=True)
         self._metrics_folder.mkdir(parents=False, exist_ok=True)
@@ -3067,6 +3215,33 @@ class ScenarioRunner:
             self._post_process(index+1)
             raise exc
 
+    def _reap_gmt_containers(self):
+        # Removes all containers started by GMT, including containers that failed to start and are thus
+        # not tracked in self.__containers. Containers not started by GMT (e.g. dev containers) are never touched.
+        # Under pytest-xdist only the containers of the own worker are reaped. Otherwise all GMT containers
+        # that do NOT carry a run marker, so that containers of xdist test workers are left alone.
+        if worker_id := utils.get_test_worker_id():
+            ps = subprocess.run(
+                ['docker', 'ps', '-aq', '--filter', f"label={utils.GMT_RUN_MARKER_LABEL}={worker_id}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=True
+            )
+            container_ids = ps.stdout.split()
+        else:
+            ps = subprocess.run(
+                ['docker', 'ps', '-a', '--filter', f"label={utils.GMT_CONTAINER_LABEL}",
+                    '--format', f"{{{{.ID}}}}\t{{{{.Label \"{utils.GMT_RUN_MARKER_LABEL}\"}}}}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=True
+            )
+            # docker filters cannot express "label is absent", so we filter on the run marker here
+            container_ids = []
+            for line in ps.stdout.splitlines():
+                container_id, _, run_marker = line.partition('\t')
+                if container_id and not run_marker.strip():
+                    container_ids.append(container_id)
+
+        for container_id in container_ids:
+            subprocess.run(['docker', 'rm', '-f', container_id], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=True)
+
     def cleanup(self):
         """Clean up all resources including containers, networks, processes, and metric providers."""
         print(TerminalColors.OKCYAN, '\nStarting cleanup routine', TerminalColors.ENDC)
@@ -3086,6 +3261,7 @@ class ScenarioRunner:
         for container_id in self.__containers:
             subprocess.run(['docker', 'rm', '-f', container_id], check=True, stderr=subprocess.DEVNULL)
         self.__containers.clear()
+        self._reap_gmt_containers()
 
         print('Removing network')
         for network in self.__networks:
@@ -3093,6 +3269,17 @@ class ScenarioRunner:
             subprocess.run(['docker', 'network', 'rm', network], stderr=subprocess.DEVNULL, check=False)
         self.__networks.clear()
         self.__network_name_map.clear()
+
+        print('Removing ephemeral volumes')
+        # An ephemeral volume that cannot be removed would linger on the system, so this fails the cleanup.
+        # We only raise at the end though, so that all other volumes and resources are still cleaned up.
+        volume_errors = []
+        for volume in self.__volumes:
+            ps = subprocess.run(['docker', 'volume', 'rm', volume], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding='UTF-8', errors='replace', check=False)
+            if ps.returncode != 0:
+                volume_errors.append(f"- {volume}: {ps.stderr.strip()}")
+        self.__volumes.clear()
+        self.__volume_name_map.clear()
 
         self._remove_docker_images()
 
@@ -3118,7 +3305,7 @@ class ScenarioRunner:
         self.__join_default_network = False
         self.__docker_params.clear()
         self.__working_folder = self._repo_folder
-        self.__working_folder_rel = ''
+        self.__working_folder_rel = Path('')
         self.__image_sizes.clear()
         self.__volume_sizes.clear()
         self.__warnings.clear()
@@ -3131,8 +3318,45 @@ class ScenarioRunner:
         self.__uri_userinfo = None
         self.__clean_uri = None
 
+        if volume_errors:
+            raise RuntimeError('Could not remove ephemeral volumes:\n' + '\n'.join(volume_errors))
+
         print(TerminalColors.OKBLUE, '-Cleanup gracefully completed', TerminalColors.ENDC)
 
+
+    # Marker file that exists only while a measurement is actually running (not while e.g. client.py idles).
+    # It is picked up by the login warning in tools/gmt-measurement-running-warning.sh
+    # The file contains the PID and the process start time (field 22 of /proc/<pid>/stat) so that stale markers
+    # from killed runs can be detected even if the PID gets reused by another process
+    def _get_measurement_running_marker(self):
+        return host_platform.get_tmp_root().joinpath(f"gmt-measurement-running.{os.getpid()}")
+
+    def _create_measurement_running_marker(self):
+        try:
+            marker = self._get_measurement_running_marker()
+            process_start = ''
+            if platform.system() == 'Linux':
+                with open('/proc/self/stat', 'r', encoding='utf-8') as stat_file:
+                    # comm (field 2) can contain spaces and parentheses, so split after its closing parenthesis
+                    process_start = stat_file.read().rsplit(')', 1)[1].split()[19]
+
+            # The marker lives at a predictable path in a world-writable directory. Thus we must never follow a
+            # pre-planted symlink. unlink() only removes the link itself and O_CREAT|O_EXCL refuses to follow symlinks
+            marker.unlink(missing_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(marker, flags, 0o644)
+            with os.fdopen(fd, 'w', encoding='utf-8') as marker_file:
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(marker_file.fileno(), 0o644) # independent of umask
+                marker_file.write(f"{os.getpid()}\n{int(time.time())}\n{process_start}\n")
+        except (OSError, IndexError) as exc: # the marker is only informational and must never break a measurement
+            print(TerminalColors.WARNING, f"Could not create measurement running marker: {exc}", TerminalColors.ENDC)
+
+    def _remove_measurement_running_marker(self):
+        try:
+            self._get_measurement_running_marker().unlink(missing_ok=True)
+        except OSError as exc:
+            print(TerminalColors.WARNING, f"Could not remove measurement running marker: {exc}", TerminalColors.ENDC)
 
     def set_filename(self, filename):
         """Update filename for reusing ScenarioRunner with different files"""
@@ -3149,6 +3373,7 @@ class ScenarioRunner:
             Methods thus will behave differently given the runner was instantiated with different arguments.
 
         '''
+        self._create_measurement_running_marker()
         try:
             self._run_id = None  # Reset run ID for new run
             # Remove any stale config left by a previously crashed run
@@ -3159,7 +3384,6 @@ class ScenarioRunner:
             self._log_free_memory()
             self._create_folders()
             self._start_measurement() # we start as early as possible to include initialization overhead
-            self._clear_caches()
             self._check_system('start')
             self._checkout_repository()
             self._load_yml_file()
@@ -3180,6 +3404,8 @@ class ScenarioRunner:
             self._initialize_run() # have this as close to the start of measurement
             if self._debugger.active:
                 self._debugger.pause('Initial load complete. Waiting to start metric providers')
+
+            self._clear_caches()
 
             self._start_metric_providers(allow_other=True, allow_container=False)
             if self._debugger.active:
@@ -3205,6 +3431,7 @@ class ScenarioRunner:
 
             self._start_phase('[BOOT]')
             self._setup_networks()
+            self._setup_volumes()
             self._setup_services()
             self._end_phase('[BOOT]')
 
@@ -3273,7 +3500,10 @@ class ScenarioRunner:
             try:
                 self._post_process(0)
             finally:
-                self.cleanup()
+                try:
+                    self.cleanup()
+                finally:
+                    self._remove_measurement_running_marker()
 
 
         print(TerminalColors.OKGREEN, arrows('MEASUREMENT SUCCESSFULLY COMPLETED'), TerminalColors.ENDC)

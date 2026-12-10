@@ -21,6 +21,7 @@ from lib import validate
 from lib.temperature import get_temperature
 from lib import error_helpers
 from lib import utils
+from lib.process_isolation import run_isolated
 from lib.configuration_check_error import ConfigurationCheckError, Status, TemperatureException
 
 STATUS_LIST = (
@@ -123,7 +124,7 @@ def systemctl_change_state(state, wait=False):
     raise ClientEnd(f'Machine state change to {state} requested')
 
 
-def do_maintenance():
+def do_maintenance(force_os_update=False):
     config = GlobalConfig().config # pylint: disable=redefined-outer-name
 
     set_status('maintenance_start')
@@ -136,53 +137,98 @@ def do_maintenance():
     now = time.time()
     if not config['cluster']['client']['update_os_packages']:
         print('Cluster OS Package updates are disabled. Skipping in maintenance ...')
+    elif force_os_update:
+        # A previous maintenance failed. history.log may have been touched by an aborted / incomplete update, so it cannot be trusted
+        print("Previous maintenance failed. Forcing OS package update in maintenance")
+        maintenance_cmd.append('--update-os-packages')
     elif (not Path('/var/log/apt/history.log').exists()) or ((now - Path('/var/log/apt/history.log').stat().st_mtime) > 86400):
         print("history.log is older than 24 hours. Updating OS packages in maintenance")
         maintenance_cmd.append('--update-os-packages')
     else:
         print("history.log is still newer than 24 hours. Skipping OS updates in maintenance ...")
 
-    ps = subprocess.run(
-        maintenance_cmd,
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, # put both in one stream
-        encoding='UTF-8',
-        errors='replace',
-    )
+    # maintenance.py runs as root, so systemd --user cannot signal it when the service is stopped and it would outlive
+    # the unit. The sudo process however keeps our real uid, so we may signal it and it relays SIGTERM to maintenance.py,
+    # which then aborts its current step. We must wait for that, because systemd SIGKILLs all remaining processes of
+    # the unit as soon as we exit, and a SIGKILLed sudo would orphan maintenance.py.
+    # Stop signals are therefore only recorded and forwarded here instead of raising. Raising would interrupt the read of
+    # the maintenance output and lose what was already consumed, incl. possibly the updated apt packages markers.
+    stop_signal = None
+    maintenance_process = None
+
+    def forward_stop_signal(signum, frame): # pylint: disable=unused-argument
+        nonlocal stop_signal
+        if stop_signal is None:
+            stop_signal = signum
+            print('Stop requested. Aborting maintenance ...')
+        if maintenance_process is not None:
+            maintenance_process.send_signal(signal.SIGTERM)
+
+    previous_handlers = {signum: signal.signal(signum, forward_stop_signal) for signum in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with subprocess.Popen(
+            maintenance_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, # put both in one stream
+            encoding='UTF-8',
+            errors='replace',
+        ) as ps:
+            maintenance_process = ps
+            if stop_signal is not None: # arrived while the process was being started
+                ps.send_signal(signal.SIGTERM)
+            stdout, _ = ps.communicate()
+    finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+
+    if stop_signal is not None:
+        # An OS package upgrade is never aborted halfway, so it may have completed in the meantime
+        if record_updated_apt_packages(stdout):
+            # The reboot that the normal path does after an upgrade cannot happen while stopping. Do it on next start
+            DB().query('UPDATE machines SET needs_revalidation = true, needs_reboot = true WHERE id = %s', params=(config['machine']['id'],))
+        raise ClientEnd(f"{signal.Signals(stop_signal).name} received during maintenance")
+
     if ps.returncode != 0:
         set_status('maintenance_error')
-        error_helpers.log_error('Cluster maintenance failed', stdout=ps.stdout, machine=config['machine']['description'])
-        time.sleep(config['cluster']['client']['time_between_control_workload_validations'])
+        error_helpers.log_error('Cluster maintenance failed', stdout=stdout, machine=config['machine']['description'])
+        return False # caller handles back-off and retry
 
-    set_status('maintenance_end', data=ps.stdout)
+    set_status('maintenance_end', data=stdout)
 
-    if updated_apt_packages := re.findall(r'<<<< UPDATED APT PACKAGES >>>>\n(.*)\n<<<< END UPDATED APT PACKAGES >>>>', ps.stdout, re.DOTALL):
-        updated_apt_packages_list = updated_apt_packages[0].split('\n')
-        DB().query('INSERT INTO cluster_changelog (message, machine_id) VALUES (%s, %s)', params=(updated_apt_packages_list, config['machine']['id']))
-
+    if record_updated_apt_packages(stdout):
         return True # must run validation workload again. New packages installed
 
     return None
+
+def record_updated_apt_packages(maintenance_stdout):
+    config = GlobalConfig().config # pylint: disable=redefined-outer-name
+
+    if updated_apt_packages := re.findall(r'<<<< UPDATED APT PACKAGES >>>>\n(.*)\n<<<< END UPDATED APT PACKAGES >>>>', maintenance_stdout, re.DOTALL):
+        updated_apt_packages_list = updated_apt_packages[0].split('\n')
+        DB().query('INSERT INTO cluster_changelog (message, machine_id) VALUES (%s, %s)', params=(updated_apt_packages_list, config['machine']['id']))
+        return True
+
+    return False
 
 def do_measurement_control():
     config = GlobalConfig().config # pylint: disable=redefined-outer-name
     cwl = config['cluster']['client']['control_workload']
 
     set_status('measurement_control_start')
-    validate.run_workload(cwl['name'], cwl['uri'], cwl['filename'], cwl['branch'])
+    # run in child process so that memory used by the measurement is handed back to the OS afterwards
+    # and does not inflate the GMT Overhead of all following measurements. See lib/process_isolation.py
+    run_id = run_isolated(validate.run_workload, cwl['name'], cwl['uri'], cwl['filename'], cwl['branch'])
     set_status('measurement_control_end')
 
-    stddev_data = validate.get_workload_stddev(cwl['uri'], cwl['filename'], cwl['branch'], config['machine']['id'], cwl['comparison_window'], cwl['phase'], cwl['metrics'])
-    print('get_workload_stddev returned: ', stddev_data)
-
     try:
-        message = validate.validate_workload_stddev(stddev_data, cwl['metrics'])
+        # also isolated, as the statistics pull in numpy / scipy, which should not stay loaded in the client
+        message = run_isolated(validate.validate_workload, cwl, config['machine']['id'], expected_run_id=run_id)
+        print('validate_workload returned:\n', '\n'.join(message))
         if config['cluster']['client']['send_control_workload_status_mail'] and config['admin']['notification_email']:
             EmailSimpleJob.insert(
                 user_id=0, # User 0 is the [GMT-SYSTEM] user
                 email=config['admin']['notification_email'],
-                name=f"{config['machine']['description']} is operating normally. All STDDEV fine.",
+                name=f"{config['machine']['description']} is operating normally. Control workload within limits.",
                 message='\n'.join(message)
             )
 
@@ -249,17 +295,30 @@ if __name__ == '__main__':
 
     config = GlobalConfig().config
 
+    try:
+        validate.check_control_workload_config(config['cluster']['client']['control_workload'])
+    except validate.ValidationWorkloadConfigError as exc:
+        error_helpers.log_error('Control workload config is invalid', exception=exc, machine=config['machine']['description'])
+        sys.exit(1)
+
     needs_revalidation = False
     last_24h_maintenance = 0
+    maintenance_failed = False # when True next maintenance always runs in full incl. OS updates
     temperature_errors = 0
     temperature_cooldown_time = 0
 
     try:
         signal.signal(signal.SIGTERM, handle_sigterm)
 
-        result = DB().fetch_one('SELECT needs_revalidation FROM machines WHERE id = %s', params=(config['machine']['id'],), fetch_mode='dict')
+        result = DB().fetch_one('SELECT needs_revalidation, needs_reboot FROM machines WHERE id = %s', params=(config['machine']['id'],), fetch_mode='dict')
         if result and result['needs_revalidation']:
             needs_revalidation = True
+
+        if not args.testing and result and result['needs_reboot']:
+            print('OS packages were upgraded during a stopped maintenance, but no reboot happened yet. Rebooting before validation ...')
+            # reset before rebooting, as the client cannot tell afterwards whether the reboot happened
+            DB().query('UPDATE machines SET needs_reboot = false WHERE id = %s', params=(config['machine']['id'],))
+            systemctl_change_state('reboot')
 
         while True:
             if not args.testing:
@@ -267,7 +326,12 @@ if __name__ == '__main__':
 
             # run forced maintenance with maintenance every 24 hours
             if not args.testing and last_24h_maintenance < (time.time() - 43200): # every 12 hours
-                if do_maintenance(): # returns True if packages where installed and then we must do revalidation and reboot
+                maintenance_result = do_maintenance(force_os_update=maintenance_failed)
+                maintenance_failed = maintenance_result is False
+                if maintenance_failed:
+                    time.sleep(600)
+                    continue # retry maintenance. Do not run jobs on a machine with failed maintenance
+                if maintenance_result: # returns True if packages where installed and then we must do revalidation and reboot
                     DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
                     systemctl_change_state('reboot')
                 last_24h_maintenance = time.time()
@@ -294,7 +358,13 @@ if __name__ == '__main__':
             if job:
                 set_status('job_start', run_id=job._run_id)
                 try:
-                    job.process()
+                    try:
+                        # run in child process so that memory used by the measurement, its post-processing and the
+                        # optimization reporters is handed back to the OS afterwards and does not inflate the
+                        # GMT Overhead of all following measurements. See lib/process_isolation.py
+                        run_isolated(job.process)
+                    finally:
+                        job.load_run_id() # run_id was only set on the job object in the child process
                     if temperature_cooldown_time > 0:
                         DB().query('UPDATE machines SET cooldown_time_after_job=%s WHERE id = %s', params=(temperature_cooldown_time, config['machine']['id']))
                     temperature_errors = 0
@@ -344,11 +414,17 @@ if __name__ == '__main__':
 
                 finally:
                     # run periodic maintenance between every run, but not if we are shutting down anyway
-                    if not args.testing and not isinstance(sys.exc_info()[1], ClientEnd):
-                        if do_maintenance(): # returns True if packages where installed and then we must do revalidation and reboot
-                            DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
-                            systemctl_change_state('reboot')
-                        last_24h_maintenance = time.time()
+                    if not args.testing and not isinstance(sys.exc_info()[1], (ClientEnd, KeyboardInterrupt)):
+                        maintenance_result = do_maintenance(force_os_update=maintenance_failed)
+                        maintenance_failed = maintenance_result is False
+                        if maintenance_failed:
+                            time.sleep(600) # back-off so that the retry does not hit the same transient error immediately
+                            last_24h_maintenance = 0 # forces retry at top of the loop before next job is picked
+                        else:
+                            if maintenance_result: # returns True if packages where installed and then we must do revalidation and reboot
+                                DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
+                                systemctl_change_state('reboot')
+                            last_24h_maintenance = time.time()
 
             else:
                 set_status('job_no')
@@ -413,4 +489,4 @@ if __name__ == '__main__':
         )
 
     finally:
-        DB().shutdown()
+        DB.shutdown_if_initialized()

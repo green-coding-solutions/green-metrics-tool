@@ -5,10 +5,6 @@ inputs:
     description: 'Task to be executed (setup, run, or all). "all" runs setup and run in one call - the original, single-step behavior. Call this action twice, once with "setup" and once with "run", to see them as separate steps in the GitHub Actions log.'
     required: false
     default: 'all'
-  metrics-to-turn-off:
-    description: 'a list of metrics to turn off that is passed to the disable metrics script'
-    required: false
-    default: ''
   gmt-directory:
     description: 'The root directory of the gmt repository'
     required: false
@@ -59,11 +55,27 @@ runs:
           echo "GMT Pytest task was called with ${{ inputs.task }} instead" >> $GITHUB_STEP_SUMMARY
           exit 1
 
+    # The host python must have the same major.minor version as the gunicorn docker image, so the docker build
+    # can reuse the host pip cache. The install script only warns on a mismatch (see check_python_version_matches_docker),
+    # so the pipeline forces the matching version here
+    - id: docker_python_version
+      if: inputs.task == 'setup' || inputs.task == 'all'
+      shell: bash
+      working-directory: ${{ inputs.gmt-directory }}
+      run: |
+        version=$(sed -n 's/^FROM python:\([0-9]*\.[0-9]*\).*/\1/p' docker/Dockerfile-gunicorn | head -n 1)
+        if [[ -z $version ]]; then
+          echo 'Could not determine the python version from docker/Dockerfile-gunicorn' >&2
+          exit 1
+        fi
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+
     - name: setup_python
+      id: setup_python # referenced by the cache keys below, so a python version change invalidates them
       if: inputs.task == 'setup' || inputs.task == 'all'
       uses: actions/setup-python@v7
       with:
-        python-version: '3.14'
+        python-version: ${{ steps.docker_python_version.outputs.version }}
 
     - id: python_cache
       if: inputs.task == 'setup' || inputs.task == 'all'
@@ -71,6 +83,20 @@ runs:
       with:
         path: .venv
         key: pip-${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}-${{ hashFiles('requirements-dev.txt') }}-${{ hashFiles('docker/requirements.txt') }}-${{ hashFiles('metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt') }}
+
+    # Filled by the host pip install of the install script and read by the gunicorn docker build
+    # (see docker/Dockerfile-gunicorn). Cached separately from the .venv: on a .venv cache hit the host pip install
+    # downloads nothing, but the docker build still needs the packages.
+    # restore-keys: when requirements change, most packages are still in the previous cache.
+    # On Blacksmith runners actions/cache is transparently served by their cache.
+    - id: gmt_pip_cache
+      if: inputs.task == 'setup' || inputs.task == 'all'
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/pip
+        key: pip-cache-${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}-${{ hashFiles('docker/requirements.txt') }}-${{ hashFiles('metric_providers/psu/energy/ac/xgboost/machine/model/requirements.txt') }}
+        restore-keys: |
+          pip-cache-${{ steps.setup_python.outputs.python-version }}-
 
     - name: install script and packages
       if: inputs.task == 'setup' || inputs.task == 'all'
@@ -80,12 +106,12 @@ runs:
         if ${{inputs.ee}}; then
           if [[ "${{inputs.ee-branch}}" != '' ]]; then
             echo "Using ee-branch ${{inputs.ee-branch}}"
-            ./install_linux.sh -p testpw -a http://api.green-coding.internal:9142 -m http://metrics.green-coding.internal:9142 -T -L -z -f -j -d -g -e github-actions-test --ee-branch ${{inputs.ee-branch}} --nvidia-gpu --ai --tz GMT --disable-path-security --no-elephant --no-software-view
+            ./install_linux.sh -p testpw -a http://api.green-coding.internal:9142 -m http://metrics.green-coding.internal:9142 -T -L -z -f -j -d -g -e github-actions-test --ee-branch ${{inputs.ee-branch}} --nvidia-gpu --ai --tz GMT --disable-path-security --no-elephant --no-software-view --no-cgroup-delegation
           else
-            ./install_linux.sh -p testpw -a http://api.green-coding.internal:9142 -m http://metrics.green-coding.internal:9142 -T -L -z -f -j -d -g -e github-actions-test --nvidia-gpu --ai --tz GMT --disable-path-security --no-elephant --no-software-view
+            ./install_linux.sh -p testpw -a http://api.green-coding.internal:9142 -m http://metrics.green-coding.internal:9142 -T -L -z -f -j -d -g -e github-actions-test --nvidia-gpu --ai --tz GMT --disable-path-security --no-elephant --no-software-view --no-cgroup-delegation
           fi
         else
-          ./install_linux.sh -p testpw -a http://api.green-coding.internal:9142 -m http://metrics.green-coding.internal:9142 -T -L -z -f -j -d -g --nvidia-gpu --tz GMT --disable-path-security --no-elephant --no-software-view
+          ./install_linux.sh -p testpw -a http://api.green-coding.internal:9142 -m http://metrics.green-coding.internal:9142 -T -L -z -f -j -d -g --nvidia-gpu --tz GMT --disable-path-security --no-elephant --no-software-view --no-cgroup-delegation
         fi
         source .venv/bin/activate
       env:
@@ -115,7 +141,7 @@ runs:
     # for debugging purposes you can setup a ssh connection by setting 'inputs.enable-ssh' to true
     - name: Setup upterm session
       if: (inputs.task == 'setup' || inputs.task == 'all') && inputs.enable-ssh == 'true'
-      uses: owenthereal/action-upterm@95a37de421619d5caf052b4c796c894b1f663afb
+      uses: owenthereal/action-upterm@6c2d60e09009f59cb4c45c88767c78701f14d121
       with:
         limit-access-to-actor: true # Restrict to the user who triggered the workflow
 

@@ -7,6 +7,7 @@ sys.path.append(CURRENT_DIR) # needed to import model which is in subfolder
 import model.xgb as mlmodel
 
 from metric_providers.base import BaseMetricProvider, MetricProviderConfigurationError
+from metric_providers.cpu.utilization.procfs.system.provider import calculate_cpu_utilization
 from lib.global_config import GlobalConfig
 from lib.utils import get_metric_providers
 
@@ -70,7 +71,18 @@ class PsuEnergyAcXgboostMachineProvider(BaseMetricProvider):
                     Did you activate the cpu_utilization_mach_system or cpu_utilization_procfs_system in the config.yml too? \
                     This is required to run PsuEnergyAcXgboostMachineProvider")
 
-        return super()._read_metrics()
+        # cpu_utilization_procfs_system reports the raw /proc/stat fields with a detail_name column and the
+        # utilization must be derived from them. cpu_utilization_mach_system directly reports the utilization.
+        with open(self._filename, 'r', encoding='utf-8') as file:
+            has_detail_name = len(file.readline().split()) == 3
+        self._metrics = {'time': int, 'value': int, 'detail_name': str} if has_detail_name else {'time': int, 'value': int}
+
+        df = super()._read_metrics()
+
+        if has_detail_name:
+            df = calculate_cpu_utilization(df)
+
+        return df
 
     # Cloud-Energy does only use CPU utilization as an input metric and thus cannot actually suffer from an underflow
     def _check_resolution_underflow(self, df):

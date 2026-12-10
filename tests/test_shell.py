@@ -49,7 +49,6 @@ def _make_runner(**overrides):
         "dev_no_save": True,
         "dev_no_metrics": True,
         "dev_no_system_checks": True,
-        "skip_optimizations": True,
     }
     values.update(overrides)
     return ShellScenarioRunner(**values)
@@ -146,6 +145,21 @@ def test_parse_args_accepts_a_custom_user_id(monkeypatch):
 
 # the command belongs in the run metadata like every other runner argument. It is stored in
 # runs.usage_scenario anyway, so withholding it here would hide it from nobody
+def test_shell_runner_cleanup_does_not_need_docker(monkeypatch):
+    original_run = subprocess.run
+
+    def run_without_docker(cmd, *args, **kwargs):
+        if cmd and cmd[0] == 'docker':
+            raise FileNotFoundError(2, 'No such file or directory', 'docker')
+        return original_run(cmd, *args, **kwargs)
+
+    runner = _make_runner()
+    # subprocess is a shared module, so only patch it around cleanup() and not for the fixture teardowns
+    with monkeypatch.context() as patch:
+        patch.setattr(scenario_runner.subprocess, 'run', run_without_docker)
+        runner.cleanup() # must not raise on machines without Docker
+
+
 def test_shell_runner_records_the_command_in_runner_arguments():
     runner = _make_runner(shell_command='echo "hello host"')
 

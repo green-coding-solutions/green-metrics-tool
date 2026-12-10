@@ -10,7 +10,6 @@
 #include <stdbool.h>
 #include "gmt-lib.h"
 
-static struct timespec offset;
 
 
 void loop_utilization(unsigned int msleep_time) {
@@ -23,25 +22,30 @@ void loop_utilization(unsigned int msleep_time) {
         struct timeval now;
 
         if (err == KERN_SUCCESS) {
-            float ut_total = 0U;
-            for (unsigned i = 0; i < numCPUsU; ++i) {
-                float inUse, total;
-                if (prevCpuInfo) {
+            // The first reading only serves as baseline. Its absolute ticks are the average since boot, not the interval
+            if (prevCpuInfo) {
+                float ut_total = 0U;
+                unsigned int counted_cpus = 0;
+                for (unsigned i = 0; i < numCPUsU; ++i) {
+                    float inUse, total;
                     inUse = ((cpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_USER] - prevCpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_USER]) +
                             (cpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM] - prevCpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM]) +
                             (cpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_NICE] - prevCpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_NICE]));
                     total = inUse + (cpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_IDLE] - prevCpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_IDLE]);
-                } else {
-                    inUse = cpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_USER] + cpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM] + cpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_NICE];
-                    total = inUse + cpuInfo[(CPU_STATE_MAX * i) + CPU_STATE_IDLE];
+
+                    // A core without any ticks in the interval (e.g. parked or interval shorter than a tick) would yield
+                    // 0 / 0 = NaN and poison the whole sample. It is left out of the average instead
+                    if (total > 0) {
+                        ut_total = ut_total + (inUse / total);
+                        counted_cpus++;
+                    }
                 }
-                ut_total = ut_total + (inUse / total);
+
+                if (counted_cpus > 0) {
+                    get_time(&now);
+                    printf("%ld%06i %i\n", now.tv_sec, now.tv_usec, (int)( (ut_total / (float)counted_cpus)*100*100) );
+                }
             }
-
-            get_adjusted_time(&now, &offset);
-
-
-            printf("%ld%06i %i\n", now.tv_sec, now.tv_usec, (int)( (ut_total / (float)numCPUsU)*100*100) );
 
             if (prevCpuInfo) {
                 size_t prevCpuInfoSize = sizeof(integer_t) * numPrevCpuInfo;
@@ -57,6 +61,7 @@ void loop_utilization(unsigned int msleep_time) {
             fprintf(stderr, "Error: %s\n", mach_error_string(err));
         }
 
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000);
     }
 }
@@ -87,7 +92,8 @@ int main(int argc, char **argv) {
     int c;
     unsigned int msleep_time=1000;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     while ((c = getopt (argc, argv, "i:hc")) != -1) {
         switch (c) {
@@ -111,8 +117,6 @@ int main(int argc, char **argv) {
             exit(-1);
         }
     }
-
-    get_time_offset(&offset);
 
     loop_utilization(msleep_time);
 

@@ -1,5 +1,6 @@
 import os
 import math
+import pandas
 import pytest
 import shutil
 import tempfile
@@ -18,6 +19,8 @@ from metric_providers.powermetrics.provider import PowermetricsProvider
 from metric_providers.psu.energy.ac.xgboost.machine.provider import PsuEnergyAcXgboostMachineProvider
 from metric_providers.cpu.utilization.cgroup.system.provider import CpuUtilizationCgroupSystemProvider
 from metric_providers.cpu.utilization.cgroup.container.provider import CpuUtilizationCgroupContainerProvider
+from metric_providers.cpu.utilization.procfs.system.provider import CpuUtilizationProcfsSystemProvider, calculate_cpu_utilization, calculate_cpu_stats, CPU_STATS_FIELDS
+from metric_providers.psu.energy.ac.sdia.machine.provider import PsuEnergyAcSdiaMachineProvider
 
 from unittest.mock import patch
 
@@ -257,7 +260,89 @@ def test_cloud_energy():
 
     assert df.metric.unique() == ['psu_energy_ac_xgboost_machine']
 
-    assert math.isclose(df[df.metric == 'psu_energy_ac_xgboost_machine'].value.mean(), 7076857.12, abs_tol=1e-3)
+    assert math.isclose(df[df.metric == 'psu_energy_ac_xgboost_machine'].value.mean(), 7101284.928, abs_tol=1e-3)
+
+def test_cpu_utilization_procfs_system():
+    obj = CpuUtilizationProcfsSystemProvider(100, folder=GMT_METRICS_DIR, skip_check=True)
+    obj._filename = os.path.join(GMT_ROOT_DIR, './tests/data/metrics/cpu_utilization_procfs_system.log')
+
+    df_utilization, df_stats = obj.read_metrics()
+
+    assert df_utilization.metric.unique() == ['cpu_utilization_procfs_system']
+    assert df_utilization.detail_name.unique() == ['[SYSTEM]']
+    assert df_utilization.unit.unique() == ['Ratio']
+    assert len(df_utilization) == 200
+    assert math.isclose(df_utilization.value.mean(), 1107.0, abs_tol=1e-3)
+
+    assert df_stats.metric.unique() == ['cpu_stats_procfs_system']
+    assert df_stats.unit.unique() == ['Ratio']
+    assert sorted(df_stats.detail_name.unique()) == sorted(['user', 'nice', 'system', 'idle', 'iowait', 'irq', 'softirq'])
+    assert (df_stats.groupby('detail_name').size() == 200).all()
+
+    per_time = df_stats.pivot(index='time', columns='detail_name', values='value')
+    # fixture has exactly 10000 ticks per sample, so no rounding happens
+    assert (per_time.sum(axis=1) == 10000).all()
+    assert (per_time[['user', 'nice', 'system', 'irq', 'softirq']].sum(axis=1).values == df_utilization.value.values).all()
+
+def test_cpu_utilization_procfs_system_calculation():
+    df = pandas.DataFrame.from_records([
+        # rounding: compute 1 of 3 ticks -> 3333
+        *[(1, v, f) for f, v in zip(CPU_STATS_FIELDS, [1, 0, 0, 2, 0, 0, 0])],
+        # no ticks at all must not divide by zero
+        *[(2, 0, f) for f in CPU_STATS_FIELDS],
+        # irq and softirq are compute time, iowait is not
+        *[(3, v, f) for f, v in zip(CPU_STATS_FIELDS, [0, 0, 0, 50, 25, 15, 10])],
+        # incomplete sample is dropped
+        (4, 10, 'user'), (4, 10, 'nice'),
+    ], columns=['time', 'value', 'detail_name'])
+
+    utilization = calculate_cpu_utilization(df)
+    assert utilization['time'].tolist() == [1, 2, 3]
+    assert utilization['value'].tolist() == [3333, 0, 2500]
+
+    stats = calculate_cpu_stats(df).pivot(index='time', columns='detail_name', values='value')
+    assert stats.loc[1, 'user'] == 3333 and stats.loc[1, 'idle'] == 6666
+    assert (stats.loc[2] == 0).all()
+    assert stats.loc[3, 'iowait'] == 2500 and stats.loc[3, 'irq'] == 1500
+
+    with pytest.raises(ValueError, match='unknown /proc/stat fields'):
+        calculate_cpu_utilization(pandas.DataFrame.from_records([(1, 1, 'steal')], columns=['time', 'value', 'detail_name']))
+
+def _utilization_reference_log(tmp_path):
+    # the same utilization values as in cpu_utilization_procfs_system.log, but in the plain TIME VALUE format
+    lines = Path(GMT_ROOT_DIR, 'tests/data/metrics/cpu_utilization_procfs_system.log').read_text(encoding='utf-8').splitlines()
+    df = pandas.DataFrame([line.split(' ') for line in lines], columns=['time', 'value', 'detail_name']).astype({'time': int, 'value': int})
+    utilization = calculate_cpu_utilization(df)
+    reference = tmp_path / 'cpu_utilization_reference.log'
+    reference.write_text(''.join(f"{row.time} {row.value}\n" for row in utilization.itertuples()), encoding='utf-8')
+    return reference
+
+def test_cloud_energy_procfs(tmp_path):
+    filename = os.path.join(GMT_ROOT_DIR, './tests/data/metrics/cpu_utilization_procfs_system.log')
+    obj = PsuEnergyAcXgboostMachineProvider(HW_CPUFreq=4000, CPUChips=1, CPUThreads=1, TDP=160,
+                 HW_MemAmountGB=4, folder=GMT_METRICS_DIR, skip_check=True, filename=filename)
+    df = obj.read_metrics()
+
+    obj_ref = PsuEnergyAcXgboostMachineProvider(HW_CPUFreq=4000, CPUChips=1, CPUThreads=1, TDP=160,
+                 HW_MemAmountGB=4, folder=GMT_METRICS_DIR, skip_check=True, filename=_utilization_reference_log(tmp_path))
+    df_ref = obj_ref.read_metrics()
+
+    assert df.metric.unique() == ['psu_energy_ac_xgboost_machine']
+    assert df.detail_name.unique() == ['[MACHINE]']
+    assert len(df) == 199 # first value is dropped due to diff
+    assert df[['time', 'value']].equals(df_ref[['time', 'value']])
+
+def test_sdia_procfs(tmp_path):
+    filename = os.path.join(GMT_ROOT_DIR, './tests/data/metrics/cpu_utilization_procfs_system.log')
+    obj = PsuEnergyAcSdiaMachineProvider(CPUChips=1, TDP=160, folder=GMT_METRICS_DIR, skip_check=True, filename=filename)
+    df = obj.read_metrics()
+
+    obj_ref = PsuEnergyAcSdiaMachineProvider(CPUChips=1, TDP=160, folder=GMT_METRICS_DIR, skip_check=True, filename=_utilization_reference_log(tmp_path))
+    df_ref = obj_ref.read_metrics()
+
+    assert df.metric.unique() == ['psu_energy_ac_sdia_machine']
+    assert len(df) == 199 # first value is dropped due to diff
+    assert df[['time', 'value']].equals(df_ref[['time', 'value']])
 
 def test_cgroup_system():
     with patch('lib.utils.find_own_cgroup_name') as find_own_cgroup_name:

@@ -159,6 +159,12 @@ static long long read_msr(int fd, unsigned int which) {
 #define CPU_ATOM_GEMINI_LAKE    122
 #define CPU_ATOM_DENVERTON    95
 #define CPU_TIGER_LAKE        140
+#define CPU_ICELAKE_X        106
+#define CPU_ICELAKE_D        108
+#define CPU_SAPPHIRERAPIDS_X    143
+#define CPU_EMERALDRAPIDS_X    207
+#define CPU_GRANITERAPIDS_X    173
+#define CPU_GRANITERAPIDS_D    174
 
 #define CPU_AMD_FAM17H        0xc000
 
@@ -170,14 +176,13 @@ static long long read_msr(int fd, unsigned int which) {
 // not pollute another threads state
 static unsigned int msr_rapl_units,msr_pkg_energy_status,msr_pp0_energy_status;
 static unsigned int msleep_time=1000;
-static struct timespec offset;
 
 static int detect_cpu(void) {
 
     FILE *fff;
 
     int vendor = -1;
-    int family,model = -1;
+    int family = -1, model = -1;
     int match_result = 0;
     char buffer[BUFSIZ],*result;
     char vendor_string[1024];
@@ -235,7 +240,7 @@ static int detect_cpu(void) {
         msr_pkg_energy_status=MSR_AMD_PKG_ENERGY_STATUS;
         msr_pp0_energy_status=MSR_AMD_PP0_ENERGY_STATUS;
 
-        if (family!=23 && family!=25) {
+        if (family!=23 && family!=25 && family!=26) { // Zen / Zen 2 (17h), Zen 3 / Zen 4 (19h), Zen 5 (1Ah)
             fprintf(stderr, "Maybe unsupported CPU family (%d). Please check vendor documentation and make a Pull-Request if wrong.\n",family);
             return -1;
         }
@@ -252,10 +257,13 @@ static int detect_cpu(void) {
 
 
 #define MAX_CPUS    1024
-#define MAX_PACKAGES    16
+#define MAX_PACKAGES    256 // capacity of the dense package storage, not a limit on the package IDs
 
 static int total_cores=0,total_packages=0;
-static int package_map[MAX_PACKAGES];
+// Packages are stored densely in discovery order. The raw physical_package_id from sysfs is only kept for the
+// output label and never used as array index, as it is not guaranteed to be contiguous or below MAX_PACKAGES
+static int package_cpu[MAX_PACKAGES]; // first cpu found in that package, used to read the MSRs
+static int package_id[MAX_PACKAGES];
 
 static int detect_packages(void) {
 
@@ -263,8 +271,6 @@ static int detect_packages(void) {
     FILE *fff;
     int package;
     int i;
-
-    for(i=0;i<MAX_PACKAGES;i++) package_map[i]=-1;
 
     for(i=0;i<MAX_CPUS;i++) {
         snprintf(filename, PATH_MAX, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id",i);
@@ -277,9 +283,21 @@ static int detect_packages(void) {
             exit(127);
         }
 
-        if (package_map[package]==-1) {
+        bool known = false;
+        for (int p = 0; p < total_packages; p++) {
+            if (package_id[p] == package) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            if (total_packages >= MAX_PACKAGES) {
+                fprintf(stderr, "More than %d CPU packages found. Not supported.\n", MAX_PACKAGES);
+                exit(127);
+            }
+            package_id[total_packages] = package;
+            package_cpu[total_packages] = i;
             total_packages++;
-            package_map[package]=i;
         }
         total_cores++;
     }
@@ -298,6 +316,7 @@ static int detect_packages(void) {
 
 int dram_avail=0;
 int different_units=0;
+int fixed_psys_unit=0;
 double cpu_energy_units[MAX_PACKAGES],dram_energy_units[MAX_PACKAGES];
 unsigned int energy_status;
 double energy_units[MAX_PACKAGES];
@@ -312,11 +331,26 @@ static int check_availability(int cpu_model, int measurement_mode) {
                 different_units=0;
                 break;
 
+            // Server DRAM domain with fixed 15.3 uJ unit. Same as rapl_defaults_hsw_server in the Linux kernel
+            // (drivers/powercap/intel_rapl_msr.c) and has_fixed_rapl_unit in turbostat
             case CPU_HASWELL_EP:
             case CPU_BROADWELL_EP:
             case CPU_SKYLAKE_X:
+            case CPU_ICELAKE_X:
+            case CPU_ICELAKE_D:
                 dram_avail=1;
                 different_units=1;
+                break;
+
+            // Since Sapphire Rapids the server DRAM domain uses the unit from MSR_RAPL_POWER_UNIT again.
+            // Kernel: rapl_defaults_spr_server has no dram_domain_energy_unit. turbostat: spr_features (also used for
+            // Granite Rapids, which the kernel reads via TPMI instead of MSRs) has no has_fixed_rapl_unit
+            case CPU_SAPPHIRERAPIDS_X:
+            case CPU_EMERALDRAPIDS_X:
+            case CPU_GRANITERAPIDS_X:
+            case CPU_GRANITERAPIDS_D:
+                dram_avail=1;
+                different_units=0;
                 break;
 
             case CPU_KNIGHTS_LANDING:
@@ -362,6 +396,20 @@ static int check_availability(int cpu_model, int measurement_mode) {
         }
     }
 
+    if(measurement_mode == MEASURE_PSYS) {
+        switch(cpu_model) {
+            // The PSYS domain of these servers counts in fixed 1 J steps and not in the unit from MSR_RAPL_POWER_UNIT.
+            // Kernel: rapl_defaults_spr_server .psys_domain_energy_unit = NANOJOULE_PER_JOULE.
+            // turbostat: spr_features .has_fixed_rapl_psys_unit (rapl_psys_energy_units = 1.0)
+            case CPU_SAPPHIRERAPIDS_X:
+            case CPU_EMERALDRAPIDS_X:
+            case CPU_GRANITERAPIDS_X:
+            case CPU_GRANITERAPIDS_D:
+                fixed_psys_unit=1;
+                break;
+        }
+    }
+
     if(measurement_mode == MEASURE_DRAM && !dram_avail) {
         fprintf(stderr,"DRAM not available for your processer. %d\n", measurement_mode);
         exit(-1);
@@ -381,7 +429,7 @@ static int setup_measurement_units(int measurement_mode) {
     int j;
     long long result;
     for(j=0;j<total_packages;j++) {
-        fd=open_msr(package_map[j]);
+        fd=open_msr(package_cpu[j]);
 
         /* Calculate the units used */
         result=read_msr(fd,msr_rapl_units);
@@ -419,7 +467,11 @@ static int setup_measurement_units(int measurement_mode) {
         }
         else if(measurement_mode == MEASURE_PSYS) {
             energy_status = MSR_PLATFORM_ENERGY_STATUS;
-            energy_units[j] = cpu_energy_units[j]; // are identical according to March 2024 Intel Dev Manual to CPU
+            if (fixed_psys_unit) {
+                energy_units[j] = 1.0; // Joule
+            } else {
+                energy_units[j] = cpu_energy_units[j]; // are identical according to March 2024 Intel Dev Manual to CPU
+            }
         }
         else {
             fprintf(stderr,"Unknown measurement mode: %d\n",measurement_mode);
@@ -449,55 +501,42 @@ static int check_system() {
 static void rapl_msr(int measurement_mode) {
     int fd[total_packages];
     struct timeval now;
-    long long result[total_packages];
+    // The energy status counters are 32 bit wide (bits 32-63 are reserved) and wrap around
+    // The after reading of one interval is the before reading of the next one, so no energy is lost between intervals
+    uint32_t counter_before[total_packages];
+    uint32_t counter_after;
     double energy_output = 0.0;
-    double package_before[total_packages],package_after[total_packages];
 
 
     for(int i=0;i<total_packages;i++) {
-        fd[i]=open_msr(package_map[i]);
+        fd[i]=open_msr(package_cpu[i]);
+        counter_before[i]=(uint32_t)read_msr(fd[i],energy_status);
     }
 
     while(1) {
-        for(int j=0;j<total_packages;j++) {
-            result[j]=read_msr(fd[j],energy_status);
-            /*
-            if(result[j]<0){
-                fprintf(stderr,"Negative Energy Reading: %lld\n", result[j]);
-                exit(-1);
-            }*/
-            package_before[j]=(double)result[j]*energy_units[j];
-        }
-
         usleep(msleep_time*1000);
 
         for(int k=0;k<total_packages;k++) {
-            result[k]=read_msr(fd[k],energy_status);
+            counter_after=(uint32_t)read_msr(fd[k],energy_status);
 
-            package_after[k]=(double)result[k]*energy_units[k];
-            energy_output = package_after[k]-package_before[k];
+            // Unsigned 32 bit subtraction also yields the correct delta when the counter wrapped around in between.
+            // A double wrap within one interval is not possible: With the smallest unit in use (15.3 uJ) the counter needs
+            // more than 60 s to wrap even at 1000 W.
+            energy_output = (double)(uint32_t)(counter_after-counter_before[k])*energy_units[k];
+            counter_before[k] = counter_after;
 
-            // The register can overflow at some point, leading to the subtraction giving an incorrect value (negative)
-            // For now, skip reporting this value. in the future, we can use a branchless alternative
-            if(energy_output>=0) {
+            get_time(&now);
 
-                get_adjusted_time(&now, &offset);
-
-                if (measurement_mode == MEASURE_ENERGY_PKG) {
-                    printf("%ld%06ld %lld Package_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), k);
-                } else if (measurement_mode == MEASURE_DRAM) {
-                    printf("%ld%06ld %lld DRAM_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), k);
-                } else if (measurement_mode == MEASURE_PSYS) {
-                    printf("%ld%06ld %lld PSYS_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), k);
-                }
+            if (measurement_mode == MEASURE_ENERGY_PKG) {
+                printf("%ld%06ld %lld Package_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
+            } else if (measurement_mode == MEASURE_DRAM) {
+                printf("%ld%06ld %lld DRAM_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
+            } else if (measurement_mode == MEASURE_PSYS) {
+                printf("%ld%06ld %lld PSYS_%d\n", now.tv_sec, now.tv_usec, (long long)(energy_output*1000000), package_id[k]);
             }
-            /*
-            else {
-                fprintf(stderr, "Energy reading had unexpected value: %f", energy_output);
-                exit(-1);
-            }*/
 
         }
+        fflush(stdout); // write the complete sample in one write() call
 
     }
 
@@ -545,7 +584,8 @@ int main(int argc, char **argv) {
     }
 
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     cpu_model=detect_cpu();
     detect_packages();
@@ -555,8 +595,6 @@ int main(int argc, char **argv) {
     if(check_system_flag){
         exit(check_system());
     }
-
-    get_time_offset(&offset);
 
     rapl_msr(measurement_mode);
 

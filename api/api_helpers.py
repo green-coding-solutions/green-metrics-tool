@@ -7,7 +7,6 @@ from functools import cache
 import typing
 import uuid
 import math
-import time
 import orjson
 
 from starlette.background import BackgroundTask
@@ -23,10 +22,12 @@ from lib.db import DB
 from lib import error_helpers
 from lib.user import User, UserAuthenticationError
 from lib.secure_variable import SecureVariable
+from lib.stats_helpers import prediction_interval_p_value
 
 import redis
 from enum import Enum
 
+FUTURE_TIMESTAMP_TOLERANCE_S = 1 # Clients with NTP-synced clocks are within milliseconds of the API. This only absorbs that small skew; unsynced clients are still rejected
 MAX_LOG_CHARS = 1_000_000 # Roughly 10k lines at 100 chars per line. Larger system log messages slow down the frontend too much. Also adapt the "clipped" message in the frontend when changing
 
 def get_artifact(artifact_type: Enum, key: str, decode_responses=True):
@@ -265,6 +266,47 @@ def get_timeline_query(user, uri, filename, usage_scenario_variables, machine_id
 
     return (query, params)
 
+# Attributes that are displayed as common info for each comparison case
+COMMON_INFO_KEYS_PER_CASE = {
+    'Repeated Run on same Commit Hash': ['Repository', 'Filename', 'Usage Scenario', 'Machine', 'Branch', 'Commit'],
+    'Repeated Run (Two only) on same Commit Hash': ['Repository', 'Filename', 'Usage Scenario', 'Machine', 'Branch', 'Commit'],
+    'Usage Scenario': ['Repository', 'Machine', 'Branch', 'Commit'],
+    'Machine': ['Repository', 'Filename', 'Usage Scenario', 'Branch', 'Commit'],
+    'Commit': ['Repository', 'Filename', 'Usage Scenario', 'Machine'],
+    'Repository': ['Machine', 'Branch'],
+    'Branch': ['Repository', 'Filename', 'Usage Scenario', 'Machine'],
+}
+
+def get_common_info(user, ids, case):
+    # The case only decides which attributes are displayed. Whether they are actually identical for all compared runs
+    # must be checked on the data, as force_mode skips all checks in determine_comparison_case() and e.g.
+    # Repository mode allows a different branch per repo
+    # ARRAY_AGG(DISTINCT) is used instead of COUNT(DISTINCT), as COUNT ignores NULL values
+    query = """
+            SELECT
+                ARRAY_AGG(DISTINCT r.uri), ARRAY_AGG(DISTINCT r.filename), ARRAY_AGG(DISTINCT r.usage_scenario->>'name'),
+                ARRAY_AGG(DISTINCT m.description), ARRAY_AGG(DISTINCT r.branch), ARRAY_AGG(DISTINCT r.commit_hash)
+            FROM runs as r
+            LEFT JOIN machines as m ON m.id = r.machine_id
+            WHERE
+                (TRUE = %s OR r.user_id = ANY(%s::int[]) OR r.public = TRUE)
+                AND r.id = ANY(%s::uuid[])
+        """
+    params = (user.is_super_user(), user.visible_users(), ids)
+    data = DB().fetch_one(query, params=params)
+
+    common_info = {}
+    if data is None:
+        return common_info
+
+    values_per_key = dict(zip(['Repository', 'Filename', 'Usage Scenario', 'Machine', 'Branch', 'Commit'], data))
+    for key in COMMON_INFO_KEYS_PER_CASE.get(case, []):
+        values = values_per_key[key]
+        if values is not None and len(values) == 1 and values[0] is not None:
+            common_info[key] = values[0]
+
+    return common_info
+
 def get_comparison_details(user, ids, comparison_db_key):
 
     query = sql.SQL('''
@@ -310,25 +352,52 @@ def get_comparison_details(user, ids, comparison_db_key):
 def determine_comparison_case(user, ids, force_mode=None):
 
     query = '''
-            WITH uniques as (
-                SELECT uri, filename, machine_id, commit_hash, branch, usage_scenario_variables
+            WITH visible_runs as (
+                SELECT id, uri, filename, machine_id, commit_hash, branch, usage_scenario_variables
                 FROM runs
                 WHERE
                     (TRUE = %s OR user_id = ANY(%s::int[]) OR public = TRUE)
                     AND id = ANY(%s::uuid[])
+            ), uniques as (
+                SELECT uri, filename, machine_id, commit_hash, branch, usage_scenario_variables
+                FROM visible_runs
                 GROUP BY uri, filename, usage_scenario_variables, machine_id, commit_hash, branch
+            ), per_repo as (
+                SELECT
+                    COUNT(DISTINCT filename) as usage_scenarios, COUNT(DISTINCT commit_hash) as commit_hashes,
+                    COUNT(DISTINCT branch) as branches, COUNT(DISTINCT usage_scenario_variables) as usage_scenario_variables
+                FROM uniques
+                GROUP BY uri
+            ), per_branch as (
+                SELECT COUNT(DISTINCT commit_hash) as commit_hashes
+                FROM uniques
+                GROUP BY uri, branch
             )
             SELECT
                 COUNT(DISTINCT uri ), COUNT(DISTINCT filename), COUNT(DISTINCT machine_id),
-                COUNT(DISTINCT commit_hash ), COUNT(DISTINCT branch), COUNT(DISTINCT usage_scenario_variables)
+                COUNT(DISTINCT commit_hash ), COUNT(DISTINCT branch), COUNT(DISTINCT usage_scenario_variables),
+                (SELECT MAX(usage_scenarios) FROM per_repo), (SELECT MAX(commit_hashes) FROM per_repo),
+                (SELECT MAX(branches) FROM per_repo), (SELECT MAX(usage_scenario_variables) FROM per_repo),
+                (SELECT MAX(commit_hashes) FROM per_branch),
+                (SELECT COUNT(*) FROM visible_runs)
             FROM uniques
     '''
     params = (user.is_super_user(), user.visible_users(), ids)
     data = DB().fetch_one(query, params=params)
-    if data is None or data == [] or data[1] is None: # special check for data[1] as this is aggregate query which always returns result
+    if data is None or data == []:
         raise RuntimeError('Could not determine compare case')
 
-    [repos, usage_scenarios, machine_ids, commit_hashes, branches, usage_scenario_variables] = data
+    [repos, usage_scenarios, machine_ids, commit_hashes, branches, usage_scenario_variables,
+     max_usage_scenarios_per_repo, max_commit_hashes_per_repo, max_branches_per_repo, max_usage_scenario_variables_per_repo,
+     max_commit_hashes_per_branch, run_count] = data
+    # run_count must be used instead of len(ids), as ids can contain duplicates as well as runs that do not exist or are
+    # not visible to the user. These are not part of the comparison
+
+    # The aggregate query always returns one row. If no requested run exists or is visible, all COUNTs are 0
+    # (uri is NOT NULL, so repos == 0 means no rows at all). Without this check auto mode would fall through to the
+    # IDs / Table fallback and fail later on with a 500 in get_comparison_details()
+    if repos == 0:
+        raise HTTPException(status_code=404, detail='None of the requested runs exist or you do not have access to them')
 
     # If we have one or more measurement in a phase_stat it will currently just be averaged
     # however, when we allow comparing runs we will get same phase_stats but with different repo etc.
@@ -369,20 +438,25 @@ def determine_comparison_case(user, ids, force_mode=None):
 
     ### AUTO MODE ####
 
+    # The RuntimeErrors in this block are only control flow and their messages are internal. They are never shown to
+    # the user, as every RuntimeError is caught below and turned into the IDs or Table fallback
     try:
 
         #pylint: disable=no-else-raise,no-else-return
         if repos == 2:
-            if usage_scenarios > 2:
-                raise RuntimeError('Different repos & more than 2 usage scenarios not supported')
+            # usage scenario, branch, commit and variables may differ between the two repos, but must be identical within
+            # each repo. Otherwise the runs of one repo would be averaged over e.g. different usage scenarios.
+            # Checking the total amount (<= 2) is not enough: repo A with variables X and Y vs. repo B with X would pass
             if machine_ids > 1:
                 raise RuntimeError('Different repos & machines not supported')
-            if branches > 2:
-                raise RuntimeError('Different repos & more than 2 branches not supported')
-            if commit_hashes > 2:
-                raise RuntimeError('Different repos & more than 2 different commits not supported')
-            if usage_scenario_variables > 2:
-                raise RuntimeError('Different repos & more than 2 sets of usage scenario variables not supported')
+            if max_usage_scenarios_per_repo > 1:
+                raise RuntimeError('Different repos & more than 1 usage scenario per repo not supported')
+            if max_branches_per_repo > 1:
+                raise RuntimeError('Different repos & more than 1 branch per repo not supported')
+            if max_commit_hashes_per_repo > 1:
+                raise RuntimeError('Different repos & more than 1 commit per repo not supported')
+            if max_usage_scenario_variables_per_repo > 1:
+                raise RuntimeError('Different repos & more than 1 set of usage scenario variables per repo not supported')
 
             return ('Repository', 'uri')  # Case D
 
@@ -419,8 +493,9 @@ def determine_comparison_case(user, ids, force_mode=None):
             raise RuntimeError('Less than 1 or more than 2 Machines per repo not supported.')
 
         if branches == 2:
-            if commit_hashes > 2:
-                raise RuntimeError('Different branches and more than 2 commits not supported')
+            # the commit may differ between the two branches, but must be identical within each branch (see Repository case)
+            if max_commit_hashes_per_branch > 1:
+                raise RuntimeError('Different branches & more than 1 commit per branch not supported')
             if usage_scenario_variables > 1:
                 raise RuntimeError('Different branches & usage scenario variables not supported')
 
@@ -443,14 +518,14 @@ def determine_comparison_case(user, ids, force_mode=None):
         if usage_scenario_variables == 2:
             return ('Usage Scenario Variables', 'usage_scenario_variables')  # Case E
 
-        if usage_scenario_variables > 3:
+        if usage_scenario_variables > 2:
             raise RuntimeError('Multiple usage scenario variables comparison not supported.')
 
         # important to check this case before checking repeated runs
         # reason being is that two runs will shown with rel stddev of the population
         # which is not what we want.
         # we want actual difference in A vs. B
-        if len(ids) == 2:
+        if run_count == 2:
             return ('Repeated Run (Two only) on same Commit Hash', 'id')
 
         if usage_scenario_variables == 1:
@@ -458,11 +533,11 @@ def determine_comparison_case(user, ids, force_mode=None):
 
         raise RuntimeError('Could not determine comparison case after checking all conditions')
 
-    except RuntimeError:
+    except RuntimeError: # message intentionally discarded, see comment at start of AUTO MODE
         # Although the check appears also couple of lines above we need it here again
         # Reason being is that two scenarios with two repos and two machines for instance will get into here
         # We then want to show this fallback
-        if len(ids) == 2:
+        if run_count == 2:
             ### DUO Case ####
             # In case we only encounter two IDs we can try to short circuit.
             # Before we would fail here. However for two scenarios we can ALWAYS
@@ -492,11 +567,9 @@ def get_phase_stats(user, ids):
             SELECT
                 a.phase, a.metric, a.detail_name, a.value, a.type, a.max_value, a.min_value,
                 a.sampling_rate_avg, a.sampling_rate_max, a.sampling_rate_95p, a.unit, a.hidden,
-                b.uri, c.id, b.filename, b.commit_hash, b.branch,
-                b.id, b.usage_scenario_variables
+                a.run_id
             FROM phase_stats as a
             LEFT JOIN runs as b on b.id = a.run_id
-            LEFT JOIN machines as c on c.id = b.machine_id
 
             WHERE
                 (TRUE = %s OR b.user_id = ANY(%s::int[]) OR b.public = TRUE)
@@ -547,8 +620,8 @@ def get_phase_stats(user, ids):
                                             mean: // mean per commit/repo etc.
                                             stddev:
                                             ci:
-                                            p_value: // Only case A for last key vs compare to the rest. one-sided t-test
-                                            is_significant: // Only case A .... one-sided t-test
+                                            p_value: // newest value vs. the previous values of this key. two-sided prediction-interval t-test (needs 3+ values)
+                                            is_significant: // see p_value
                                             values: [] // 1 for stats.html. 1+ for cases
                                             max_values: []
 
@@ -600,12 +673,18 @@ def get_phase_stats(user, ids):
                                     values: list // the actual values
             ...
 '''
-def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comparison_identifiers=None):
+def get_phase_stats_object(phase_stats, case=None, comparison_details=None):
+
+    # Runs are only grouped into comparison keys through comparison_details. A case without them would label per-run
+    # data as grouped, and comparison_details without a case would be an unlabeled comparison.
+    # RuntimeError and not ValueError, as this is a programming error and the routes turn ValueError into a 422
+    if bool(case) != bool(comparison_details):
+        raise RuntimeError(f"case and comparison_details must be given together or not at all. Got case {case!r} and {'no ' if not comparison_details else ''}comparison_details")
 
     phase_stats_object = {
         'comparison_case': case,
-        'comparison_details': comparison_details,
-        'comparison_identifiers': comparison_identifiers,
+        'comparison_details': None,
+        'comparison_identifiers': None,
         'data': OrderedDict()
     }
 
@@ -613,35 +692,53 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         phase_stats_object['comparison_details'] = transform_dict_to_list_two_level(comparison_details) # list, becase better parseable in echarts and lower overhead in JSON
         phase_stats_object['comparison_identifiers'] = list(comparison_details.keys())
 
+        # The comparison key of every run is determined only once, in get_comparison_details(). It must not be derived
+        # again from the run columns here, as a second derivation can disagree with it and then fails the lookup into
+        # comparison_details (e.g. a NULL commit_hash is the key 'None' there, but would be None here)
+        key_per_run = {run_id: key for key, runs in comparison_details.items() for run_id in runs}
+
+    seen_phase_stats = set()
+    seen_keys = OrderedDict() # used as ordered set
+
+    # Phases are inserted in the order of their first occurrence. A phase that only exists in a later run (e.g. an
+    # additional runtime sub phase) would otherwise be appended after [REMOVE] of the earlier runs. So it is inserted
+    # right after the phase that precedes it in its own run
+    phase_order = []
+    last_phase_per_run = {}
+
     for phase_stat in phase_stats:
         [
             phase, metric_name, detail_name, value, metric_type, max_value, min_value,
             sampling_rate_avg, sampling_rate_max, sampling_rate_95p, unit, hidden,
-            repo, machine_id, filename, commit_hash, branch,
-            run_id, usage_scenario_variables
+            run_id
         ] = phase_stat
 
         run_id = str(run_id)
 
-        phase = phase.split('_', maxsplit=1)[1] # remove the 001_ prepended stuff again, which is only for ordering
+        # phase_stats has no unique constraint. A second row for the same run, phase, metric and detail would silently
+        # overwrite the value in comparison mode, be dropped in single mode and still be merged into max and min
+        if (run_id, phase, metric_name, detail_name) in seen_phase_stats:
+            raise ValueError(f"Run {run_id} contains duplicate phase stats for {metric_name} [{detail_name}] in phase {phase}. Please rebuild them with tools/phase_stats.py")
+        seen_phase_stats.add((run_id, phase, metric_name, detail_name))
 
-        if case == 'Repository':
-            key = repo # Case D : RequirementsEngineering Case
-        elif case == 'Branch':
-            key = branch # Case C_3 : SoftwareDeveloper Case
-        elif case == 'Usage Scenario':
-            key = filename # Case C_2 : SoftwareDeveloper Case
-        elif case == 'Machine':
-            key = str(machine_id) # Case C_1 : DataCenter Case
-        elif case in ('Commit', 'Repeated Run on same Commit Hash'):
-            key = commit_hash # Repeated Run
-        elif case == 'Usage Scenario Variables':
-            key = str(usage_scenario_variables) # Case E: Quick Development Case
+        phase = phase.split('_', maxsplit=1)[-1] # remove the 001_ prepended stuff again, which is only for ordering. [-1] keeps the name intact if no prefix is present
+
+        if comparison_details:
+            if run_id not in key_per_run: # get_comparison_details() and get_phase_stats() must select the same runs
+                raise RuntimeError(f"Run {run_id} has phase stats but is missing in the comparison details")
+            key = key_per_run[run_id]
         else:
-            key = run_id # Single view (no comparison case) or DUO mode comparison (only ID)
+            key = run_id # Single view: every run is its own key
+
+        seen_keys[key] = None
 
         if phase not in phase_stats_object['data']:
             phase_stats_object['data'][phase] = OrderedDict({'hidden': hidden, 'data': {}})
+            previous_phase = last_phase_per_run.get(run_id)
+            phase_order.insert(phase_order.index(previous_phase) + 1 if previous_phase is not None else 0, phase)
+        elif not hidden: # a phase is only hidden if it is hidden in all runs
+            phase_stats_object['data'][phase]['hidden'] = False
+        last_phase_per_run[run_id] = phase
 
         if metric_name not in phase_stats_object['data'][phase]['data']:
             phase_stats_object['data'][phase]['data'][metric_name] = {
@@ -656,6 +753,9 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
             }
         elif phase_stats_object['data'][phase]['data'][metric_name]['unit'] != unit:
             raise ValueError(f"Metric cannot be compared as units have changed: {unit} vs. {phase_stats_object['data'][phase]['data'][metric_name]['unit']}")
+        elif phase_stats_object['data'][phase]['data'][metric_name]['type'] != metric_type:
+            # a MEAN and a TOTAL value cannot be compared, even if the unit is the same
+            raise ValueError(f"Metric {metric_name} cannot be compared as types have changed: {metric_type} vs. {phase_stats_object['data'][phase]['data'][metric_name]['type']}")
 
 
         if detail_name not in phase_stats_object['data'][phase]['data'][metric_name]['data']:
@@ -677,8 +777,8 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
                 'mean': value, # this is the mean over all repetitions of the detail_name for the key
                 'max': max_value,
                 'min': min_value,
-                'max_mean': max_value,
-                'min_mean': min_value,
+                'max_mean': value, # will be overwritten in add_phase_stats_statistics() if multiple values exist
+                'min_mean': value, # will be overwritten in add_phase_stats_statistics() if multiple values exist
                 'stddev': None,
                 'sr_avg_avg': sampling_rate_avg,
                 'sr_max_max': sampling_rate_max,
@@ -687,12 +787,12 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
                 'sr_max_values': [sampling_rate_max], # temporary, we will delete this later
                 'sr_95p_values': [sampling_rate_95p], # temporary, we will delete this later
                 'ci': None,
-                'p_value': None, # only for the last key the list compare to the rest. one-sided t-test
-                'is_significant': None, # only for the last key the list compare to the rest. one-sided t-test
+                'p_value': None, # newest value vs. the previous values of this key. two-sided prediction-interval t-test (needs 3+ values)
+                'is_significant': None, # see p_value
                 'values': [value],
             }
             if comparison_details: # create None filled lists in comparison casese so that we can later understand which values are missing when parsing in JS for example
-                detail_data[key]['values'] = [None for _ in comparison_details[key]] # Debug: if this line errors it means we have not inserted a new at the beginning of the function (L584++)
+                detail_data[key]['values'] = [None for _ in comparison_details[key]] # Debug: if this line errors it means we have not inserted a new key into comparison_details in get_comparison_details()
                 detail_data[key]['sr_avg_values'] = [None for _ in comparison_details[key]]
                 detail_data[key]['sr_max_values'] = [None for _ in comparison_details[key]]
                 detail_data[key]['sr_95p_values'] = [None for _ in comparison_details[key]]
@@ -708,6 +808,13 @@ def get_phase_stats_object(phase_stats, case=None, comparison_details=None, comp
         # all other statistics are derived later in add_phase_stats_statistics()
         detail_data[key]['max'] = max((x for x in [max_value, detail_data[key]['max']] if x is not None), default=max_value)
         detail_data[key]['min'] = min((x for x in [min_value, detail_data[key]['min']] if x is not None), default=min_value)
+
+    phase_stats_object['data'] = OrderedDict((phase, phase_stats_object['data'][phase]) for phase in phase_order)
+
+    # Without comparison_details the identifiers are the keys that actually occur in the data. They must never be
+    # supplied by the caller, as a caller-supplied identifier that matches no key makes the frontend find no data at all
+    if phase_stats_object['comparison_identifiers'] is None:
+        phase_stats_object['comparison_identifiers'] = list(seen_keys)
 
     return phase_stats_object
 
@@ -730,7 +837,7 @@ def add_phase_stats_statistics(phase_stats_object):
             for _, detail in metric['data'].items():
                 for _, key_obj in detail['data'].items():
 
-                    # if a detail has multiple values we calculate a std.dev and the one-sided t-test for the last value
+                    # if a detail has multiple values we calculate a std.dev and test if the newest value is consistent with the previous ones
 
                     values_none_filtered = [item for item in key_obj['values'] if item is not None]
                     sr_avg_values_none_filtered = [item for item in key_obj['sr_avg_values'] if item is not None]
@@ -744,7 +851,7 @@ def add_phase_stats_statistics(phase_stats_object):
                         # JSON does not recognize the numpy data types. Sometimes int64 is returned
                         key_obj['mean'] = np.mean(values_none_filtered).item()
 
-                        key_obj['stddev'] = np.std(values_none_filtered, correction=1).item()
+                        key_obj['stddev'] = np.std(values_none_filtered, ddof=1).item()
                         # We are using now the STDDEV of the sample for two reasons:
                         # It is required by the Blue Angel for Software
                         # We got many debates that in cases where the average is only estimated through measurements and is not absolute
@@ -768,11 +875,11 @@ def add_phase_stats_statistics(phase_stats_object):
                         key_obj['ci'] = round((key_obj['stddev']*t_stat).item(), 2)
 
                         if len(values_none_filtered) > 2:
-                            data_c = values_none_filtered.copy()
-                            pop_mean = data_c.pop()
-                            _, p_value = scipy.stats.ttest_1samp(data_c, pop_mean)
-                            if not np.isnan(p_value):
-                                key_obj['p_value'] = p_value.item()
+                            # Is the newest value (last, as values are ordered by created_at) consistent with the previous ones?
+                            p_value = prediction_interval_p_value(values_none_filtered[:-1], values_none_filtered[-1])
+
+                            if p_value is not None:
+                                key_obj['p_value'] = p_value
                                 if key_obj['p_value'] > 0.05:
                                     key_obj['is_significant'] = False
                                 else:
@@ -802,6 +909,9 @@ def add_phase_stats_statistics(phase_stats_object):
                     # Welch-Test because we cannot assume equal variances
                     values_none_filtered_1 = [item for item in detail['data'][key1]['values'] if item is not None]
                     values_none_filtered_2 = [item for item in detail['data'][key2]['values'] if item is not None]
+
+                    if len(values_none_filtered_1) < 2 or len(values_none_filtered_2) < 2:
+                        continue # t-test is undefined for a single sample per side and would only return NaN with a warning
 
                     _, p_value = scipy.stats.ttest_ind(values_none_filtered_1, values_none_filtered_2, equal_var=False)
 
@@ -894,41 +1004,6 @@ def check_int_field_api(field, name, max_value):
         raise HTTPException(status_code=422, detail=f'{name} must be <= {max_value}')
 
     return True
-
-def carbondb_add(connecting_ip, data, source, user_id):
-    merge_window_max = GlobalConfig().config['cluster']['carbondb_merge_window_days']
-    current_time_us = int(time.time_ns()  / 1e3)
-    if data['time'] < current_time_us - merge_window_max * 24 * 60 * 60 * 1e6 : # microseconds
-        raise ValueError(f"CarbonDB is configured to not accept values older than {merge_window_max} days. Your timestamp was: {data['time']}")
-    if data['time'] > current_time_us:
-        raise ValueError(f"CarbonDB does not accept timestamps in the future. Your timestamp was: {data['time']}")
-
-
-    query = '''
-            INSERT INTO carbondb_data_raw
-                ("type", "project", "machine", "source", "tags","time","energy_kwh","carbon_kg","carbon_intensity_g","ip_address","user_id","created_at")
-            VALUES
-                (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
-    '''
-
-    used_client_ip = data.get('ip', None) # An ip has been given with the data. We prioritize that
-    if used_client_ip is None:
-        used_client_ip = connecting_ip
-
-    carbon_intensity_g_per_kWh = data.get('carbon_intensity_g', None)
-
-    energy_J = float(data['energy_uj']) / 1e6
-    energy_kWh = energy_J / (3_600*1_000)
-    if carbon_intensity_g_per_kWh is None:
-        carbon_kg = None
-    else:
-        carbon_kg = (energy_kWh * carbon_intensity_g_per_kWh)/1_000
-
-    DB().query(
-        query=query,
-        params=(
-            data['type'],
-            data['project'], data['machine'], source, data['tags'], data['time'], energy_kWh, carbon_kg, carbon_intensity_g_per_kWh, used_client_ip, user_id))
 
 def replace_nan_with_zero(obj):
     if isinstance(obj, dict):

@@ -18,7 +18,6 @@
 static int user_id = -1;
 static long int user_hz;
 static unsigned int msleep_time=1000;
-static struct timespec offset;
 
 static long int read_cpu_cgroup(char* path, char* container_name) {
     long int cpu_usage = -1;
@@ -39,11 +38,12 @@ static long int read_cpu_cgroup(char* path, char* container_name) {
 
 static void output_stats(container_t *containers, int length) {
     struct timeval now;
-    get_adjusted_time(&now, &offset);
+    get_time(&now);
 
     for(int i=0; i<length; i++) {
         printf("%ld%06ld %ld %s\n", now.tv_sec, now.tv_usec, read_cpu_cgroup(containers[i].path, containers[i].name), containers[i].id);
     }
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000);
 }
 
@@ -55,15 +55,16 @@ int main(int argc, char **argv) {
     container_t *containers = NULL;
     bool check_system_flag = false;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
     user_hz = sysconf(_SC_CLK_TCK);
     user_id = getuid();
 
     static struct option long_options[] =
     {
         {"help", no_argument, NULL, 'h'},
-        {"interval", no_argument, NULL, 'i'},
-        {"containers", no_argument, NULL, 's'},
+        {"interval", required_argument, NULL, 'i'},
+        {"containers", required_argument, NULL, 's'},
         {"check", no_argument, NULL, 'c'},
         {NULL, 0, NULL, 0}
     };
@@ -113,8 +114,6 @@ int main(int argc, char **argv) {
     if(check_system_flag){
         exit(check_path("/sys/fs/cgroup/cpu.stat"));
     }
-
-    get_time_offset(&offset);
 
     int length = parse_containers("cpu.stat", user_id, &containers, containers_string, false);
 

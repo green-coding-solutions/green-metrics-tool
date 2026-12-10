@@ -54,7 +54,6 @@ char degstr[5]; /* store the correct string to print degrees */
 
 static unsigned int msleep_time = 1000;
 static volatile sig_atomic_t keep_running = 1;
-static struct timespec offset;
 
 /* As we need to do some cleanup when we get SIGINT we need a signal handler*/
 static void sig_handler(int _) {
@@ -174,7 +173,7 @@ static int do_the_real_work(const sensors_chip_name *match, int *err) {
 static void output_value(int value, char *detail_name) {
     struct timeval now;
 
-    get_adjusted_time(&now, &offset);
+    get_time(&now);
     printf("%ld%06ld %i %s\n", now.tv_sec, now.tv_usec, value, detail_name);
 }
 
@@ -205,6 +204,9 @@ int main(int argc, char *argv[]) {
     signal(SIGTERM, sig_handler);
 
     setlocale(LC_CTYPE, "");
+
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     while (1) {
         c = getopt_long(argc, argv, "c:f:hts:i:n:", long_opts, NULL);
@@ -279,6 +281,10 @@ int main(int argc, char *argv[]) {
         /* The list of Output_Mappings that we then iterate when we output */
         GList *chip_feature_output = NULL;
 
+        /* The feature filters that matched at least once. A filter can match features on multiple chips (e.g. one
+           coretemp chip per socket) and multiple features (e.g. 'Core' matches 'Core 0', 'Core 1' ...) */
+        GList *matched_features = NULL;
+
         /* Find the chips and features depending on the filters supplied on the command line */
         while ((chip_name = sensors_get_detected_chips(NULL, &chip_nr))) {
             for (chip_iterator = chips_name_filter; chip_iterator; chip_iterator = chip_iterator->next) {
@@ -297,36 +303,46 @@ int main(int argc, char *argv[]) {
                             continue;
                         }
 
+                        bool feature_matched = false;
                         for (feature_iterator = features_to_filter; feature_iterator;
                              feature_iterator = feature_iterator->next) {
                             if (g_ascii_strncasecmp(feature_iterator->data, label, strlen(feature_iterator->data)) ==
                                 0) {
-                                Output_Mapping *to_add_to_list = malloc(sizeof(Output_Mapping));
-                                if (!to_add_to_list) {
-                                    fprintf(stderr, "Could not allocate memory\n");
-                                    exit(1);
+                                feature_matched = true;
+                                if (!g_list_find(matched_features, feature_iterator->data)) {
+                                    matched_features = g_list_prepend(matched_features, feature_iterator->data);
                                 }
-                                to_add_to_list->chip_name = chip_name;
-                                to_add_to_list->feature = feature;
-
-                                chip_feature_output = g_list_append(chip_feature_output, to_add_to_list);
-                                features_to_filter = g_list_remove_link(features_to_filter, feature_iterator);
                             }
+                        }
+
+                        /* Only add once, even if multiple filters match, as duplicates would have the same name */
+                        if (feature_matched) {
+                            Output_Mapping *to_add_to_list = malloc(sizeof(Output_Mapping));
+                            if (!to_add_to_list) {
+                                fprintf(stderr, "Could not allocate memory\n");
+                                exit(1);
+                            }
+                            to_add_to_list->chip_name = chip_name;
+                            to_add_to_list->feature = feature;
+
+                            chip_feature_output = g_list_append(chip_feature_output, to_add_to_list);
                         }
                         free(label);
                     }
+                    break; /* Chip already added. Do not add it again if another chip filter also matches */
                 }
             }
         }
 
-        if (g_list_length(features_to_filter) > 0) {
-            for (feature_iterator = features_to_filter; feature_iterator; feature_iterator = feature_iterator->next) {
+        bool feature_missing = false;
+        for (feature_iterator = features_to_filter; feature_iterator; feature_iterator = feature_iterator->next) {
+            if (!g_list_find(matched_features, feature_iterator->data)) {
                 fprintf(stderr, "Feature '%s' specified but can not be found!\n", ((char *) feature_iterator->data));
+                feature_missing = true;
             }
-            exit(1);
         }
-
-        get_time_offset(&offset);
+        g_list_free(matched_features);
+        if (feature_missing) exit(1);
 
         /* The main loop */
         while (keep_running) {
@@ -341,12 +357,21 @@ int main(int argc, char *argv[]) {
                 chip_feature_str = g_string_prepend(chip_feature_str, "_");
                 chip_feature_str = g_string_prepend(chip_feature_str, sprintf_chip_name(tmp_chip_name));
 
+                int value;
                 switch (temp_feature->type) {
                     case SENSORS_FEATURE_TEMP:
-                        output_value(chip_temp_raw(tmp_chip_name, temp_feature), chip_feature_str->str);
+                        if (chip_temp_raw(tmp_chip_name, temp_feature, &value)) {
+                            output_value(value, chip_feature_str->str);
+                        } else {
+                            fprintf(stderr, "Could not read %s or sensor reports a fault\n", chip_feature_str->str);
+                        }
                         break;
                     case SENSORS_FEATURE_FAN:
-                        output_value(chip_fan_raw(tmp_chip_name, temp_feature), chip_feature_str->str);
+                        if (chip_fan_raw(tmp_chip_name, temp_feature, &value)) {
+                            output_value(value, chip_feature_str->str);
+                        } else {
+                            fprintf(stderr, "Could not read %s or sensor reports a fault\n", chip_feature_str->str);
+                        }
                         break;
                     default:
                         fprintf(stderr, "We currently only support SENSORS_FEATURE_TEMP & SENSORS_FEATURE_FAN!\n");
@@ -356,6 +381,8 @@ int main(int argc, char *argv[]) {
                  g_string_free(chip_feature_str, 1);
                  free(tmp_label);
             }
+
+            fflush(stdout); // write the complete sample in one write() call
 
             if (measurement_amount != -1) measurement_amount--; // only decrement if switch was given to not overflow.
             if (!measurement_amount) break;

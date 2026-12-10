@@ -4,14 +4,27 @@
 This script can validate the current machines energy profile
 when a control workload is given.
 
-It will do so by running the workload and comparing it to the last 5 occurences it
-can find in the database.
+It will do so by running the workload and comparing the new run to the last `comparison_window`
+runs of the same workload it can find in the database for this machine (the reference runs).
 
-The configuration decides which metrics to take into accoutnt. We recommend using only
-energy metrics.
+For every configured phase, metric and detail_name two checks are done:
+- Noise gate: The STDDEV of the reference runs must not exceed `max_stddev`. Only a tight reference
+  makes the following test meaningful and it characterizes the noise of the measurement setup.
+- Deviation: A prediction-interval t-test checks if the new run is significantly different from the
+  reference runs. It only fails if it is significant (p < `significance_level`) AND the deviation
+  from the reference mean is larger than `max_deviation`. Without the latter a very stable machine
+  would fail on tiny, irrelevant shifts.
+
+The configuration decides which phases and metrics to take into account. We recommend using only
+energy / power metrics.
 
 However if your workload also incorporates an SCI value it makes sense to also have that integrated
 as it also tries to compare the throughput of the machine then.
+
+There is intentionally no comparison against a fixed "golden" baseline or against runs from long ago.
+OS updates constantly change the baseline of the system, so a stored baseline makes no sense.
+A machine must always be looked at in its timeline context and never by comparing two points in time.
+For the same reason runs that failed validation stay in the reference window.
 
 This script is designed to be run manually via direct call or to be utilized as includes in the client.py
 
@@ -21,19 +34,72 @@ import sys
 import faulthandler
 faulthandler.enable(file=sys.__stderr__)  # will catch segfaults and write to stderr
 
+from collections import defaultdict
+
 from lib.global_config import GlobalConfig
 from lib.db import DB
 from lib.terminal_colors import TerminalColors
-from lib.scenario_runner import ScenarioRunner
+from lib.stats_helpers import prediction_interval_p_value
 
-class ValidationWorkloadStddevError(RuntimeError):
+VALIDATION_TYPES = ('relative', 'absolute')
+
+
+class ValidationWorkloadError(RuntimeError):
+    pass
+
+class ValidationWorkloadConfigError(ValueError):
     pass
 
 
-def get_workload_stddev(repo_uri, filename, branch, machine_id, comparison_window, phase, metrics):
+def check_control_workload_config(cwl):
+    def fail(message):
+        raise ValidationWorkloadConfigError(f"Invalid cluster.client.control_workload config: {message}\nSee config.yml.example for the expected format.")
+
+    if not isinstance(cwl, dict):
+        fail('control_workload must be a dictionary')
+
+    if legacy_keys := [key for key in ('phase', 'metrics', 'threshold') if key in cwl]:
+        fail(f"The keys {legacy_keys} are not supported anymore. Metrics are now configured per phase under 'phases' with 'type', 'max_stddev' and 'max_deviation'.")
+
+    for key in ('name', 'uri', 'filename', 'branch'):
+        if not isinstance(cwl.get(key), str) or not cwl[key]:
+            fail(f"'{key}' must be a non-empty string")
+
+    comparison_window = cwl.get('comparison_window')
+    if not isinstance(comparison_window, int) or isinstance(comparison_window, bool) or comparison_window < 2:
+        fail("'comparison_window' must be an integer >= 2")
+
+    significance_level = cwl.get('significance_level')
+    if not isinstance(significance_level, (int, float)) or isinstance(significance_level, bool) or not 0 < significance_level < 1:
+        fail("'significance_level' must be a number between 0 and 1 (exclusive)")
+
+    phases = cwl.get('phases')
+    if not isinstance(phases, dict) or not phases:
+        fail("'phases' must be a non-empty dictionary of phase names (e.g. '004_[RUNTIME]') to metrics")
+
+    for phase, metrics in phases.items():
+        if not isinstance(metrics, dict) or not metrics:
+            fail(f"Phase '{phase}' must be a non-empty dictionary of metrics")
+        for metric, settings in metrics.items():
+            if not isinstance(settings, dict):
+                fail(f"Metric '{metric}' in phase '{phase}' must be a dictionary with 'type', 'max_stddev' and 'max_deviation'")
+            if settings.get('type') not in VALIDATION_TYPES:
+                fail(f"Metric '{metric}' in phase '{phase}' has unknown type '{settings.get('type')}'. Must be one of {VALIDATION_TYPES}")
+            for key in ('max_stddev', 'max_deviation'):
+                value = settings.get(key)
+                if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+                    fail(f"Metric '{metric}' in phase '{phase}' must have '{key}' as a number >= 0")
+            if unknown_keys := set(settings.keys()) - {'type', 'max_stddev', 'max_deviation'}:
+                fail(f"Metric '{metric}' in phase '{phase}' has unknown keys {sorted(unknown_keys)}")
+
+
+def get_last_control_runs_values(uri, filename, branch, machine_id, comparison_window, phases):
+    # Fetches the last X+1 control runs. Position 1 is the run to validate, all others are the reference runs.
+    # Runs that failed validation are intentionally still included. See docstring at top of file
+    # LEFT JOIN so that the newest run is also returned if it has none of the configured metrics
     query = """
-        WITH LastXRows AS (
-            SELECT id
+        WITH last_runs AS (
+            SELECT id, ROW_NUMBER() OVER (ORDER BY created_at DESC) AS position
             FROM runs
             WHERE
                 uri = %s
@@ -46,35 +112,28 @@ def get_workload_stddev(repo_uri, filename, branch, machine_id, comparison_windo
             ORDER BY created_at DESC
             LIMIT %s
         ) SELECT
-            metric, detail_name, phase, type,
-            AVG(value) as "avg",
-            COALESCE(STDDEV(value), 0) as "stddev",
-            COALESCE(STDDEV(value) / NULLIF(AVG(value), 0), 0) as "stddev_rel",
-            unit
-          FROM phase_stats
-          WHERE
-            phase = %s
-            AND metric IN ($list_replace)
-            AND run_id IN (SELECT id FROM LastXRows)
-          GROUP BY
-            metric, detail_name, phase, type, unit
+            lr.id AS run_id, lr.position, ps.phase, ps.metric, ps.detail_name, ps.value, ps.unit
+          FROM last_runs AS lr
+          LEFT JOIN phase_stats AS ps ON
+            ps.run_id = lr.id
+            AND ps.phase IN ($phases_replace)
+            AND ps.metric IN ($metrics_replace)
     """
-    # We are using now the STDDEV of the sample for two reasons:
-    # It is required by the Blue Angel for Software
-    # We got many debates that in cases where the average is only estimated through measurements and is not absolute
-    # one MUST use the sample STDDEV.
-    # Still one could argue that one does not want to characterize the measured software but rather the measurement setup
-    # it is safer to use the sample STDDEV as it is always higher
+    metrics = sorted({metric for phase_metrics in phases.values() for metric in phase_metrics})
 
-    placeholders = ', '.join(['%s'] * len(metrics))
-    query = query.replace('$list_replace', placeholders)
+    query = query.replace('$phases_replace', ', '.join(['%s'] * len(phases)))
+    query = query.replace('$metrics_replace', ', '.join(['%s'] * len(metrics)))
 
-    params = (repo_uri, filename, branch, machine_id, comparison_window, phase, *(metrics))
+    params = (uri, filename, branch, machine_id, comparison_window + 1, *phases.keys(), *metrics)
     return DB().fetch_all(query=query, params=params, fetch_mode='dict')
 
 
 def run_workload(name, uri, filename, branch):
     config = GlobalConfig().config
+
+    # Imported here and not at the top, as it pulls in pandas, numpy etc. which cron/client.py should not
+    # carry while it waits for the isolated measurement process. See lib/process_isolation.py
+    from lib.scenario_runner import ScenarioRunner # pylint: disable=import-outside-toplevel
 
     runner = ScenarioRunner(
         name=name,
@@ -93,30 +152,103 @@ def run_workload(name, uri, filename, branch):
         measurement_total_duration=1800,
     )
     # Start main code. Only URL is allowed for cron jobs
-    runner.run()
+    return runner.run()
 
-def validate_workload_stddev(data, metrics):
-    warning = False
-    info_string_acc = []
-    for el in data:
-        info_string = f"{el['metric']} {el['detail_name']}:\n\t{round(el['avg'], 2)} +/- {round(el['stddev'], 2)} {round(el['stddev_rel']*100, 2)} %"
-        info_string_acc.append(info_string)
 
-        if metrics[el['metric']]['type'] == 'stddev_rel':
-            if el['stddev_rel'] > metrics[el['metric']]['threshold']:
-                info_string_acc.append(f"=> Warning! Threshold of {metrics[el['metric']]['threshold']} exceeded.\nValue is: {round(el['stddev_rel'], 2)}. Metric: {el['metric']}")
-                warning = True
-        elif metrics[el['metric']]['type'] == 'stddev':
-            if el['stddev'] > metrics[el['metric']]['threshold']:
-                info_string_acc.append(f"=> Warning! Threshold of {metrics[el['metric']]['threshold']} exceeded.\nValue is: {round(el['stddev'], 2)}. Metric: {el['metric']}")
-                warning = True
+def _relative(value, reference_mean):
+    if reference_mean != 0:
+        return value / abs(reference_mean)
+    return 0.0 if value == 0 else float('inf')
+
+
+def validate_workload(cwl, machine_id, expected_run_id=None):
+    # Validates the newest control workload run against the ones before it.
+    # expected_run_id guards against validating another run than the one just measured
+    # Imported here and not at the top, as cron/client.py should not carry numpy. Call this function
+    # through lib/process_isolation.py::run_isolated from long-running processes
+    import numpy as np # pylint: disable=import-outside-toplevel
+
+    data = get_last_control_runs_values(cwl['uri'], cwl['filename'], cwl['branch'], machine_id, cwl['comparison_window'], cwl['phases'])
+
+    new_run_ids = {row['run_id'] for row in data if row['position'] == 1}
+    if not new_run_ids:
+        raise ValidationWorkloadError(f"No finished control workload run found for machine {machine_id}")
+    new_run_id = new_run_ids.pop()
+    if expected_run_id is not None and str(new_run_id) != str(expected_run_id):
+        raise ValidationWorkloadError(f"Newest control workload run is {new_run_id}, but expected {expected_run_id}")
+
+    new_values = {}
+    reference_values = defaultdict(list)
+    units = {}
+    for row in data:
+        if row['phase'] is None: # run has none of the configured metrics
+            continue
+        key = (row['phase'], row['metric'], row['detail_name'])
+        units[key] = row['unit']
+        if row['position'] == 1:
+            new_values[key] = row['value']
         else:
-            raise ValueError(f"{el['metric']} had unknown threshhold validation type: {metrics[el['metric']]['type']}")
+            reference_values[key].append(row['value'])
 
-    if warning:
+    failed = False
+    info_string_acc = []
+    significance_level = cwl['significance_level']
+
+    for phase, metrics in cwl['phases'].items():
+        for metric, settings in metrics.items():
+            keys = sorted(key for key in new_values if key[0] == phase and key[1] == metric)
+            if not keys:
+                info_string_acc.append(f"{phase} {metric}:\n\t=> Error! Metric not found in run {new_run_id}. Is the metric provider enabled?")
+                failed = True
+                continue
+
+            relative = settings['type'] == 'relative'
+
+            for key in keys:
+                detail_name = key[2]
+                unit = units[key]
+                new_value = new_values[key]
+                reference = reference_values.get(key, [])
+
+                if len(reference) < 2:
+                    info_string_acc.append(f"{phase} {metric} {detail_name}:\n\tnew {new_value} {unit} | Only {len(reference)} reference value(s) found. Need at least 2. Skipping check.")
+                    continue
+
+                # We are using now the STDDEV of the sample for two reasons:
+                # It is required by the Blue Angel for Software
+                # We got many debates that in cases where the average is only estimated through measurements and is not absolute
+                # one MUST use the sample STDDEV.
+                # Still one could argue that one does not want to characterize the measured software but rather the measurement setup
+                # it is safer to use the sample STDDEV as it is always higher
+                reference_mean = np.mean(reference).item()
+                reference_stddev = np.std(reference, ddof=1).item()
+                deviation = new_value - reference_mean
+                p_value = prediction_interval_p_value(reference, new_value)
+
+                stddev_rel = _relative(reference_stddev, reference_mean)
+                deviation_rel = _relative(deviation, reference_mean)
+
+                info_string_acc.append(
+                    f"{phase} {metric} {detail_name}:\n\t"
+                    f"reference {round(reference_mean, 2)} +/- {round(reference_stddev, 2)} {unit} ({round(stddev_rel*100, 2)} %, n={len(reference)}) | "
+                    f"new {new_value} {unit} | deviation {round(deviation, 2)} {unit} ({round(deviation_rel*100, 2)} %) | "
+                    f"p-value {'n/a' if p_value is None else round(p_value, 4)}"
+                )
+
+                stddev_check = stddev_rel if relative else reference_stddev
+                if stddev_check > settings['max_stddev']:
+                    info_string_acc.append(f"\t=> Error! STDDEV of reference runs {round(stddev_check, 4)} exceeds max_stddev of {settings['max_stddev']} ({settings['type']}).")
+                    failed = True
+
+                deviation_check = abs(deviation_rel) if relative else abs(deviation)
+                if p_value is not None and p_value < significance_level and deviation_check > settings['max_deviation']:
+                    info_string_acc.append(f"\t=> Error! New run is significantly different (p-value {round(p_value, 4)} < {significance_level}) and deviation {round(deviation_check, 4)} exceeds max_deviation of {settings['max_deviation']} ({settings['type']}).")
+                    failed = True
+
+    if failed:
         print(TerminalColors.FAIL, 'Aborting!', TerminalColors.ENDC)
-        raise ValidationWorkloadStddevError("\n".join(info_string_acc))
-    print(TerminalColors.OKGREEN, 'Machine is operating normally. All STDDEV fine.', TerminalColors.ENDC)
+        raise ValidationWorkloadError("\n".join(info_string_acc))
+    print(TerminalColors.OKGREEN, 'Machine is operating normally. Control workload within limits.', TerminalColors.ENDC)
 
     return info_string_acc
 
@@ -137,19 +269,18 @@ if __name__ == '__main__':
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument('--skip-run', action='store_true', help='Skips running a workload and will just check for STDDEV')
+    parser.add_argument('--skip-run', action='store_true', help='Skips running a workload and will just validate the newest control workload run')
 
     args = parser.parse_args()
 
     config_main = GlobalConfig().config
     client = config_main['cluster']['client']
-    cwl = client['control_workload']
+    cwl_main = client['control_workload']
+    check_control_workload_config(cwl_main)
 
+    run_id_main = None # validates the newest control workload run
     if not args.skip_run:
-        run_workload(cwl['name'], cwl['uri'], cwl['filename'], cwl['branch'])
+        run_id_main = run_workload(cwl_main['name'], cwl_main['uri'], cwl_main['filename'], cwl_main['branch'])
 
-    stddev_data = get_workload_stddev(cwl['uri'], cwl['filename'], cwl['branch'], config_main['machine']['id'], cwl['comparison_window'], cwl['phase'], cwl['metrics'])
-    print('get_workload_stddev returned: ', stddev_data)
-
-    message = validate_workload_stddev(stddev_data, cwl['metrics'])
-    print('validate_workload_stddev returned:', message)
+    message = validate_workload(cwl_main, config_main['machine']['id'], expected_run_id=run_id_main)
+    print('validate_workload returned:\n', '\n'.join(message))

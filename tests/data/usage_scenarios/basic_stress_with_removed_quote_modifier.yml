@@ -6,11 +6,9 @@ description: test
 services:
   test-container:
     image: gcb_stress
-    entrypoint: tail -f /dev/null
+    entrypoint: sleep infinity
     build:
       context: ../stress-application
-    environment:
-      MY_TEXT: __GMT_VAR_TEXT__
 
 flow:
   - name: Stress
@@ -20,4 +18,4 @@ flow:
         shell: sh
         command: >-
           echo '__GMT_VAR_TEXT__|quote'
-        note: Echoing quoted variable
+        note: Uses the removed |quote modifier

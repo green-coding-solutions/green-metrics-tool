@@ -18,7 +18,6 @@
 // in any case, none of these variables should change between threads
 static int user_id = -1;
 static unsigned int msleep_time=1000;
-static struct timespec offset;
 
 static long long int get_memory_cgroup(char* path, char* container_name) {
     long long int active_file = -1;
@@ -99,11 +98,12 @@ static void output_stats(container_t *containers, int length) {
     struct timeval now;
     int i;
 
-    get_adjusted_time(&now, &offset);
+    get_time(&now);
 
     for(i=0; i<length; i++) {
         printf("%ld%06ld %lld %s\n", now.tv_sec, now.tv_usec, get_memory_cgroup(containers[i].path, containers[i].name), containers[i].id);
     }
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000);
 }
 
@@ -115,14 +115,15 @@ int main(int argc, char **argv) {
     char *containers_string = NULL;  // Dynamic buffer to store optarg
     container_t *containers = NULL;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
     user_id = getuid();
 
     static struct option long_options[] =
     {
         {"help", no_argument, NULL, 'h'},
-        {"interval", no_argument, NULL, 'i'},
-        {"containers", no_argument, NULL, 's'},
+        {"interval", required_argument, NULL, 'i'},
+        {"containers", required_argument, NULL, 's'},
         {"check", no_argument, NULL, 'c'},
         {NULL, 0, NULL, 0}
     };
@@ -162,8 +163,6 @@ int main(int argc, char **argv) {
     if(check_system_flag){
         exit(check_path("/sys/fs/cgroup/memory.stat"));
     }
-
-    get_time_offset(&offset);
 
     int length = parse_containers("memory.stat", user_id, &containers, containers_string, false);
 

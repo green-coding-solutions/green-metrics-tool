@@ -15,7 +15,6 @@
 // between Threads.
 // in any case, none of these variables should change between threads
 static unsigned int msleep_time=1000;
-static struct timespec offset;
 
 // just a helper function
 void print_repr(const char *str) {
@@ -111,9 +110,10 @@ static long long int get_memory_procfs() {
 
 static void output_stats() {
     struct timeval now;
-    get_adjusted_time(&now, &offset);
+    get_time(&now);
 
     printf("%ld%06ld %lld\n", now.tv_sec, now.tv_usec, get_memory_procfs());
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000);
 
 }
@@ -124,12 +124,13 @@ int main(int argc, char **argv) {
     int c;
     bool check_system_flag = false;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     static struct option long_options[] =
     {
         {"help", no_argument, NULL, 'h'},
-        {"interval", no_argument, NULL, 'i'},
+        {"interval", required_argument, NULL, 'i'},
         {"check", no_argument, NULL, 'c'},
         {NULL, 0, NULL, 0}
     };
@@ -158,8 +159,6 @@ int main(int argc, char **argv) {
     if(check_system_flag){
         exit(check_path("/proc/meminfo"));
     }
-
-    get_time_offset(&offset);
 
     while(1) {
         output_stats();

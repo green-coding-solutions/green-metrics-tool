@@ -68,33 +68,62 @@ cluster:
       uri: "https://github.com/green-coding-solutions/measurement-control-workload"
       filename: "usage_scenario.yml"
       branch: "event-bound"
+      # Amount of previous control workload runs the new run is compared against
       comparison_window: 5
-      phase: "004_[RUNTIME]"
-      metrics:
-        psu_energy_ac_mcp_machine:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        psu_power_ac_mcp_machine:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        cpu_power_rapl_msr_component:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        cpu_energy_rapl_msr_component:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        psu_carbon_ac_mcp_machine:
-          threshold: 0.01 # 1%
-          type: stddev_rel
-        network_total_cgroup_container:
-          threshold: 10000 # 10 kB
-          type: stddev
-        custom_sysbench_events_sci_global:
-          threshold: 0.01
-          type: stddev_rel
-        phase_time_syscall_system:
-          threshold: 0.01 # 1%
-          type: stddev_rel
+      # alpha of the t-test that checks if the new run is significantly different from the previous runs.
+      # Kept low, as every metric in every phase is one test and validations run every few hours
+      significance_level: 0.01
+      # Metrics to validate per phase. Every metric is checked per detail_name
+      # type: relative (fraction of the reference mean) | absolute (in the unit of the metric)
+      # max_stddev: Maximum STDDEV of the previous runs (noise of the measurement setup)
+      # max_deviation: The new run fails if it is significantly different AND deviates more than this from the mean of the previous runs
+      phases:
+        "004_[RUNTIME]":
+          psu_energy_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          psu_power_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          cpu_power_rapl_msr_component:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          cpu_energy_rapl_msr_component:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          psu_carbon_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          network_total_cgroup_container:
+            type: absolute
+            max_stddev: 10000 # 10 kB
+            max_deviation: 10000 # 10 kB
+          # Work done by the control workload (sysbench events in a fixed time). Checks the throughput of the machine.
+          # Do not use the SCI variant (custom_sysbench_events_sci_global): it moves with the grid carbon intensity and
+          # is stored as an integer of only ~2 digits, so it says little about the stability of the machine
+          custom_sysbench_events:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          phase_time_syscall_system:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+        # The baseline has a fixed duration, so energy is only power times a constant. Power metrics suffice here
+        "000_[BASELINE]":
+          psu_power_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
+          cpu_power_rapl_msr_component:
+            type: relative
+            max_stddev: 0.01 # 1%
+            max_deviation: 0.01 # 1%
 
 
 machine:
@@ -143,6 +172,24 @@ machine:
   # pci_devices:
   #   - "Network controller"  # (example substring)
   #   - "SATA controller"     # (example substring)
+
+  # Optional: if set, system_checks warns when this X11 display cannot be opened, its default screen differs
+  # or its screens do not match. name is the display GMT opens; the part after the dot is the expected default screen.
+  # screens must list every screen with the resolution reported by `DISPLAY=:0.0 xdpyinfo | grep -A1 "^screen #"`.
+  # Missing, changed and unknown screens fail the check.
+  # Useful for GUI benchmarking machines, where the GMT user must be logged into a graphical session after every reboot.
+  # Set to false to instead require that no X11 or Wayland display is running (headless machines). Does not need xdpyinfo.
+  # display:
+  #   name: ":0.0"
+  #   screens:
+  #     0: "1024x768"
+
+  # Optional: if set, system_checks warns when the connected monitors differ. Lists the DRM connectors that must have
+  # a monitor connected, as named in /sys/class/drm. All other connectors must be disconnected.
+  # Set to false to require that no monitor is connected at all. Find the names with:
+  # `grep -H . /sys/class/drm/card*-*/status`
+  # monitors:
+  #   - "card1-HDMI-A-1"
 
   # Optional: expected CPU scaling governor for all cores (e.g. "performance").
   # Warns if any core deviates. Common silent drift after reboots.
@@ -194,6 +241,7 @@ measurement:
     #--- Machine Energy - These providers need special hardware / lab equipment to work
 #      psu_energy_ac_gude_machine:
 #        sampling_rate: 99
+#        ip: 192.168.178.32 # Optional: IP of the Gude power meter
 #      psu_energy_ac_powerspy2_machine:
 #        sampling_rate: 250
 #      psu_energy_ac_mcp_machine:
@@ -219,9 +267,10 @@ measurement:
     #--- Debug - These providers should only be needed for debugging and introspection purposes
 #      cpu_throttling_msr_component:
 #        sampling_rate: 99
-#      cpu_frequency_msr_core:
+#      cpu_frequency_perf_msr_component: # Core frequency via perf msr PMU (APERF/MPERF)
 #        sampling_rate: 99
-#        base_ghz: 2.4  # Set to the nominal (non-turbo) base clock of your x86 (Intel or AMD) CPU in GHz
+#        base_ghz: 2.4  # Nominal (non-turbo) base clock of your x86 (Intel or AMD) CPU in GHz. Optional if /sys/devices/system/cpu/cpu0/cpufreq/base_frequency exists (intel_pstate)
+#        uncore: true   # Optional (default false): also report uncore frequency via MSR_UNCORE_PERF_STATUS (instantaneous). Intel only, needs the msr kernel module
 #      cpu_time_cgroup_container:
 #        sampling_rate: 99
 #      cpu_time_cgroup_system:
@@ -253,13 +302,6 @@ measurement:
 #            "session-2.scope":
 #                name: "GNOME Desktop"
 #      disk_io_cgroup_system:
-#        sampling_rate: 99
-#        cgroups:
-#            "org.gnome.Shell@wayland.service":
-#                name: "Window Manager incl. X11"
-#            "session-2.scope":
-#                name: "GNOME Desktop"
-#      network_io_cgroup_system:
 #        sampling_rate: 99
 #        cgroups:
 #            "org.gnome.Shell@wayland.service":

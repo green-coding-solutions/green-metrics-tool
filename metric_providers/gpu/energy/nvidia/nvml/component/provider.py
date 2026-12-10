@@ -1,5 +1,6 @@
 import os
 
+from lib import utils
 from metric_providers.base import BaseMetricProvider
 
 class GpuEnergyNvidiaNvmlComponentProvider(BaseMetricProvider):
@@ -34,14 +35,15 @@ class GpuEnergyNvidiaNvmlComponentProvider(BaseMetricProvider):
         One can see that the value only changes once per second
         '''
 
-        intervals = df['time'].diff()
-        intervals[0] = intervals.mean()  # approximate first interval
+        # All cards share the same timestamp per loop in the provider, so intervals must be built per card
+        df = df.sort_values(by=['detail_name', 'time'], ascending=True)
+        df['interval'] = df.groupby('detail_name')['time'].diff() # in microseconds
+        df['interval'] = df.groupby('detail_name')['interval'].transform(utils.df_fill_mean) # approximate first interval
 
         # we checked at ingest if it contains NA values. So NA can only occur if group diff resulted in only one value.
         # Since one value is useless for us we drop the row
         df = df.dropna()
 
-        df['interval'] = intervals  # in microseconds
         # value is initially in milliWatts. So we multiply by 1_000 to get uW and then divide by 1_000_000 to get from us to s  => / 1_000
         df['value'] = df.apply(lambda x: x['value'] * x['interval'] / 1_000, axis=1)
         df['value'] = df.value.astype('int64')

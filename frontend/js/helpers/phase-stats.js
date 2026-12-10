@@ -1,3 +1,4 @@
+"use strict";
 const createTableHeader = (phase, comparison_keys, comparison_case, comparison_amounts) => {
     let tr = document.querySelector(`div.tab[data-tab='${phase}'] .compare-metrics-table thead`).insertRow();
 
@@ -46,12 +47,17 @@ const createTableHeader = (phase, comparison_keys, comparison_case, comparison_a
 
 const getAndShowPhase = () => {
     let shown_phase = '[RUNTIME]'; // default
-    let phase_to_display = decodeURIComponent(window.location.hash).split('#')[1];
+    let phase_to_display = null;
+    try {
+        phase_to_display = decodeURIComponent(window.location.hash).split('#')[1];
+    } catch (err) { // malformed percent-encoding (e.g. #100%) must not stop the rendering. The default phase is shown then
+        console.log('Could not decode phase from URL hash', err);
+    }
     if (phase_to_display != null) {
         const allowed_phases = ['BASELINE', 'INSTALLATION', 'BOOT', 'IDLE', 'RUNTIME', 'REMOVE'];
         phase_to_display = phase_to_display.split('__');
         if (allowed_phases.includes(phase_to_display[0])) {
-            document.querySelector(`a.step[data-tab="[${phase_to_display[0]}]"`).dispatchEvent(new Event('click'));
+            document.querySelector(`a.step[data-tab="[${phase_to_display[0]}]"]`).dispatchEvent(new Event('click'));
             shown_phase = `[${phase_to_display[0]}]`;
         } else {
             document.querySelector('a.step[data-tab="[RUNTIME]"]').dispatchEvent(new Event('click'));
@@ -59,7 +65,7 @@ const getAndShowPhase = () => {
         const sub_phase_regex = /^[\.\s0-9a-zA-Z_\(\)-]+$/; // Matches strings containing only letters and digits
         if (phase_to_display[1] != null && sub_phase_regex.test(phase_to_display[1])) {
             try {
-                document.querySelector(`a.runtime-step[data-tab="${phase_to_display[1]}"`).dispatchEvent(new Event('click'));
+                document.querySelector(`a.runtime-step[data-tab="${phase_to_display[1]}"]`).dispatchEvent(new Event('click'));
             } catch(err) {
                 console.log('Could not match phase to show', err);
             }
@@ -166,13 +172,32 @@ const buildPhaseTabs = (phase_stats_object) => {
 
 }
 
+// The selected Power / Energy / CO2 tab of the key metrics is stored in localStorage (see PhaseMetrics in metric-boxes.js).
+// Phases that were rendered before must switch to it when they are shown again
+const bindMetricTabSyncOnPhaseChange = () => {
+    document.querySelectorAll('.ui.steps.phases .step, #runtime-sub-phases .item').forEach(node => { node.addEventListener('click', () => {
+        const activeTab = localStorage.getItem('activeMetricTab');
+        const tabName = node.getAttribute('data-tab');
+        const segment = document.querySelector('.ui.attached.tab.segment[data-tab="' + tabName + '"]');
+
+        if (!segment) return;
+
+        const tabs = $(segment).find('.ui.pointing.menu .item');
+
+        if (activeTab) {
+            tabs.tab('change tab', activeTab);
+        }
+      });
+    });
+}
+
 /*
     We traverse the multi-dimensional metrics object only once and fill data
     in the appropriate variables for metric-boxes and charts
 
     render* means that build* and display* functions are mixed
 */
-const renderCompareChartsForPhase = (phase_stats_object, phase='[RUNTIME]', run_count=1) => {
+const renderCompareChartsForPhase = (phase_stats_object, phase='[RUNTIME]') => {
 
     // we now traverse all branches of the tree
     // the tree is sparese, so although we see all metrics that are throughout all phases and comparison_keys
@@ -201,7 +226,7 @@ const renderCompareChartsForPhase = (phase_stats_object, phase='[RUNTIME]', run_
     let radar_chart_data = [...Array(phase_stats_object.comparison_identifiers.length)].map(e => Array(0));
 
     let top_bar_chart_labels = [];
-    let top_bar_chart_data =  [[],[]];
+    let top_bar_chart_data = [...Array(phase_stats_object.comparison_identifiers.length)].map(e => Array(0));
     let top_bar_chart_unit = null;
 
     let compare_chart_unit = null;
@@ -298,7 +323,7 @@ const renderCompareChartsForPhase = (phase_stats_object, phase='[RUNTIME]', run_
             if(phase_stats_object.comparison_case != null) { // compare charts will display for everything apart stats.html
                 displayCompareChart(
                     phase,
-                    `${getPretty(metric_name, 'clean_name')} via ${getPretty(metric_name, 'source')} - ${detail_name} <i data-tooltip="${getPretty(metric_name, 'explanation')}" data-position="bottom center" data-inverted><i class="question circle icon link"></i></i>`,
+                    `${escapeString(getPretty(metric_name, 'clean_name'))} via ${escapeString(getPretty(metric_name, 'source'))} - ${escapeString(detail_name)} <i data-tooltip="${escapeString(getPretty(metric_name, 'explanation'))}" data-position="bottom center" data-inverted><i class="question circle icon link"></i></i>`,
                     compare_chart_unit,
                     compare_chart_labels,
                     compare_chart_data,
@@ -311,11 +336,12 @@ const renderCompareChartsForPhase = (phase_stats_object, phase='[RUNTIME]', run_
         } // end detail
     } // end metric
 
-    let radar_legend = phase_stats_object.comparison_identifiers.map(e => `${phase_stats_object.comparison_case}: ${e}`)
+    // shared by the top radar and bar chart. comparison_case is null in single run view (stats.html) -> no prefix then
+    let top_charts_legend = phase_stats_object.comparison_identifiers.map(e => phase_stats_object.comparison_case == null ? e : `${phase_stats_object.comparison_case}: ${e}`)
 
     if(phase_stats_object.comparison_identifiers.length >= 2) {
         displayKeyMetricsRadarChart(
-            radar_legend,
+            top_charts_legend,
             radar_chart_labels,
             radar_chart_data,
             phase
@@ -326,7 +352,7 @@ const renderCompareChartsForPhase = (phase_stats_object, phase='[RUNTIME]', run_
     }
 
     displayKeyMetricsBarChart(
-        radar_legend,
+        top_charts_legend,
         top_bar_chart_labels,
         top_bar_chart_data,
         phase,
@@ -335,9 +361,20 @@ const renderCompareChartsForPhase = (phase_stats_object, phase='[RUNTIME]', run_
 
     // displayKeyMetricsEmbodiedCarbonChart(phase);
 
-    $(`div.tab[data-tab='${phase}'] .compare-metrics-table.sortable`).tablesort();
+    moveGmtOverheadRowsToBottom(phase);
+    $(`div.tab[data-tab='${phase}'] .compare-metrics-table.sortable`)
+        .tablesort()
+        .on('tablesort:complete', () => moveGmtOverheadRowsToBottom(phase));
 
     window.dispatchEvent(new Event('resize'));
+}
+
+// GMT Overhead rows are always kept at the bottom of the detailed metrics table (also after sorting)
+// The separator line is drawn via CSS on the first .gmt-overhead-row
+const moveGmtOverheadRowsToBottom = (phase) => {
+    const tbody = document.querySelector(`div.tab[data-tab='${phase}'] table.compare-metrics-table tbody`);
+    if (tbody == null) return;
+    tbody.querySelectorAll('tr.gmt-overhead-row').forEach(tr => tbody.appendChild(tr));
 }
 
 const buildTotalChartData = (phase_stats_object) => {
@@ -370,7 +407,6 @@ const buildTotalChartData = (phase_stats_object) => {
                     } else {
                         total_chart_bottom_legend[phase].push(getPretty(metric_name, 'clean_name'));
                         found_bottom_chart_metric = `${metric_name} ${detail_name}`;
-                        total_chart_bottom_unit = convertValue(0, metric_data.unit)[1]
                     }
                 }
                 // we loop over all keys that exist, not over the one that are present in detail_data['data']
