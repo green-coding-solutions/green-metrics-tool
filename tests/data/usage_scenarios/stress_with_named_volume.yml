@@ -19,3 +19,4 @@ flow:
 
 volumes:
   2g89huiwecjuShjg_Sdnufewiuasd:
+    external: true # pre-existing volume. Otherwise GMT would create it as ephemeral volume

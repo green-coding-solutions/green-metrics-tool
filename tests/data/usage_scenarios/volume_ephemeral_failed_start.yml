@@ -1,0 +1,22 @@
+---
+name: Test failed container start with ephemeral volume
+author: Arne Tarara
+description: Container is created by docker but fails to start. GMT must still reap it so the ephemeral volume can be removed
+
+services:
+  test-container:
+    image: alpine
+    entrypoint: /gmt-entrypoint-does-not-exist
+    container_name: test-container
+    volumes:
+      - gmt-test-ephemeral-volume:/tmp/ephemeral
+
+volumes:
+  gmt-test-ephemeral-volume:
+
+flow:
+  - name: Never reached
+    container: test-container
+    commands:
+      - type: console
+        command: echo 1
