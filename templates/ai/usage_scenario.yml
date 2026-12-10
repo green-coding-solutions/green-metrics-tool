@@ -6,8 +6,15 @@ description: Run an inference with a small AI model on the CPU
 services:
   gcb-ai-model:
     image: ollama/ollama:latest
-    docker-run-args:
-      - -v ollama:/root/.ollama
+    volumes:
+      - ollama:/root/.ollama
+
+volumes:
+  # Persistent model cache, also read by usage_scenario_gpu.yml. GMT never creates or removes external volumes.
+  # Create it once with: docker volume create ollama (run-template.sh does this for you)
+  # On a cluster the user needs 'ollama' in the allowed_volume_mounts capability
+  ollama:
+    external: true
 
 flow:
   - name: Download model

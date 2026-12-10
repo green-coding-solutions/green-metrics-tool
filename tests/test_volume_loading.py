@@ -318,7 +318,7 @@ def test_volume_loading_subdirectories_subdir2():
     assert expect_copied_testfile_4 in run_stdout, Tests.assertion_info(expect_copied_testfile_4, f"expected output not in {run_stdout}")
 
 
-def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_mounts=None, allow_unsafe=False):
+def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_mounts=None, allow_unsafe=False, skip_volume_inspect=False):
     return ScenarioRunner(
         uri=GMT_DIR,
         uri_type='folder',
@@ -333,6 +333,7 @@ def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_m
         dev_no_container_dependency_collection=True,
         skip_download_dependencies=True,
         allowed_volume_mounts=allowed_volume_mounts,
+        skip_volume_inspect=skip_volume_inspect,
     )
 
 
@@ -687,3 +688,69 @@ def test_reap_only_gmt_containers():
     finally:
         for name in containers:
             subprocess.run(['docker', 'rm', '-f', name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+## External volumes with --allow-unsafe
+# In unsafe mode a named volume declared in the top-level volumes key is mounted as named volume and not as relative path
+
+@pytest.mark.xdist_group(name="volume-loading")
+def test_external_volume_missing_allow_unsafe():
+    ps = subprocess.run(['docker', 'volume', 'inspect', 'gmt-test-volume-delete-me'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert ps.returncode == 1, 'docker volume gmt-test-volume-delete-me seems to be present on system. Cannot execute test safely'
+
+    runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral_external.yml', allow_unsafe=True)
+
+    with pytest.raises(RuntimeError) as e:
+        with Tests.RunUntilManager(runner) as context:
+            context.run_until('setup_services')
+
+    expected_error = "Could not find volume 'gmt-test-volume-delete-me' locally from service: test-container. The volume must be created manually before it can be loaded."
+    assert expected_error in str(e.value), Tests.assertion_info(expected_error, str(e.value))
+
+    # docker -v must not have been called, as it would have created the volume
+    ps = subprocess.run(['docker', 'volume', 'inspect', 'gmt-test-volume-delete-me'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert ps.returncode == 1, 'External volume was created'
+
+@pytest.mark.xdist_group(name="volume-loading")
+def test_external_volume_allow_unsafe_works():
+    subprocess.check_output(['docker', 'volume', 'create', 'gmt-test-volume-delete-me'])
+
+    try:
+        # volume size inspection is not under test here and needs access to the docker root dir
+        runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral_external.yml', allow_unsafe=True, skip_volume_inspect=True)
+
+        with Tests.RunUntilManager(runner) as context:
+            context.run_until('setup_services')
+            assert _mounted_volume_names(container_name('test-container')) == ['gmt-test-volume-delete-me']
+
+        # still exists after cleanup
+        subprocess.check_output(['docker', 'volume', 'inspect', 'gmt-test-volume-delete-me'])
+    finally:
+        subprocess.run(['docker', 'volume', 'rm', 'gmt-test-volume-delete-me'], check=False)
+
+
+## Templates
+
+@pytest.mark.parametrize('template, mount', [
+    ('templates/ai/usage_scenario.yml', 'ollama:/root/.ollama'),
+    ('templates/ai/usage_scenario_gpu.yml', 'ollama:/root/.ollama:ro'),
+])
+def test_ai_templates_use_external_ollama_volume(template, mount):
+    runner = ScenarioRunner(
+        uri=GMT_DIR, uri_type='folder', filename=template,
+        usage_scenario_variables={'__GMT_VAR_MODEL__': 'gemma3:1b', '__GMT_VAR_PROMPT__': 'How cool is the GMT?'},
+        dev_no_system_checks=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_sleeps=True, dev_no_save=True,
+        dev_cache_build=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True,
+    )
+
+    with Tests.RunUntilManager(runner) as context:
+        context.run_until('import_metric_providers')
+
+    service = runner._usage_scenario_original['services']['gcb-ai-model']
+    assert list(service['volumes']) == [mount]
+    # volumes may never be mounted via docker-run-args anymore
+    assert not any(arg.startswith(('-v', '--volume', '--mount')) for arg in service.get('docker-run-args', []))
+    # the model cache is persistent and must never be created or removed by GMT
+    assert list(runner._usage_scenario_original['volumes']) == ['ollama']
+    assert runner._usage_scenario_original['volumes']['ollama']['external'] is True
+    assert runner._get_ephemeral_volume_names() == []

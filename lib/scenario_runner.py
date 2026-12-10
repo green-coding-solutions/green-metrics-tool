@@ -1560,14 +1560,17 @@ class ScenarioRunner:
                 # Ephemeral volumes are only created in [BOOT] and are thus empty / not yet existing at this point
                 if volume in ephemeral_volumes:
                     continue
+                # A missing volume is not an inspection problem. If it is mounted, setting up the service fails with a clear error
+                ps = subprocess.run(
+                    ['docker', 'volume', 'inspect', self._resolve_volume_name(volume), '--format={{.Mountpoint}}'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='UTF-8', errors='replace', check=False
+                )
+                if ps.returncode != 0:
+                    continue
                 # This will report bogus values on macOS sadly that do not align with "docker images" size info ...
                 try:
                     output = subprocess.check_output(
-                        ['docker', 'volume', 'inspect', self._resolve_volume_name(volume), '--format={{.Mountpoint}}'],
-                        encoding='UTF-8', errors='replace'
-                    )
-                    output = subprocess.check_output(
-                        ['du', '-s', '-b', output.strip()],
+                        ['du', '-s', '-b', ps.stdout.strip()],
                         encoding='UTF-8', errors='replace'
                     )
 
@@ -1650,6 +1653,20 @@ class ScenarioRunner:
         # Single source of truth to translate a raw YAML volume name into the actual docker volume name.
         # Every place that hands a volume name to docker must go through this function.
         return self.__volume_name_map.get(volume, volume)
+
+    def _check_named_volume_exists(self, volume, service_name):
+        # Pre-existing volumes (allow-listed or external) must exist. docker would otherwise silently create
+        # a volume that lingers on the system
+        ps = subprocess.run(
+            ["docker", "volume", "inspect", volume],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding='UTF-8',
+            errors='replace'
+        )
+        if ps.returncode != 0:
+            raise RuntimeError(f"Could not find volume '{volume}' locally from service: {service_name}. The volume must be created manually before it can be loaded. GMT does not create named volumes. - Error from Docker: {ps.stderr}")
 
     def _setup_volumes(self):
         ephemeral_volumes = self._get_ephemeral_volume_names()
@@ -1770,7 +1787,9 @@ class ScenarioRunner:
                     for volume in service['volumes']:
                         docker_run_string.append('-v') # since the volume can be bind or anonymous we use the more flexible -v syntax here
                         vol = host_platform.split_volume_spec(volume, 1) # there might be an :ro etc at the end, so only split once
-                        if vol[0] in self.__volume_name_map: # ephemeral named volume created by GMT
+                        if vol[0] in self._get_declared_volumes(): # named volume declared in the top-level volumes key
+                            if vol[0] not in self.__volume_name_map: # external volume. Ephemeral ones were already created by GMT
+                                self._check_named_volume_exists(vol[0], service_name)
                             docker_run_string.append(f"{self._resolve_volume_name(vol[0])}:{vol[1]}")
                         elif not Path(vol[0]).is_absolute(): # we have a bind-mount with relative path
                             path = Path(self.__working_folder, vol[0]).resolve()
@@ -1807,16 +1826,7 @@ class ScenarioRunner:
                             if mount_string in self._allowed_volume_mounts:
                                 if not Path(mount_src).is_absolute() and not mount_src.startswith(('.', '..')): # volume case. should exist
                                     mount_type = 'volume'
-                                    ps = subprocess.run(
-                                        ["docker", "volume", "inspect", mount_src],
-                                        check=False,
-                                        stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.PIPE,
-                                        encoding='UTF-8',
-                                        errors='replace'
-                                    )
-                                    if ps.returncode != 0:
-                                        raise RuntimeError(f"Could not find volume '{mount_src}' locally from service: {service_name}. The volume must be created manually before it can be loaded. GMT does not create named volumes. - Error from Docker: {ps.stderr}")
+                                    self._check_named_volume_exists(mount_src, service_name)
 
                                 else: # path case. Check path if on machine as -v will create folder otherwise
                                     mount_type = 'bind'
