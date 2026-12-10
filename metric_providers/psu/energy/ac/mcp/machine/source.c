@@ -515,6 +515,7 @@ int main(int argc, char **argv) {
     int64_t time_us;
     int64_t previous_time_us = 0;
     uint64_t power_uw;
+    uint64_t value;
 
 
     while ((c = getopt (argc, argv, "hi:dcpox")) != -1) {
@@ -526,7 +527,7 @@ int main(int argc, char **argv) {
             printf("\t-i      : specifies the milliseconds sleep time that will be slept between measurements\n");
             printf("\t-c      : check system and exit\n");
             printf("\t-p      : output the average power in uW between two energy counter readings, -i milliseconds apart\n");
-            printf("\t-o      : Output only one value and exit (One-Shot). With -p the energy counter is read twice, -i milliseconds apart\n");
+            printf("\t-o      : Output only one value and exit (One-Shot). The energy counter is read twice, -i milliseconds apart\n");
             printf("\t-x      : dump Range1 (0x00AE) and Range2 (0x00BE) register contents and exit\n");
             printf("\n");
             exit(0);
@@ -572,44 +573,35 @@ int main(int argc, char **argv) {
 
     f511_check_range_registers(fd);
 
-    if (power_mode) {
-        // The first reading is only the reference for the first power value
-        if (read_energy(fd, &previous_energy_raw, &previous_time_us) != 0) {
-            close(fd);
-            return 1;
-        }
-        while (1) {
-            usleep(msleep_time*1000);
-            if (read_energy(fd, &energy_raw, &time_us) != 0
-                || energy_readings_to_uw(previous_energy_raw, previous_time_us, energy_raw, time_us, &power_uw) != 0) {
-                close(fd);
-                return 1;
-            }
-            if (oneshot) {
-                printf("%" PRIu64 "\n", power_uw);
-                break;
-            }
-            printf("%" PRId64 " %" PRIu64 "\n", time_us, power_uw);
-            fflush(stdout); // write the complete sample in one write() call
-            previous_energy_raw = energy_raw;
-            previous_time_us = time_us;
-        }
-    } else if (oneshot) {
+    // The first reading is not output. Right after f511_init enabled energy counting it is still 0, as no computation
+    // cycle has finished yet. With -p it is only the reference for the first power value
+    if (read_energy(fd, &previous_energy_raw, &previous_time_us) != 0) {
+        close(fd);
+        return 1;
+    }
+    while (1) {
+        usleep(msleep_time*1000);
         if (read_energy(fd, &energy_raw, &time_us) != 0) {
             close(fd);
             return 1;
         }
-        printf("%" PRIu64 "\n", energy_raw_to_uj(energy_raw));
-    } else {
-        while (1) {
-            if (read_energy(fd, &energy_raw, &time_us) != 0) {
+        if (power_mode) {
+            if (energy_readings_to_uw(previous_energy_raw, previous_time_us, energy_raw, time_us, &power_uw) != 0) {
                 close(fd);
                 return 1;
             }
-            printf("%" PRId64 " %" PRIu64 "\n", time_us, energy_raw_to_uj(energy_raw));
-            fflush(stdout); // write the complete sample in one write() call
-            usleep(msleep_time*1000);
+            value = power_uw;
+        } else {
+            value = energy_raw_to_uj(energy_raw);
         }
+        if (oneshot) {
+            printf("%" PRIu64 "\n", value);
+            break;
+        }
+        printf("%" PRId64 " %" PRIu64 "\n", time_us, value);
+        fflush(stdout); // write the complete sample in one write() call
+        previous_energy_raw = energy_raw;
+        previous_time_us = time_us;
     }
 
     close(fd);
