@@ -94,9 +94,15 @@ def reconstruct_runtime_phase(run_id, runtime_phase_idx):
     )
 
 
+def _csv_quote(value):
+    # The COPY in build_and_store_phase_stats() reads CSV. Text columns can hold user input (custom metric unit,
+    # flow names in the phase name) and thus the delimiter, quotes or newlines. Quoted they always stay one field.
+    # A quoted empty string is an empty string and not NULL, which is fine as all these columns are NOT NULL
+    return '"' + str(value).replace('"', '""') + '"'
+
 def generate_csv_line(hidden, run_id, metric, detail_name, phase_name, value, value_type, max_value, min_value, sampling_rate_avg, sampling_rate_max, sampling_rate_95p, unit):
     # else '' resolves to NULL
-    return f"{hidden},{run_id},{metric},{detail_name},{phase_name},{round(value)},{value_type},{round(max_value) if max_value is not None else ''},{round(min_value) if min_value is not None else ''},{round(sampling_rate_avg) if sampling_rate_avg is not None else ''},{round(sampling_rate_max) if sampling_rate_max is not None else ''},{round(sampling_rate_95p) if sampling_rate_95p is not None else ''},{unit},NOW()\n"
+    return f"{hidden},{run_id},{_csv_quote(metric)},{_csv_quote(detail_name)},{_csv_quote(phase_name)},{round(value)},{_csv_quote(value_type)},{round(max_value) if max_value is not None else ''},{round(min_value) if min_value is not None else ''},{round(sampling_rate_avg) if sampling_rate_avg is not None else ''},{round(sampling_rate_max) if sampling_rate_max is not None else ''},{round(sampling_rate_95p) if sampling_rate_95p is not None else ''},{_csv_quote(unit)},NOW()\n"
 
 
 def _percentile_cont(sorted_values, p):

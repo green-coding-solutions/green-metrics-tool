@@ -822,6 +822,31 @@ def test_phase_stats_custom_metric_default_never_captured():
     assert all(row['value'] == 0 for row in data)
     assert all(row['type'] == 'TOTAL' for row in data)
 
+def test_phase_stats_custom_metric_unit_with_csv_special_chars():
+    # units are free text from the usage_scenario and must not break the CSV based COPY into phase_stats
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    import_custom_metric(
+        run_id,
+        'custom_captured',
+        'Hits, "total"',
+        [(Tests.TEST_MEASUREMENT_PHASES[7]['start'] + 100_000, 42)],
+        detail_name='gcb-alpine-stress',
+    )
+
+    build_and_store_phase_stats(run_id, custom_metric_defaults={'custom_never_captured': {'value': 1, 'unit': 'Errors, "fatal"'}})
+
+    captured = DB().fetch_one(
+        'SELECT unit, value FROM phase_stats WHERE run_id = %s AND metric = %s AND phase = %s',
+        params=(run_id, 'custom_captured', '007_Stress'), fetch_mode='dict'
+    )
+    assert captured == {'unit': 'Hits, "total"', 'value': 42}
+
+    defaulted = DB().fetch_one(
+        'SELECT unit, value FROM phase_stats WHERE run_id = %s AND metric = %s AND phase = %s',
+        params=(run_id, 'custom_never_captured', '007_Stress'), fetch_mode='dict'
+    )
+    assert defaulted == {'unit': 'Errors, "fatal"', 'value': 1}
+
 def test_phase_stats_custom_metric_default_sci():
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
     Tests.import_machine_energy(run_id)
