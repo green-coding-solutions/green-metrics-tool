@@ -1624,3 +1624,22 @@ def test_container_metric_providers_imported_with_services():
 
     assert any(name.endswith('_container') for name in imported_metric_names), \
         Tests.assertion_info('container bound metric providers imported', imported_metric_names)
+
+
+def test_custom_metric_parse_error_does_not_skip_other_custom_metrics():
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_save=True, skip_download_dependencies=True)
+
+    # broken is sorted first, so before the fix its parse error returned early and skipped the good metric
+    runner._ScenarioRunner__custom_metrics = {
+        'custom_broken': {'unit': 'Broken', 'regex': r'^(\d{16,19}) broken=(\S+)$'},
+        'custom_good': {'unit': 'Good', 'regex': r'^(\d{16,19}) good=(\d+)$'},
+    }
+
+    stdout = '1759592263190500 broken=not_a_number\n1759592263190600 good=42\n'
+    with redirect_stdout(io.StringIO()):
+        runner._handle_process_output(stdout=stdout, stderr=None, container_name='test-container', log_type=LogType.FLOW_COMMAND, log_id=1, cmd='echo', phase='Stress', flow='Stress')
+
+    custom_metrics = runner._ScenarioRunner__custom_metrics
+    assert 'data' not in custom_metrics['custom_broken']
+    assert custom_metrics['custom_good']['data']['value'].tolist() == [42]
+    assert any('Parsing time / value for custom metric from stdout failed' in w for w in runner._ScenarioRunner__warnings)
