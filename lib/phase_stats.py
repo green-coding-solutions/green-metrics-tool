@@ -94,9 +94,15 @@ def reconstruct_runtime_phase(run_id, runtime_phase_idx):
     )
 
 
+def _csv_quote(value):
+    # The COPY in build_and_store_phase_stats() reads CSV. Text columns can hold user input (custom metric unit,
+    # flow names in the phase name) and thus the delimiter, quotes or newlines. Quoted they always stay one field.
+    # A quoted empty string is an empty string and not NULL, which is fine as all these columns are NOT NULL
+    return '"' + str(value).replace('"', '""') + '"'
+
 def generate_csv_line(hidden, run_id, metric, detail_name, phase_name, value, value_type, max_value, min_value, sampling_rate_avg, sampling_rate_max, sampling_rate_95p, unit):
     # else '' resolves to NULL
-    return f"{hidden},{run_id},{metric},{detail_name},{phase_name},{round(value)},{value_type},{round(max_value) if max_value is not None else ''},{round(min_value) if min_value is not None else ''},{round(sampling_rate_avg) if sampling_rate_avg is not None else ''},{round(sampling_rate_max) if sampling_rate_max is not None else ''},{round(sampling_rate_95p) if sampling_rate_95p is not None else ''},{unit},NOW()\n"
+    return f"{hidden},{run_id},{_csv_quote(metric)},{_csv_quote(detail_name)},{_csv_quote(phase_name)},{round(value)},{_csv_quote(value_type)},{round(max_value) if max_value is not None else ''},{round(min_value) if min_value is not None else ''},{round(sampling_rate_avg) if sampling_rate_avg is not None else ''},{round(sampling_rate_max) if sampling_rate_max is not None else ''},{round(sampling_rate_95p) if sampling_rate_95p is not None else ''},{_csv_quote(unit)},NOW()\n"
 
 
 def _percentile_cont(sorted_values, p):
@@ -271,11 +277,19 @@ def _compute_metric_phase_stats(times, values, phase_start, phase_end, next_phas
 
 
 
-def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
+# custom_metric_defaults: {'custom_<name>': {'value': int, 'unit': str}} for every custom metric that has a
+# 'default' in the usage_scenario. Every phase in which such a metric captured no value gets the default as
+# its TOTAL instead, silently. A custom metric that captured nothing in the whole run has no detail_name to
+# attach the default to and is thus stored under CUSTOM_METRIC_DEFAULT_DETAIL_NAME.
+CUSTOM_METRIC_DEFAULT_DETAIL_NAME = '[DEFAULT]'
+
+def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metric_defaults=None):
     if not sci:
         sci = {}
     if not sci_metrics:
         sci_metrics = []
+    if not custom_metric_defaults:
+        custom_metric_defaults = {}
 
     query = """
             SELECT id, metric, unit, detail_name
@@ -285,7 +299,8 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
     """
     metrics = DB().fetch_all(query, (run_id, ))
 
-    if not metrics:
+    # Custom metric defaults are filled in even if nothing was measured, e.g. when all providers are disabled
+    if not metrics and not custom_metric_defaults:
         error_helpers.log_error('Metrics was empty and no phase_stats could be created. This can happen for failed runs, but should be very rare ...', run_id=run_id)
         return
 
@@ -336,6 +351,14 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
         metric_time_series[measurement_metric_id][0].append(m_time)
         metric_time_series[measurement_metric_id][1].append(m_value)
 
+    # A custom metric with a default that captured nothing in the whole run has no measurement_metrics row.
+    # It is added with an empty time series, so the per-phase loop below fills in its default like for any other phase without data
+    captured_metric_names = {metric for _, metric, _, _ in metrics}
+    for metric, custom_metric_default in custom_metric_defaults.items():
+        if metric not in captured_metric_names:
+            metric_time_series[metric] = ([], []) # metric name as id, as it cannot collide with the integer ids from the DB
+            metrics.append((metric, metric, custom_metric_default['unit'], CUSTOM_METRIC_DEFAULT_DETAIL_NAME))
+
     csv_buffer = StringIO()
 
     machine_power_baseline = None
@@ -376,6 +399,10 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
             # no need to calculate if we have no results to work on
             # This can happen if the phase is too short
             if metric_stats['value_count'] == 0:
+                if metric in custom_metric_defaults:
+                    default_value = custom_metric_defaults[metric]['value']
+                    sci_phase_data_custom.setdefault(metric, {})[detail_name] = {'value': default_value, 'unit': unit, 'is_default': True}
+                    csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", default_value, 'TOTAL', None, None, None, None, None, unit))
                 continue
 
             if _is_carbon_intensity_metric(metric, unit):
@@ -552,7 +579,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
                     for detail_name, metric_data in sci_phase_data_custom[sci_metric].items():
                         if metric_data['value']:
                             csv_buffer.write(generate_csv_line(phase['hidden'], run_id, f"{sci_metric}_sci_global", detail_name, f"{idx:03}_{phase['name']}", (sci_phase_data['machine_carbon_ug'] + sci_phase_data['embodied_carbon_share_ug']) / Decimal(metric_data['value']), 'TOTAL', None, None, None, None, None, f"ugCO2e/{metric_data['unit']}"))
-                        else:
+                        elif not metric_data.get('is_default'): # a default of 0 is set on purpose and shall not warn
                             phase_warnings.add(f"Custom metric '{sci_metric} [{detail_name}]'  had a total value of 0 and thus SCI could not be calculated (Division by zero error)")
 
 

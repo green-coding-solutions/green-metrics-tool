@@ -770,6 +770,138 @@ def test_phase_stats_process_user_custom_metrics():
     assert runtime_data['value'] == 42
     assert runtime_data['type'] == 'TOTAL'
 
+def test_phase_stats_custom_metric_default_fills_phases_without_data():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    import_custom_metric(
+        run_id,
+        'custom_my_coolness',
+        'gigacools',
+        [
+            (Tests.TEST_MEASUREMENT_PHASES[7]['start'] + 100_000, 40),
+            (Tests.TEST_MEASUREMENT_PHASES[7]['start'] + 300_000, 2),
+        ],
+        detail_name='gcb-alpine-stress',
+    )
+
+    build_and_store_phase_stats(run_id, custom_metric_defaults={'custom_my_coolness': {'value': 5, 'unit': 'gigacools'}})
+
+    data = DB().fetch_all(
+        'SELECT phase, detail_name, unit, value, type FROM phase_stats WHERE run_id = %s AND metric = %s',
+        params=(run_id, 'custom_my_coolness'),
+        fetch_mode='dict',
+    )
+    values = {row['phase']: row['value'] for row in data}
+
+    assert all(row['detail_name'] == 'gcb-alpine-stress' for row in data)
+    assert all(row['unit'] == 'gigacools' for row in data)
+    assert all(row['type'] == 'TOTAL' for row in data)
+
+    assert values['007_Stress'] == 42 # captured values win over the default
+    for phase in ('000_[BASELINE]', '001_[INSTALLATION]', '002_[BOOT]', '003_[IDLE]', '005_Idle a bit', '006_Hidden warmup', '008_Download', '009_Hidden cleanup', '010_[REMOVE]'):
+        assert values[phase] == 5, f"Phase {phase} should hold the default, got {values.get(phase)}"
+    assert values['004_[RUNTIME]'] == 5 + 42 + 5 # only the visible flow phases are summed up
+    assert len(data) == len(Tests.TEST_MEASUREMENT_PHASES)
+
+    assert DB().fetch_all('SELECT message FROM warnings WHERE run_id = %s', params=(run_id, )) == []
+
+def test_phase_stats_custom_metric_default_never_captured():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_machine_energy(run_id) # some metric must exist for phase_stats to run at all
+
+    build_and_store_phase_stats(run_id, custom_metric_defaults={'custom_errors': {'value': 0, 'unit': 'Errors'}})
+
+    data = DB().fetch_all(
+        'SELECT phase, detail_name, unit, value, type FROM phase_stats WHERE run_id = %s AND metric = %s',
+        params=(run_id, 'custom_errors'),
+        fetch_mode='dict',
+    )
+
+    assert len(data) == len(Tests.TEST_MEASUREMENT_PHASES)
+    assert all(row['detail_name'] == '[DEFAULT]' for row in data)
+    assert all(row['unit'] == 'Errors' for row in data)
+    assert all(row['value'] == 0 for row in data)
+    assert all(row['type'] == 'TOTAL' for row in data)
+
+def test_phase_stats_custom_metric_default_without_any_measurements():
+    # e.g. all metric providers disabled and the custom metric never printed: there is no measurement_metrics row at all
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+
+    build_and_store_phase_stats(run_id, custom_metric_defaults={'custom_errors': {'value': 3, 'unit': 'Errors'}})
+
+    data = DB().fetch_all(
+        'SELECT phase, detail_name, value FROM phase_stats WHERE run_id = %s AND metric = %s',
+        params=(run_id, 'custom_errors'), fetch_mode='dict'
+    )
+    values = {row['phase']: row['value'] for row in data}
+
+    assert len(data) == len(Tests.TEST_MEASUREMENT_PHASES)
+    assert all(row['detail_name'] == '[DEFAULT]' for row in data)
+    assert values['007_Stress'] == 3
+    assert values['004_[RUNTIME]'] == 3 * 3 # the three visible flow phases
+
+def test_phase_stats_no_measurements_and_no_defaults_stores_nothing():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+
+    build_and_store_phase_stats(run_id)
+
+    assert DB().fetch_all('SELECT id FROM phase_stats WHERE run_id = %s', params=(run_id, )) == []
+
+def test_phase_stats_custom_metric_unit_with_csv_special_chars():
+    # units are free text from the usage_scenario and must not break the CSV based COPY into phase_stats
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    import_custom_metric(
+        run_id,
+        'custom_captured',
+        'Hits, "total"',
+        [(Tests.TEST_MEASUREMENT_PHASES[7]['start'] + 100_000, 42)],
+        detail_name='gcb-alpine-stress',
+    )
+
+    build_and_store_phase_stats(run_id, custom_metric_defaults={'custom_never_captured': {'value': 1, 'unit': 'Errors, "fatal"'}})
+
+    captured = DB().fetch_one(
+        'SELECT unit, value FROM phase_stats WHERE run_id = %s AND metric = %s AND phase = %s',
+        params=(run_id, 'custom_captured', '007_Stress'), fetch_mode='dict'
+    )
+    assert captured == {'unit': 'Hits, "total"', 'value': 42}
+
+    defaulted = DB().fetch_one(
+        'SELECT unit, value FROM phase_stats WHERE run_id = %s AND metric = %s AND phase = %s',
+        params=(run_id, 'custom_never_captured', '007_Stress'), fetch_mode='dict'
+    )
+    assert defaulted == {'unit': 'Errors, "fatal"', 'value': 1}
+
+def test_phase_stats_custom_metric_default_sci():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_machine_energy(run_id)
+    import_static_carbon_intensity(run_id, 500)
+    calculate_co2_intensity(run_id)
+
+    test_sci_config = {'EL': 4, 'TE': 300000, 'RS': 1}
+
+    build_and_store_phase_stats(
+        run_id,
+        sci=test_sci_config,
+        sci_metrics=['custom_hits', 'custom_zero_hits'],
+        custom_metric_defaults={
+            'custom_hits': {'value': 10, 'unit': 'Hits'},
+            'custom_zero_hits': {'value': 0, 'unit': 'Zero Hits'},
+        },
+    )
+
+    sci_data = DB().fetch_all(
+        'SELECT metric, value, unit FROM phase_stats WHERE run_id = %s AND phase = %s AND metric LIKE %s',
+        params=(run_id, '007_Stress', 'custom_%%_sci_global'), fetch_mode='dict'
+    )
+    # a default of 0 cannot yield an SCI (division by zero), but must not warn either
+    assert len(sci_data) == 1
+    assert sci_data[0]['metric'] == 'custom_hits_sci_global'
+    assert sci_data[0]['unit'] == 'ugCO2e/Hits'
+    assert sci_data[0]['value'] > 0
+
+    warnings = DB().fetch_all('SELECT message FROM warnings WHERE run_id = %s', params=(run_id, ))
+    assert not [w for w in warnings if 'custom_' in w[0]], warnings
+
 # Starts the full default set of real metric providers from test-config.yml (dev_no_metrics=False)
 # for real and asserts a narrow numeric range on the resulting real energy/SCI measurements
 # (custom_api_hits_sci_global etc.) - same class of flakiness as test_metric_providers.py's
