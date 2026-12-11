@@ -1,9 +1,11 @@
 from datetime import date
+from typing import Any
 
 from fastapi import APIRouter
 from fastapi import Request, Response, Depends, HTTPException
+from fastapi.responses import JSONResponse
 
-from api.api_helpers import authenticate, get_connecting_ip, convert_value, CustomORJSONResponse
+from api.api_helpers import authenticate, get_connecting_ip, convert_value
 from api.object_specifications import CI_MeasurementV3, CI_MeasurementV4
 
 import anybadge
@@ -115,8 +117,8 @@ def _insert_ci_measurement(request: Request, measurement, user: User, operationa
 
 
 @router.post('/v1/ci/measurement/add', deprecated=True)
-def old_v1_measurement_add_endpoint():
-    return CustomORJSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v4/ci/measurement/add'}, status_code=410)
+def old_v1_measurement_add_endpoint() -> Response:
+    return JSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v4/ci/measurement/add'}, status_code=410)
 
 
 @router.post('/v3/ci/measurement/add', deprecated=True)
@@ -124,7 +126,7 @@ async def post_ci_measurement_add_v3(
     request: Request,
     measurement: CI_MeasurementV3,
     user: User = Depends(authenticate)  # pylint: disable=unused-argument
-):
+) -> Response:
     """
     v3: deprecated. Please migrate to /v4/ci/measurement/add
     Carbon is submitted as one total value (carbon_ug), which is split up into operational and embodied carbon.
@@ -137,7 +139,7 @@ async def post_ci_measurement_add_v4(
     request: Request,
     measurement: CI_MeasurementV4,
     user: User = Depends(authenticate)  # pylint: disable=unused-argument
-):
+) -> Response:
     """
     v4: carbon is submitted split into operational_carbon_ug and embodied_carbon_ug via CI_MeasurementV4.
     """
@@ -145,12 +147,12 @@ async def post_ci_measurement_add_v4(
 
 
 @router.get('/v1/ci/measurements', deprecated=True)
-def old_v1_measurements_endpoint():
-    return CustomORJSONResponse({'success': False, 'err': 'This endpoint is deprecated. Carbon is now split into operational and embodied carbon, which changed the returned data. Please migrate to /v2/ci/measurements'}, status_code=410)
+def old_v1_measurements_endpoint() -> Response:
+    return JSONResponse({'success': False, 'err': 'This endpoint is deprecated. Carbon is now split into operational and embodied carbon, which changed the returned data. Please migrate to /v2/ci/measurements'}, status_code=410)
 
 
 @router.get('/v2/ci/measurements')
-async def get_ci_measurements(repo: str, branch: str, workflow: str, start_date: date, end_date: date, job_id: str | None = None, user: User = Depends(authenticate)):
+async def get_ci_measurements(repo: str, branch: str, workflow: str, start_date: date, end_date: date, job_id: str | None = None, user: User = Depends(authenticate)) -> dict[str, Any]:
 
     params = [user.is_super_user(), user.visible_users(), repo, branch, workflow, str(start_date), str(end_date)]
 
@@ -184,15 +186,15 @@ async def get_ci_measurements(repo: str, branch: str, workflow: str, start_date:
     if data is None or data == []:
         return Response(status_code=204)  # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @router.get('/v1/ci/stats', deprecated=True)
-def old_v1_stats_endpoint():
-    return CustomORJSONResponse({'success': False, 'err': 'This endpoint is deprecated. Carbon is now split into operational and embodied carbon, which changed the returned data. Please migrate to /v2/ci/stats'}, status_code=410)
+def old_v1_stats_endpoint() -> Response:
+    return JSONResponse({'success': False, 'err': 'This endpoint is deprecated. Carbon is now split into operational and embodied carbon, which changed the returned data. Please migrate to /v2/ci/stats'}, status_code=410)
 
 
 @router.get('/v2/ci/stats')
-async def get_ci_stats(repo: str, branch: str, workflow: str, start_date: date, end_date: date, user: User = Depends(authenticate)):
+async def get_ci_stats(repo: str, branch: str, workflow: str, start_date: date, end_date: date, user: User = Depends(authenticate)) -> dict[str, Any]:
 
 
     query = '''
@@ -258,11 +260,11 @@ async def get_ci_stats(repo: str, branch: str, workflow: str, start_date: date, 
     if per_label_data is None or per_label_data[0] is None:
         return Response(status_code=204)  # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': {'totals': totals_data, 'per_label': per_label_data}})
+    return {'success': True, 'data': {'totals': totals_data, 'per_label': per_label_data}}
 
 
 @router.get('/v1/ci/repositories')
-async def get_ci_repositories(repo: str | None = None, sort_by: str = 'name', user: User = Depends(authenticate)):
+async def get_ci_repositories(repo: str | None = None, sort_by: str = 'name', user: User = Depends(authenticate)) -> dict[str, Any]:
 
     query = '''
         SELECT repo, source, MAX(created_at) as last_run
@@ -287,10 +289,10 @@ async def get_ci_repositories(repo: str | None = None, sort_by: str = 'name', us
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data}) # no escaping needed, as it happend on ingest
+    return {'success': True, 'data': data} # no escaping needed, as it happend on ingest
 
 @router.get('/v1/ci/runs')
-async def get_ci_runs(repo: str, user: User = Depends(authenticate)):
+async def get_ci_runs(repo: str, user: User = Depends(authenticate)) -> dict[str, Any]:
 
 
     query = '''
@@ -315,14 +317,14 @@ async def get_ci_runs(repo: str, user: User = Depends(authenticate)):
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data}) # no escaping needed, as it happend on ingest
+    return {'success': True, 'data': data} # no escaping needed, as it happend on ingest
 
 # Route to display a badge for a CI run
 ## A complex case to allow public visibility of the badge but restricting everything else would be to have
 ## User 1 restricted to only this route but a fully populated 'visible_users' array
 @router.head('/v1/ci/badge/get')
 @router.get('/v1/ci/badge/get')
-async def get_ci_badge_get(repo: str, branch: str, workflow:str, mode: str = 'last', metric: str = 'energy', duration_days: int | None = None, unit: str = 'watt-hours', user: User = Depends(authenticate)):
+async def get_ci_badge_get(repo: str, branch: str, workflow:str, mode: str = 'last', metric: str = 'energy', duration_days: int | None = None, unit: str = 'watt-hours', user: User = Depends(authenticate)) -> Response:
     if metric == 'energy':
         metric = 'energy_uj'
         metric_unit = 'uJ'
@@ -410,7 +412,7 @@ async def get_ci_badge_get(repo: str, branch: str, workflow:str, mode: str = 'la
 
 
 @router.get('/v1/ci/insights')
-async def get_insights(user: User = Depends(authenticate)):
+async def get_insights(user: User = Depends(authenticate)) -> dict[str, Any]:
 
     query = '''
             SELECT COUNT(id), DATE(MIN(created_at))
@@ -424,4 +426,4 @@ async def get_insights(user: User = Depends(authenticate)):
     if data is None:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}

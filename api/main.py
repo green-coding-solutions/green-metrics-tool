@@ -4,17 +4,19 @@ import sys
 import faulthandler
 faulthandler.enable(file=sys.__stderr__)  # will catch segfaults and write to stderr
 from datetime import date
+from typing import Any
 
 from fastapi import FastAPI, Request, Response, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from starlette.responses import RedirectResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.datastructures import Headers as StarletteHeaders
 
-from api.api_helpers import authenticate, CustomORJSONResponse, MAX_LOG_CHARS
+from api.api_helpers import authenticate, MAX_LOG_CHARS
 
 from lib.global_config import GlobalConfig
 from lib import error_helpers
@@ -39,7 +41,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         exception=exc,
         previous_exception=exc.__context__
     )
-    return CustomORJSONResponse(
+    return JSONResponse(
         status_code=422, # HTTP_422_UNPROCESSABLE_ENTITY
         content=jsonable_encoder({'success': False, 'err': exc.errors(), 'body': exc.body}),
     )
@@ -58,7 +60,7 @@ async def http_exception_handler(request, exc):
         exception=exc,
         previous_exception=exc.__context__
     )
-    return CustomORJSONResponse(
+    return JSONResponse(
         status_code=exc.status_code,
         content=jsonable_encoder({'success': False, 'err': exc.detail}),
     )
@@ -81,7 +83,7 @@ async def catch_exceptions_middleware(request: Request, call_next):
             exception=exc,
             previous_exception=exc.__context__
         )
-        return CustomORJSONResponse(
+        return JSONResponse(
             content={
                 'success': False,
                 'err': 'Technical error with getting data from the API - Please contact us: info@green-coding.io',
@@ -128,11 +130,11 @@ def obfuscate_authentication_token(headers: StarletteHeaders):
 
 # Self documentation from FastAPI
 @app.get('/')
-async def home():
+async def home() -> Response:
     return RedirectResponse(url='/docs')
 
 @app.get('/robots.txt')
-async def robots_txt():
+async def robots_txt() -> Response:
     data =  "User-agent: *\n"
     data += "Disallow: /"
     return Response(content=data, media_type='text/plain')
@@ -149,15 +151,15 @@ async def robots_txt():
 # async def get_authentication_token(name: str = None):
 #     if name is not None and name.strip() == '':
 #         name = None
-#     return CustomORJSONResponse({'success': True, 'data': User.get_new(name)})
+#     return {'success': True, 'data': User.get_new(name)}
 
 # Read your own authentication token. Used by AJAX requests to test if token is valid and save it in local storage
 @app.get('/v1/user/settings')
-async def get_user_settings(user: User = Depends(authenticate)):
-    return CustomORJSONResponse({'success': True, 'data': user.to_dict()})
+async def get_user_settings(user: User = Depends(authenticate)) -> dict[str, Any]:
+    return {'success': True, 'data': user.to_dict()}
 
 @app.put('/v1/user/setting')
-async def update_user_setting(setting: UserSetting, user: User = Depends(authenticate)):
+async def update_user_setting(setting: UserSetting, user: User = Depends(authenticate)) -> Response:
 
     try:
         user.change_setting(setting.name, setting.value)
@@ -172,7 +174,7 @@ async def get_cluster_status(
     service: ClusterService | None = None,
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
     params = []
     machine_id_condition = ''
@@ -202,14 +204,14 @@ async def get_cluster_status(
     if data is None or data == []:
         return Response(status_code=204)  # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @app.get('/v1/cluster/status/history')
 async def get_cluster_status_history(
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
     query = '''
         SELECT id, message, resolved, created_at
         FROM cluster_status_messages
@@ -221,7 +223,7 @@ async def get_cluster_status_history(
     if data is None or data == []:
         return Response(status_code=204)  # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @app.get('/v1/cluster/changelog')
 async def get_cluster_changelog(
@@ -231,7 +233,7 @@ async def get_cluster_changelog(
     show_package_updates: bool | None = None,
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
     params = []
     machine_id_condition = ''
@@ -272,13 +274,13 @@ async def get_cluster_changelog(
     if data is None or data == []:
         return Response(status_code=204)  # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @app.get('/v1/system-logs')
 async def get_system_logs(
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
     data = DB().fetch_all(
         'SELECT id, title, LEFT(message, %s), level, created_at, LENGTH(message) > %s FROM system_logs',
@@ -286,14 +288,14 @@ async def get_system_logs(
     )
     if data is None or data == []:
         return Response(status_code=204)
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @app.put('/v1/system-log')
 async def update_system_log(
     log: SystemLogDelete,
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate), # pylint: disable=unused-argument
-    ):
+    ) -> Response:
 
     if log.action != 'delete':
         raise HTTPException(status_code=422, detail=f"Unsupported action: {log.action}")
