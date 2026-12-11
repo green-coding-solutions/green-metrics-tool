@@ -263,6 +263,8 @@ def validate_workload(cwl, machine_id, expected_run_id=None):
     if warnings:
         error_helpers.log_error('Workload Validation: Metrics with warn_only failed their checks. Validation is not failed for these.',
             warnings='\n'.join(warnings),
+            machine=GlobalConfig().config['machine']['description'],
+            machine_id=machine_id,
             run_id=new_run_id,
         )
 

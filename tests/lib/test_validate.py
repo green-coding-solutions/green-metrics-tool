@@ -2,6 +2,7 @@ import copy
 
 import pytest
 
+from lib.global_config import GlobalConfig
 from lib.db import DB
 from lib import validate
 from lib.stats_helpers import prediction_interval_p_value
@@ -234,7 +235,10 @@ def test_warn_only_metric_does_not_fail(capsys):
 
     assert 'Warning (warn_only)! New run is significantly different' in '\n'.join(message)
     assert 'Error!' not in '\n'.join(message)
-    assert f"{RUNTIME} {ENERGY} [MACHINE]: => Warning (warn_only)! New run is significantly different" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert f"{RUNTIME} {ENERGY} [MACHINE]: => Warning (warn_only)! New run is significantly different" in err
+    assert f"Machine_id (int): {MACHINE_ID}" in err
+    assert f"Machine (str): {GlobalConfig().config['machine']['description']}" in err
     assert DB().fetch_one("SELECT COUNT(*) FROM system_logs WHERE level = 'error' AND message LIKE %s", params=('%warn_only failed their checks%', ))[0] == 1
 
 def test_warn_only_metric_missing_does_not_fail():
