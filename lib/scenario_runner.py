@@ -2866,7 +2866,7 @@ class ScenarioRunner:
                     continue
                 if not isinstance(matches[0], tuple) or len(matches[0]) != 2:
                     self._append_and_print_warning(f"Capturing regex for custom metric {key} did not result in two capture groups. Must be a timestamp and value pair. Resulting capture groups are: {matches}. Regex was: {custom_metric['regex']}")
-                    return
+                    continue # other custom metrics in the same stdout must still be parsed
 
                 try:
                     df = pandas.DataFrame(matches, columns=['time', 'value'])
@@ -2874,7 +2874,7 @@ class ScenarioRunner:
                     df['value'] = df['value'].astype('int64') # guards from regexes that try to match string or similar
                 except ValueError as exc:
                     self._append_and_print_warning(f"Parsing time / value for custom metric from stdout failed: {exc}")
-                    return
+                    continue # other custom metrics in the same stdout must still be parsed
 
                 df['metric'] = key
                 df['detail_name'] = container_name

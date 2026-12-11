@@ -15,6 +15,9 @@ For every configured phase, metric and detail_name two checks are done:
   from the reference mean is larger than `max_deviation`. Without the latter a very stable machine
   would fail on tiny, irrelevant shifts.
 
+A metric can be set to `warn_only: True`. Its failing checks are then only written to the error log
+and do not fail the validation.
+
 The configuration decides which phases and metrics to take into account. We recommend using only
 energy / power metrics.
 
@@ -39,6 +42,7 @@ from collections import defaultdict
 from lib.global_config import GlobalConfig
 from lib.db import DB
 from lib.terminal_colors import TerminalColors
+from lib import error_helpers
 from lib.stats_helpers import prediction_interval_p_value
 
 VALIDATION_TYPES = ('relative', 'absolute')
@@ -89,7 +93,9 @@ def check_control_workload_config(cwl):
                 value = settings.get(key)
                 if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
                     fail(f"Metric '{metric}' in phase '{phase}' must have '{key}' as a number >= 0")
-            if unknown_keys := set(settings.keys()) - {'type', 'max_stddev', 'max_deviation'}:
+            if 'warn_only' in settings and not isinstance(settings['warn_only'], bool):
+                fail(f"Metric '{metric}' in phase '{phase}' must have 'warn_only' as a boolean")
+            if unknown_keys := set(settings.keys()) - {'type', 'max_stddev', 'max_deviation', 'warn_only'}:
                 fail(f"Metric '{metric}' in phase '{phase}' has unknown keys {sorted(unknown_keys)}")
 
 
@@ -191,15 +197,26 @@ def validate_workload(cwl, machine_id, expected_run_id=None):
             reference_values[key].append(row['value'])
 
     failed = False
+    warnings = []
     info_string_acc = []
     significance_level = cwl['significance_level']
 
     for phase, metrics in cwl['phases'].items():
         for metric, settings in metrics.items():
+            warn_only = settings.get('warn_only', False)
+            level = 'Warning (warn_only)' if warn_only else 'Error'
+
+            # Returns True if the reported check fails the validation, False if it is only a warning
+            def report(text, context, warn_only=warn_only):
+                info_string_acc.append(text)
+                if warn_only:
+                    warnings.append(f"{context}: {text.strip()}")
+                    return False
+                return True
+
             keys = sorted(key for key in new_values if key[0] == phase and key[1] == metric)
             if not keys:
-                info_string_acc.append(f"{phase} {metric}:\n\t=> Error! Metric not found in run {new_run_id}. Is the metric provider enabled?")
-                failed = True
+                failed |= report(f"{phase} {metric}:\n\t=> {level}! Metric not found in run {new_run_id}. Is the metric provider enabled?", f"{phase} {metric}")
                 continue
 
             relative = settings['type'] == 'relative'
@@ -237,13 +254,19 @@ def validate_workload(cwl, machine_id, expected_run_id=None):
 
                 stddev_check = stddev_rel if relative else reference_stddev
                 if stddev_check > settings['max_stddev']:
-                    info_string_acc.append(f"\t=> Error! STDDEV of reference runs {round(stddev_check, 4)} exceeds max_stddev of {settings['max_stddev']} ({settings['type']}).")
-                    failed = True
+                    failed |= report(f"\t=> {level}! STDDEV of reference runs {round(stddev_check, 4)} exceeds max_stddev of {settings['max_stddev']} ({settings['type']}).", f"{phase} {metric} {detail_name}")
 
                 deviation_check = abs(deviation_rel) if relative else abs(deviation)
                 if p_value is not None and p_value < significance_level and deviation_check > settings['max_deviation']:
-                    info_string_acc.append(f"\t=> Error! New run is significantly different (p-value {round(p_value, 4)} < {significance_level}) and deviation {round(deviation_check, 4)} exceeds max_deviation of {settings['max_deviation']} ({settings['type']}).")
-                    failed = True
+                    failed |= report(f"\t=> {level}! New run is significantly different (p-value {round(p_value, 4)} < {significance_level}) and deviation {round(deviation_check, 4)} exceeds max_deviation of {settings['max_deviation']} ({settings['type']}).", f"{phase} {metric} {detail_name}")
+
+    if warnings:
+        error_helpers.log_error('Workload Validation: Metrics with warn_only failed their checks. Validation is not failed for these.',
+            warnings='\n'.join(warnings),
+            machine=GlobalConfig().config['machine']['description'],
+            machine_id=machine_id,
+            run_id=new_run_id,
+        )
 
     if failed:
         print(TerminalColors.FAIL, 'Aborting!', TerminalColors.ENDC)
