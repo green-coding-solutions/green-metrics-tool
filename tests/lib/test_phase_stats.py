@@ -677,6 +677,24 @@ def test_phase_stats_network_carbon_uses_dynamic_intensity_without_sci_i():
     assert len(network_carbon_data) == 1
     assert network_carbon_data[0]['value'] > 0
 
+def test_network_power_formula_is_energy_over_duration():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_network_io_cgroup_container(run_id)
+
+    build_and_store_phase_stats(run_id, sci={'N': 0.001})
+
+    data = DB().fetch_all(
+        'SELECT metric, unit, value FROM phase_stats WHERE phase = %s AND metric IN (%s, %s)',
+        params=('004_[RUNTIME]', 'network_energy_formula_global', 'network_power_formula_global'), fetch_mode='dict'
+    )
+    energy = next(d for d in data if d['metric'] == 'network_energy_formula_global')
+    power = next(d for d in data if d['metric'] == 'network_power_formula_global')
+
+    assert energy['unit'] == 'uJ'
+    assert power['unit'] == 'mW'
+    assert energy['value'] > 0
+    assert power['value'] == pytest.approx(energy['value'] / Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN_S / 1_000, rel=1e-3)
+
 def test_sci_calculation_for_custom_metric():
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
     Tests.import_machine_energy(run_id)  # Machine energy component
