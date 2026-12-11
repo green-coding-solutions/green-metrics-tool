@@ -1,5 +1,5 @@
 import sys
-import orjson
+from pydantic_core import to_json
 from fastapi import HTTPException
 
 from api import api_helpers
@@ -40,5 +40,5 @@ if __name__ == '__main__':
     phase_stats_object = api_helpers.get_phase_stats_object(phase_stats, case, comparison_details)
     phase_stats_object = api_helpers.add_phase_stats_statistics(phase_stats_object)
 
-    # orjson like the API, as comparison_details contains datetime objects that json.dumps cannot serialize
-    print(orjson.dumps(phase_stats_object, option=orjson.OPT_INDENT_2).decode()) # pylint: disable=no-member
+    # pydantic_core like the API, as comparison_details contains datetime objects that json.dumps cannot serialize
+    print(to_json(phase_stats_object, indent=2).decode())

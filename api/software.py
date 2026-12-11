@@ -1,9 +1,11 @@
-import orjson
+from typing import Any
+
+from pydantic_core import from_json, to_json
 
 from fastapi import APIRouter
 from fastapi import Response, Depends, HTTPException
 
-from api.api_helpers import authenticate, CustomORJSONResponse, get_artifact, store_artifact
+from api.api_helpers import authenticate, get_artifact, store_artifact
 from api.object_specifications import ArtifactType
 
 from lib.user import User
@@ -17,7 +19,7 @@ HOURS_STORAGE_12=43200
 async def get_software_categories(
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate), # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
     query = '''
         SELECT
@@ -40,7 +42,7 @@ async def get_software_categories(
         return Response(status_code=204)
 
     result = [{'name': row[0], 'count': int(row[1])} for row in data]
-    return CustomORJSONResponse({'success': True, 'data': result})
+    return {'success': True, 'data': result}
 
 
 @router.get('/v1/software')
@@ -49,7 +51,7 @@ async def get_softwares(
     page: int = 1,
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate), # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
     page = max(page, 1) # disallow negative pages
 
@@ -87,22 +89,22 @@ async def get_softwares(
         return Response(status_code=204)
 
     offset = (page - 1) * 50
-    return CustomORJSONResponse({
+    return {
         'success': True,
         'data': rows[offset:offset + 50],
         'pagination': {'page': page, 'page_size': 50, 'total_count': len(rows)},
-    })
+    }
 
 
 @router.get('/v1/software/{software_id}/tasks')
 async def get_software_tasks(
     software_id: int,
     user: User = Depends(authenticate),
-    ):
+    ) -> dict[str, Any]:
 
     cache_key = f"{user._id}_software_tasks_{software_id}"
     if artifact := get_artifact(ArtifactType.SOFTWARE, cache_key):
-        return CustomORJSONResponse({'success': True, 'data': orjson.loads(artifact)}) # pylint: disable=no-member
+        return {'success': True, 'data': from_json(artifact)}
 
     # LATERAL JOIN picks the latest matching run per task, then aggregates its phase metrics.
     # regexp_replace strips the numeric ordering prefix (e.g. "001_") from phase_stats.phase
@@ -193,8 +195,8 @@ async def get_software_tasks(
             tasks[task_id]['phase_metrics'][metric] = {'value': value, 'unit': unit, 'type': type_}
 
     result = [tasks[tid] for tid in task_order]
-    store_artifact(ArtifactType.SOFTWARE, cache_key, orjson.dumps(result), ex=HOURS_STORAGE_12) # pylint: disable=no-member
-    return CustomORJSONResponse({'success': True, 'data': result})
+    store_artifact(ArtifactType.SOFTWARE, cache_key, to_json(result), ex=HOURS_STORAGE_12)
+    return {'success': True, 'data': result}
 
 
 @router.get('/v1/software/similar')
@@ -204,7 +206,7 @@ async def get_similar_software(
     categories: str | None = None,
     limit: int = 3,
     user: User = Depends(authenticate),
-    ):
+    ) -> dict[str, Any]:
 
     if not name or not name.strip():
         raise HTTPException(status_code=422, detail='name is required')
@@ -228,10 +230,10 @@ async def get_similar_software(
     # Cache the full unfiltered set for this task name; sorting/limiting is done in Python per request
     cache_key = f"{user._id}_software_similar_{name}"
     if artifact := get_artifact(ArtifactType.SOFTWARE, cache_key):
-        result = _prepare(orjson.loads(artifact)) # pylint: disable=no-member
+        result = _prepare(from_json(artifact))
         if not result:
             return Response(status_code=204)
-        return CustomORJSONResponse({'success': True, 'data': result})
+        return {'success': True, 'data': result}
 
     query = '''
         WITH task_runs AS (
@@ -334,10 +336,10 @@ async def get_similar_software(
             tasks_map[task_id]['phase_metrics'][metric] = {'value': value, 'unit': unit, 'type': type_}
 
     result = [tasks_map[tid] for tid in task_order]
-    store_artifact(ArtifactType.SOFTWARE, cache_key, orjson.dumps(result), ex=HOURS_STORAGE_12) # pylint: disable=no-member
+    store_artifact(ArtifactType.SOFTWARE, cache_key, to_json(result), ex=HOURS_STORAGE_12)
 
     result = _prepare(result)
     if not result:
         return Response(status_code=204)
 
-    return CustomORJSONResponse({'success': True, 'data': result})
+    return {'success': True, 'data': result}

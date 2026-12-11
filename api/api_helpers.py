@@ -4,13 +4,10 @@ faulthandler.enable(file=sys.__stderr__)  # will catch segfaults and write to st
 
 from collections import OrderedDict
 from functools import cache
-import typing
 import uuid
 import math
-import orjson
 
-from starlette.background import BackgroundTask
-from fastapi import Depends, Request, HTTPException, Response
+from fastapi import Depends, Request, HTTPException
 from fastapi.security import APIKeyHeader
 import numpy as np
 import scipy.stats
@@ -933,30 +930,6 @@ def get_t_stat(length):
     dof = length-1
     t_crit = np.abs(scipy.stats.t.ppf((.05)/2,dof)) # for two sided!
     return t_crit/np.sqrt(length)
-
-# since FastAPI deprecates the normal JSONResponse we need to create a custom class to mitigate the deprecation error
-# We do not want to move to pydantic as this cannot natively serialize datetime from the DB.
-# We would then have to call jsonable_encoder everytime ... this solution here seems cleaner and likely faster
-class CustomORJSONResponse(Response):
-    media_type = "application/json"
-
-    def render(self, content) -> bytes:
-        return orjson.dumps(content) # pylint: disable=no-member
-
-# As the ORJSONResponse renders the object on init we need to keep the original around as otherwise we need to reparse
-# it when we use these functions in our code. The header is a copy from starlette/responses.py JSONResponse
-class ORJSONResponseObjKeep(CustomORJSONResponse):
-    def __init__(
-        self,
-        content: typing.Any,
-        status_code: int = 200,
-        headers: typing.Optional[typing.Dict[str, str]] = None,
-        media_type: typing.Optional[str] = None,
-        background: typing.Optional[BackgroundTask] = None,
-    ) -> None:
-        self.content = content
-        super().__init__(content, status_code, headers, media_type, background)
-
 
 header_scheme = APIKeyHeader(
     name='X-Authentication',

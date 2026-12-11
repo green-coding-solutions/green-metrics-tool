@@ -1,14 +1,15 @@
-from typing import List
+from typing import Any, List
 import base64
 import zlib
-import orjson
 from datetime import date, timedelta, datetime
 
 from pydantic import ValidationError
+from pydantic_core import from_json
 
 from fastapi import APIRouter, Response, Depends, Request, HTTPException
+from fastapi.responses import JSONResponse
 
-from api.api_helpers import authenticate, get_connecting_ip, replace_nan_with_zero, CustomORJSONResponse, FUTURE_TIMESTAMP_TOLERANCE_S
+from api.api_helpers import authenticate, get_connecting_ip, replace_nan_with_zero, FUTURE_TIMESTAMP_TOLERANCE_S
 from api.object_specifications import HogMeasurement, SimplifiedMeasurement
 
 from lib.user import User
@@ -18,15 +19,15 @@ from lib.global_config import GlobalConfig
 router = APIRouter()
 
 @router.post('/v1/hog/add', deprecated=True)
-def old_v1_hog_add_endpoint():
-    return CustomORJSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v2/hog/add'}, status_code=410)
+def old_v1_hog_add_endpoint() -> Response:
+    return JSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v2/hog/add'}, status_code=410)
 
 @router.post('/v2/hog/add')
 async def add_hog(
     request: Request,
     measurements: List[HogMeasurement],
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> Response:
 
     current_time_ms = int(datetime.now().timestamp() * 1000)
 
@@ -37,7 +38,7 @@ async def add_hog(
         for measurement in measurements:
             decoded_data = base64.b64decode(measurement.data)
             decompressed_data = zlib.decompress(decoded_data)
-            measurement_data = orjson.loads(decompressed_data.decode()) # pylint: disable=no-member
+            measurement_data = from_json(decompressed_data, allow_inf_nan=False) # bare NaN/Infinity tokens are no valid JSON
 
             # For some reason we sometimes get NaN in the data.
             measurement_data = replace_nan_with_zero(measurement_data)
@@ -136,7 +137,7 @@ async def add_hog(
     return Response(status_code=202)
 
 @router.get('/v2/hog/top_processes')
-async def hog_get_top_processes():
+async def hog_get_top_processes() -> dict[str, Any]:
     query = """
         SELECT
             name,
@@ -160,7 +161,7 @@ async def hog_get_top_processes():
 
     machine_count = DB().fetch_one(query)[0]
 
-    return CustomORJSONResponse({'success': True, 'process_data': data, 'machine_count': machine_count})
+    return {'success': True, 'process_data': data, 'machine_count': machine_count}
 
 
 @router.get('/v2/hog/details')
@@ -168,7 +169,7 @@ async def user_detail(
     user: User = Depends(authenticate),
     start_date: date | None = None,
     end_date: date | None = None,
-):
+) -> dict[str, Any]:
     if start_date is None:
         start_epoch = int((datetime.combine(date.today(), datetime.min.time()) - timedelta(days=30)).timestamp() * 1000)
     else:
@@ -225,11 +226,11 @@ async def user_detail(
     if process_data is None:
         process_data = []
 
-    return CustomORJSONResponse({
+    return {
         'success': True,
         'process_data': process_data,
         **sums_dict,
-    })
+    }
 
 
 # @router.get('/v2/hog/details')
@@ -275,11 +276,11 @@ async def user_detail(
 
 #     machine_count = DB().fetch_one(query)[0]
 
-#     return CustomORJSONResponse({'success': True, 'process_data': data, 'machine_count': machine_count})
+#     return {'success': True, 'process_data': data, 'machine_count': machine_count}
 
 
 @router.get('/v1/hog/insights')
-async def get_insights(user: User = Depends(authenticate)):
+async def get_insights(user: User = Depends(authenticate)) -> dict[str, Any]:
 
     query = '''
             SELECT COUNT(id), DATE(MIN(created_at))
@@ -293,4 +294,4 @@ async def get_insights(user: User = Depends(authenticate)):
     if data is None:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
