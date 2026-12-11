@@ -224,6 +224,50 @@ def test_newest_run_without_any_metric_fails():
 
     assert 'Metric not found' in str(e.value)
 
+def test_warn_only_metric_does_not_fail(capsys):
+    cwl = copy.deepcopy(CWL)
+    cwl['phases'][RUNTIME][ENERGY]['warn_only'] = True
+    insert_reference()
+    run_id = insert_control_run(102000) # +2 %
+
+    message = validate.validate_workload(cwl, MACHINE_ID, expected_run_id=run_id)
+
+    assert 'Warning (warn_only)! New run is significantly different' in '\n'.join(message)
+    assert 'Error!' not in '\n'.join(message)
+    assert f"{RUNTIME} {ENERGY} [MACHINE]: => Warning (warn_only)! New run is significantly different" in capsys.readouterr().err
+    assert DB().fetch_one("SELECT COUNT(*) FROM system_logs WHERE level = 'error' AND message LIKE %s", params=('%warn_only failed their checks%', ))[0] == 1
+
+def test_warn_only_metric_missing_does_not_fail():
+    cwl = copy.deepcopy(CWL)
+    cwl['phases'][RUNTIME][NETWORK]['warn_only'] = True
+    insert_reference()
+    run_id = insert_control_run(100000, skip_metrics=(NETWORK, ))
+
+    message = validate.validate_workload(cwl, MACHINE_ID, expected_run_id=run_id)
+
+    assert f"{RUNTIME} {NETWORK}:\n\t=> Warning (warn_only)! Metric not found" in '\n'.join(message)
+
+def test_warn_only_does_not_mask_other_metrics():
+    cwl = copy.deepcopy(CWL)
+    cwl['phases'][RUNTIME][ENERGY]['warn_only'] = True
+    insert_reference()
+    run_id = insert_control_run(102000, power=5500) # energy +2 % (warn_only), power +10 % (fails)
+
+    with pytest.raises(validate.ValidationWorkloadError) as e:
+        validate.validate_workload(cwl, MACHINE_ID, expected_run_id=run_id)
+
+    assert 'Warning (warn_only)! New run is significantly different' in str(e.value)
+    assert 'Error! New run is significantly different' in str(e.value)
+
+def test_warn_only_false_still_fails():
+    cwl = copy.deepcopy(CWL)
+    cwl['phases'][RUNTIME][ENERGY]['warn_only'] = False
+    insert_reference()
+    run_id = insert_control_run(102000) # +2 %
+
+    with pytest.raises(validate.ValidationWorkloadError):
+        validate.validate_workload(cwl, MACHINE_ID, expected_run_id=run_id)
+
 
 ## check_control_workload_config
 
@@ -246,6 +290,7 @@ def test_config_legacy_format_rejected():
     (lambda c: c['phases'][RUNTIME][ENERGY].update({'type': 'stddev_rel'}), "unknown type 'stddev_rel'"),
     (lambda c: c['phases'][RUNTIME][ENERGY].pop('max_deviation'), "'max_deviation' as a number >= 0"),
     (lambda c: c['phases'][RUNTIME][ENERGY].update({'threshold': 0.01}), "unknown keys ['threshold']"),
+    (lambda c: c['phases'][RUNTIME][ENERGY].update({'warn_only': 'yes'}), "'warn_only' as a boolean"),
     (lambda c: c.update({'significance_level': 5}), "'significance_level' must be a number between 0 and 1"),
     (lambda c: c.update({'comparison_window': 1}), "'comparison_window' must be an integer >= 2"),
     (lambda c: c.update({'phases': {}}), "'phases' must be a non-empty dictionary"),

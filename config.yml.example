@@ -77,6 +77,7 @@ cluster:
       # type: relative (fraction of the reference mean) | absolute (in the unit of the metric)
       # max_stddev: Maximum STDDEV of the previous runs (noise of the measurement setup)
       # max_deviation: The new run fails if it is significantly different AND deviates more than this from the mean of the previous runs
+      # warn_only: (optional, default False) If True failing checks of this metric are only written to the error log and do not fail the validation
       phases:
         "004_[RUNTIME]":
           psu_energy_ac_mcp_machine:
