@@ -299,7 +299,8 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
     """
     metrics = DB().fetch_all(query, (run_id, ))
 
-    if not metrics:
+    # Custom metric defaults are filled in even if nothing was measured, e.g. when all providers are disabled
+    if not metrics and not custom_metric_defaults:
         error_helpers.log_error('Metrics was empty and no phase_stats could be created. This can happen for failed runs, but should be very rare ...', run_id=run_id)
         return
 

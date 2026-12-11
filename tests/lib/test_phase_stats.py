@@ -822,6 +822,30 @@ def test_phase_stats_custom_metric_default_never_captured():
     assert all(row['value'] == 0 for row in data)
     assert all(row['type'] == 'TOTAL' for row in data)
 
+def test_phase_stats_custom_metric_default_without_any_measurements():
+    # e.g. all metric providers disabled and the custom metric never printed: there is no measurement_metrics row at all
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+
+    build_and_store_phase_stats(run_id, custom_metric_defaults={'custom_errors': {'value': 3, 'unit': 'Errors'}})
+
+    data = DB().fetch_all(
+        'SELECT phase, detail_name, value FROM phase_stats WHERE run_id = %s AND metric = %s',
+        params=(run_id, 'custom_errors'), fetch_mode='dict'
+    )
+    values = {row['phase']: row['value'] for row in data}
+
+    assert len(data) == len(Tests.TEST_MEASUREMENT_PHASES)
+    assert all(row['detail_name'] == '[DEFAULT]' for row in data)
+    assert values['007_Stress'] == 3
+    assert values['004_[RUNTIME]'] == 3 * 3 # the three visible flow phases
+
+def test_phase_stats_no_measurements_and_no_defaults_stores_nothing():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+
+    build_and_store_phase_stats(run_id)
+
+    assert DB().fetch_all('SELECT id FROM phase_stats WHERE run_id = %s', params=(run_id, )) == []
+
 def test_phase_stats_custom_metric_unit_with_csv_special_chars():
     # units are free text from the usage_scenario and must not break the CSV based COPY into phase_stats
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
