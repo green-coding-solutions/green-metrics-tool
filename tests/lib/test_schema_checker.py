@@ -265,11 +265,12 @@ def _custom_metrics_usage_scenario(custom_metric):
     {'unit': 'Hits'},
     {'unit': 'Hits', 'default': 0},
     {'unit': 'Hits', 'default': 42, 'sci': True},
+    {'unit': 'Hits', 'default': 2**63 - 1}, # largest value phase_stats.value (bigint) can hold
 ])
 def test_schema_checker_custom_metric_default_valid(custom_metric):
     SchemaChecker(validate_compose_flag=True).check_usage_scenario(_custom_metrics_usage_scenario(custom_metric))
 
-@pytest.mark.parametrize('default', [-1, 1.5, '5', True, None, [1]])
+@pytest.mark.parametrize('default', [-1, 2**63, 1.5, '5', True, None, [1]])
 def test_schema_checker_custom_metric_default_invalid(default):
     with pytest.raises(SchemaError) as e:
         SchemaChecker(validate_compose_flag=True).check_usage_scenario(_custom_metrics_usage_scenario({'unit': 'Hits', 'default': default}))

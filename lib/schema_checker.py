@@ -48,8 +48,8 @@ class SchemaChecker():
     def is_non_negative_integer(self, value):
         # Custom metric values are parsed as int64 and stored as bigint, so a default must be one too.
         # bool is a subclass of int in Python and must be rejected explicitly
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise SchemaError(f"Default value '{value}' for custom metric must be a non-negative integer")
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2**63 - 1:
+            raise SchemaError(f"Default value '{value}' for custom metric must be a non-negative integer that fits into a bigint (0 to {2**63 - 1})")
         return value
 
 
