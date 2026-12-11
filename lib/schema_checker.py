@@ -45,6 +45,13 @@ class SchemaChecker():
             raise SchemaError(f"Regex {value} did not have two capture groups that capture TIMESTAMP_IN_MICRO_OR_NANOSECONDS and NUMERIC_VALUE")
         return value
 
+    def is_non_negative_integer(self, value):
+        # Custom metric values are parsed as int64 and stored as bigint, so a default must be one too.
+        # bool is a subclass of int in Python and must be rejected explicitly
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise SchemaError(f"Default value '{value}' for custom metric must be a non-negative integer")
+        return value
+
 
     def contains_no_invalid_chars(self, value):
         bad_values = re.findall(r'(\.\.|\$|\'|"|`|!)', value)
@@ -144,6 +151,7 @@ class SchemaChecker():
                     'unit': And(str, Use(self.not_empty), Use(self.no_newlines)),
                     Optional('regex'): And(str, Use(self.not_empty), Use(self.regex_has_two_groups)),
                     Optional('sci'): bool,
+                    Optional('default'): Use(self.is_non_negative_integer),
                 },
             },
 
