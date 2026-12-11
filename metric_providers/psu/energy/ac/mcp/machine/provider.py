@@ -14,36 +14,16 @@ class PsuEnergyAcMcpMachineProvider(BaseMetricProvider):
             folder=folder,
         )
 
-    def _parse_metrics(self, df):
-        df = super()._parse_metrics(df) # sets detail_name
+    def check_system(self, check_command="default", check_error_message=None, check_parallel_provider=True):
+        # The binary locks every line to a step of the MCP energy counter, so the sampling rate must be a whole number of
+        # computation cycles. Passing it to -c lets a wrong sampling rate fail here and not only once the run has started
+        if check_command == "default" and self._sampling_rate is not None:
+            call_string = self._metric_provider_executable
+            if call_string[0] != '/':
+                call_string = f"{self._current_dir}/{call_string}"
+            check_command = [call_string, '-c', '-i', str(self._sampling_rate)]
 
-        '''
-        Conversion to Joules
+        super().check_system(check_command=check_command, check_error_message=check_error_message, check_parallel_provider=check_parallel_provider)
 
-        If ever in need to convert the database from Joules back to a power format:
-
-        WITH times as (
-                    SELECT id, value, detail_name, time, (time - LAG(time) OVER (ORDER BY detail_name ASC, time ASC)) AS diff, unit
-                    FROM measurements
-                    WHERE run_id = RUN_ID AND metric = 'psu_energy_ac_ipmi_machine'
-
-                    ORDER BY detail_name ASC, time ASC)
-                    SELECT *, value / (diff / 1000) as power FROM times;
-
-        One can see that the value only changes once per second
-        '''
-
-        intervals = df['time'].diff()
-        intervals[0] = intervals.mean()  # approximate first interval as we can safely assume that the unloaded power was the same in the step before
-
-        # we checked at ingest if it contains NA values. So NA can only occur if group diff resulted in only one value.
-        # Since one value is useless for us we drop the row
-        df = df.dropna()
-
-        df['interval'] = intervals  # in microseconds
-        df['value'] = df.apply(lambda x: x['value'] * x['interval'] / 1_000_000, axis=1) # value is in micro-Watts, so divide by 1_000_000 to get micro-Joules
-        df['value'] = df.value.astype('int64')
-
-        df = df.drop(columns='interval')  # clean up
-
-        return df
+    # No _parse_metrics override: every line of the binary already holds the energy in uJ of the computation cycles since
+    # the previous line
