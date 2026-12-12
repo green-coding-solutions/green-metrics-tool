@@ -476,7 +476,6 @@ def test_phase_stats_single_called_directly_with_uuid_object():
     # optimization_providers/base.py calls the route function directly with runner._run_id, which is a uuid.UUID
     # object and not a string. uuid.UUID() only accepts strings
     import asyncio # pylint: disable=import-outside-toplevel
-    import orjson # pylint: disable=import-outside-toplevel
     from api.scenario_runner import get_phase_stats_single # pylint: disable=import-outside-toplevel
     from lib.user import User # pylint: disable=import-outside-toplevel
 
@@ -486,7 +485,7 @@ def test_phase_stats_single_called_directly_with_uuid_object():
 
     response = asyncio.run(get_phase_stats_single(run_id, User(1)))
 
-    phase_stats_object = orjson.loads(response.body)['data'] # pylint: disable=no-member
+    phase_stats_object = response['data'] # route functions return the plain dict, FastAPI serializes it
     assert phase_stats_object['comparison_identifiers'] == [str(run_id)]
 
 def _insert_run_with_logs(logs):
