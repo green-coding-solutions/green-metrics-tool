@@ -1284,6 +1284,12 @@ const fetchAndShowTimelineCharts = async (run_id) => {
         chart_instances.push(...displayTimelineCharts(buildTimelineChartData(timeline_data), timeline_notes));
     }
 
+    if (chart_instances.length === 0) {
+        document.querySelector('#api-loader').remove()
+        document.querySelector('#message-chart-load-failure').classList.remove('hidden');
+        return
+    }
+
     $(window).on('resize', () => { // set callback when ever the user changes the viewport. Adds to and does not replace other resize handlers
         chart_instances.forEach(chart_instance => {
             chart_instance.resize();

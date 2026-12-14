@@ -1348,15 +1348,24 @@ const populateMetrics = (metrics) => {
         .dropdown({
             clearable: false,
             onChange: async (value) => {
-                if (!value || value === simulationState.selectedMetric) return;
+                if (!value) return;
+                const requestId = ++simulationState.metricRequestId; // also invalidates a pending request when switching back to the loaded metric
+                if (value === simulationState.selectedMetric) {
+                    setMetricDropdownLoading(false);
+                    return;
+                }
                 if (value !== simulationState.measurementsMetric) {
-                    const requestId = ++simulationState.metricRequestId;
                     let measurements = [];
                     setMetricDropdownLoading(true);
                     try {
                         measurements = await fetchMeasurements(simulationState.runId, value);
                     } catch (err) {
+                        if (requestId !== simulationState.metricRequestId) return;
                         showNotification('Could not load metric data', err);
+                        // keep the loaded metric, so that selecting the failed one again triggers a new request
+                        $('#metric-dropdown').dropdown('set selected', simulationState.selectedMetric);
+                        setMetricDropdownLoading(false);
+                        return;
                     }
                     if (requestId !== simulationState.metricRequestId) return; // another metric was selected in the meantime
                     setMetricDropdownLoading(false);
