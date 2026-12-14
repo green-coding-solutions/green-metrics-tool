@@ -452,7 +452,6 @@ def test_phase_stats_single_returns_component_carbon():
     operational_carbon_expected = int(cpu_energy * MICROJOULES_TO_KWH * carbon_intensity_value * 1_000_000)
     assert detail['mean'] == pytest.approx(operational_carbon_expected, abs=10)
 
-
 def test_measurements_metrics():
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
     Tests.import_machine_energy(run_id)
@@ -486,6 +485,42 @@ def test_measurements_single_filtered_by_metric():
 
     response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric=does_not_exist", timeout=15)
     assert response.status_code == 204, Tests.assertion_info('success', response.text)
+
+@pytest.mark.parametrize('spelling', [
+    pytest.param(str.upper, id='uppercase'),
+    pytest.param(lambda run_id: run_id.replace('-', ''), id='no-hyphens'),
+    pytest.param(lambda run_id: f"{{{run_id}}}", id='braces'),
+    pytest.param(lambda run_id: f"urn:uuid:{run_id}", id='urn'), # accepted by uuid.UUID(), but not by Postgres
+])
+def test_phase_stats_single_non_canonical_run_id(spelling):
+    # all spellings accepted by is_valid_uuid() must return the data keyed and identified by the canonical run id
+    # Before, the raw spelling was used as comparison identifier and matched no key in the data, so stats.html showed nothing
+    run_id = str(Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES))
+    Tests.import_cpu_energy(run_id)
+    build_and_store_phase_stats(run_id, sci={})
+
+    response = requests.get(f"{API_URL}/v1/phase_stats/single/{spelling(run_id)}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+
+    phase_stats_object = response.json()['data']
+    assert phase_stats_object['comparison_identifiers'] == [run_id]
+    assert run_id in phase_stats_object['data']['[RUNTIME]']['data']['cpu_energy_rapl_msr_component']['data']['Package_0']['data']
+
+def test_phase_stats_single_called_directly_with_uuid_object():
+    # optimization_providers/base.py calls the route function directly with runner._run_id, which is a uuid.UUID
+    # object and not a string. uuid.UUID() only accepts strings
+    import asyncio # pylint: disable=import-outside-toplevel
+    from api.scenario_runner import get_phase_stats_single # pylint: disable=import-outside-toplevel
+    from lib.user import User # pylint: disable=import-outside-toplevel
+
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_cpu_energy(run_id)
+    build_and_store_phase_stats(run_id, sci={})
+
+    response = asyncio.run(get_phase_stats_single(run_id, User(1)))
+
+    phase_stats_object = response['data'] # route functions return the plain dict, FastAPI serializes it
+    assert phase_stats_object['comparison_identifiers'] == [str(run_id)]
 
 def _insert_run_with_logs(logs):
     return DB().fetch_one(

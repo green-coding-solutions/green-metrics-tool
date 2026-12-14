@@ -26,6 +26,11 @@ current_dir = os.path.abspath(os.path.dirname(__file__))
 repo_root = os.path.normpath(f"{current_dir}/../")
 base_compose_path = os.path.join(current_dir, f"../docker/{BASE_COMPOSE_NAME}")
 test_compose_path = os.path.join(current_dir, f"../docker/{TEST_COMPOSE_NAME}")
+# Same location as gmt_pip_cache_dir in lib/install_shared.sh. Read by the gunicorn docker build
+gmt_pip_cache_dir = os.environ.get('PIP_CACHE_DIR') or os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'pip')
+# Must be absolute: compose resolves a relative additional_contexts path against docker/. Relative paths are resolved
+# against the repo root, like the install scripts do
+gmt_pip_cache_dir = os.path.normpath(os.path.join(repo_root, gmt_pip_cache_dir))
 base_frontend_config_path = os.path.join(current_dir, f'../{BASE_FRONTEND_CONFIG_NAME}')
 test_frontend_config_path = os.path.join(current_dir, TEST_FRONTEND_CONFIG_NAME)
 
@@ -56,9 +61,18 @@ def edit_compose_file(ee=False):
         base_compose = f.read()
 
     base_compose = base_compose.replace('#TEST-ONLY#', '')
+    # Must exist, otherwise docker compose build fails on the missing additional_contexts directory
+    os.makedirs(gmt_pip_cache_dir, exist_ok=True)
     if ee:
         base_compose = base_compose.replace('#EE-ONLY#', '')
     compose = yaml.load(base_compose, Loader=yaml.FullLoader)
+
+    # Set on the parsed mapping and not by text replacement, so a path containing YAML syntax like ': ' or ' #' survives
+    for service in compose['services'].values():
+        build = service.get('build')
+        additional_contexts = build.get('additional_contexts') if isinstance(build, dict) else None
+        if additional_contexts and additional_contexts.get('host_pip_cache') == '__GMT_PIP_CACHE_DIR__':
+            additional_contexts['host_pip_cache'] = gmt_pip_cache_dir
 
     # Edit stack name
     compose['name'] = 'green-metrics-tool-test'

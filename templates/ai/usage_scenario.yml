@@ -6,8 +6,20 @@ description: Run an inference with a small AI model on the CPU
 services:
   gcb-ai-model:
     image: ollama/ollama:latest
-    docker-run-args:
-      - -v ollama:/root/.ollama
+    # The prompt is passed as environment variable and used as "$PROMPT" in the shell command below.
+    # So it can contain quotes and newlines without being interpreted by the shell.
+    environment:
+      MODEL: __GMT_VAR_MODEL__
+      PROMPT: __GMT_VAR_PROMPT__
+    volumes:
+      - ollama:/root/.ollama
+
+volumes:
+  # Persistent model cache, also read by usage_scenario_gpu.yml. GMT never creates or removes external volumes.
+  # Create it once with: docker volume create ollama (run-template.sh does this for you)
+  # On a cluster the user needs 'ollama' in the allowed_volume_mounts capability
+  ollama:
+    external: true
 
 flow:
   - name: Download model
@@ -34,6 +46,6 @@ flow:
       - type: console
         shell: bash
         command: >-
-          ollama run --nowordwrap '__GMT_VAR_MODEL__|quote' '__GMT_VAR_PROMPT__|quote'
+          ollama run --nowordwrap "$MODEL" "$PROMPT"
         read-notes-stdout: true
         log-stdout: true

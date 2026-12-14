@@ -31,7 +31,6 @@ class CpuEnergyRaplScaphandreComponentProvider(BaseMetricProvider):
             metric_provider_executable='metric-provider-binary.exe',
             skip_check=skip_check,
             folder=folder,
-            disable_buffer=False,
         )
 
     def check_system(self, check_command="default", check_error_message=None,

@@ -403,6 +403,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
                 'lmsensors_temperature_component',
                 'lmsensors_fan_component',
                 'cpu_utilization_procfs_system',
+                'cpu_stats_procfs_system',
                 'cpu_utilization_mach_system',
                 'cpu_utilization_cgroup_container',
                 'cpu_utilization_cgroup_system',
@@ -411,7 +412,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
                 'memory_used_procfs_system',
                 'energy_impact_powermetrics_vm',
                 'disk_used_statvfs_system',
-                'cpu_frequency_msr_core',
+                'cpu_frequency_perf_msr_component',
                 'cpu_throttling_thermal_msr_component',
                 'cpu_throttling_power_msr_component',
                 'carbon_intensity_elephant_machine',
@@ -429,8 +430,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
                     throttle_kind = 'Thermal' if metric == 'cpu_throttling_thermal_msr_component' else 'Power limit'
                     phase_warnings.add(f"{throttle_kind} throttling detected on {detail_name} during phase '{phase['name']}'. Measurements might be inaccurate.")
 
-            elif metric in ['network_io_cgroup_system',
-                            'network_io_cgroup_container',
+            elif metric in ['network_io_cgroup_container',
                             'network_io_procfs_system',
                             'disk_io_read_procfs_system',
                             'disk_io_write_procfs_system',
@@ -453,6 +453,9 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None):
                 csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric.replace('_io_', '_total_'), detail_name, f"{idx:03}_{phase['name']}", metric_stats['value_sum'], 'TOTAL', metric_stats['max_value'], metric_stats['min_value'], metric_stats['sampling_rate_avg'], metric_stats['sampling_rate_max'], metric_stats['sampling_rate_95p'], unit))
 
                 if metric == 'network_io_cgroup_container': # save to calculate CO2 later. We do this only for the cgroups. Not for the system to not double count
+                    # Traffic between two containers of the run is deliberately counted for both (tx of the sender + rx of the receiver),
+                    # although it never leaves the machine. The containers are benchmarked on one machine, but accounted for as if
+                    # each of them ran on a physically distant machine. See network/io/cgroup/container/source.c
                     network_bytes_total.append(metric_stats['value_sum'])
 
             elif metric in ('cpu_time_powermetrics_vm', ):

@@ -24,3 +24,10 @@ Representative shared files:
 - If you add a provider, also check config wiring in `config.yml.example` and any tests or fixtures that enumerate providers.
 - Many providers are platform-specific. Preserve existing Linux vs macOS assumptions and skip checks unless you are intentionally broadening support.
 - Avoid touching large embedded model or data assets in the XGBoost PSU subtree unless the task is specifically about that model.
+- Output contract for C providers: fully buffer stdout (`setvbuf(stdout, buf, _IOFBF, 64 KiB)`) and `fflush(stdout)` once at the
+  end of each sample, so a sample is written in one `write()`. Do not use `_IONBF` or `stdbuf -o0` (one syscall per line,
+  and `stdbuf` has no effect under sudo / on setuid binaries).
+- Never `fflush()` (or do any stdio) inside a signal handler: not async-signal-safe and it would write incomplete samples.
+  If graceful shutdown is wanted, only set a `volatile sig_atomic_t` flag and let the loop finish the sample (see lmsensors).
+- Keep the trailing-incomplete-line strip in `base.py::_read_metrics`: SIGKILL, or SIGTERM arriving mid-`write()` at a
+  page boundary, can still leave a cut-off line, and a truncated number can parse as a valid but wrong value.

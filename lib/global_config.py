@@ -20,6 +20,12 @@ class FrozenDict(dict):
     def setdefault(self, *args, **kwargs):
         raise TypeError("GlobalConfig is immutable once loaded! (setdefault)")
 
+    # pickle (and copy.deepcopy) rebuild a dict subclass by creating an empty instance and calling __setitem__,
+    # which raises here. Rebuild through the constructor instead, which fills the dict without __setitem__.
+    # Needed e.g. when parts of the config are passed to a child process via lib/process_isolation.py
+    def __reduce__(self):
+        return (FrozenDict, (dict(self), ))
+
 # Function to recursively freeze nested dictionaries
 def freeze_dict(d):
     if isinstance(d, dict):

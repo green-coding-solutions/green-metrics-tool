@@ -27,6 +27,7 @@
 #ifndef TOOLS_METRIC_PROVIDERS_LM_SENSORS_CHIPS_H_
 #define TOOLS_METRIC_PROVIDERS_LM_SENSORS_CHIPS_H_
 
+#include <stdbool.h>
 #include "sensors/sensors.h"
 
 /*
@@ -55,8 +56,8 @@ void print_chip_raw(const sensors_chip_name *name);
 void print_chip_json(const sensors_chip_name *name);
 void print_chip(const sensors_chip_name *name);
 
-int chip_temp_raw(const sensors_chip_name *name, const sensors_feature *feature);
-int chip_fan_raw(const sensors_chip_name *name, const sensors_feature *feature);
+bool chip_temp_raw(const sensors_chip_name *name, const sensors_feature *feature, int *value);
+bool chip_fan_raw(const sensors_chip_name *name, const sensors_feature *feature, int *value);
 
 int get_label_size(const sensors_chip_name *name);
 

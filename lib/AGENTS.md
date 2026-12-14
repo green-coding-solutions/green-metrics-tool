@@ -28,6 +28,8 @@
 - Secret usage scenario variables (`__GMT_VAR_SECRET_*__`) only ever exist in plaintext inside
   `ScenarioRunner.__usage_scenario_variables_resolved`. Anything that is persisted or printed must go
   through `self._usage_scenario_variables` (encrypted) or `utils.filter_sensitive_data(_structure)`.
+- Usage scenario variables are replaced while the YAML is parsed (`Loader.construct_scalar` in
+  `ScenarioRunner._load_yml_file`), never in the raw file text. A value is thus never parsed as YAML and always stays a string.
 - Tests override config through `tests/conftest.py`; avoid hard-coding production config assumptions.
 - `lib/c/` and `lib/sgx-software-enable/` contain native build artifacts and helpers. Only touch them if the change actually affects native behavior or installation.
 

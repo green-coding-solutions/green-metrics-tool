@@ -109,6 +109,27 @@ class SchemaChecker():
 
         return value
 
+    def validate_volumes(self, value):
+        # Top-level volumes can be a single volume name or a dict of volume names.
+        # Volume names are used to create ephemeral docker volumes and thus must be strict
+        if isinstance(value, str):
+            self.is_valid_string(value)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise SchemaError(f"volume name '{key}' must be a string")
+                self.is_valid_string(key)
+                if item is None:
+                    continue
+                if not isinstance(item, dict):
+                    raise SchemaError(f"volume '{key}' must either have no value or a dictionary as value")
+                if 'external' in item and not isinstance(item['external'], bool):
+                    raise SchemaError(f"volumes modifier 'external' of volume '{key}' must be boolean")
+        else:
+            raise SchemaError("'volumes' should be a string or a dictionary")
+
+        return value
+
     def check_usage_scenario(self, usage_scenario):
         # Anything with Optional() is not needed, but if it exists must conform to the definition specified
         usage_scenario_schema = Schema({
@@ -274,6 +295,9 @@ class SchemaChecker():
         # it will not know how to handle the value passed when it could be either a dict or list
         if 'networks' in usage_scenario:
             self.validate_networks_no_invalid_chars(usage_scenario['networks'])
+
+        if 'volumes' in usage_scenario:
+            self.validate_volumes(usage_scenario['volumes'])
 
         known_container_names = []
         for service_name, service in usage_scenario.get('services', {}).items():
