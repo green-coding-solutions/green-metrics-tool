@@ -161,7 +161,8 @@ int main(int argc, char **argv)
     unsigned int ncpus;
     unsigned int i;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     for (c = 1; c < argc; c++) {
         if (strcmp(argv[c], "-h") == 0) {
@@ -239,6 +240,8 @@ int main(int argc, char **argv)
                 printf("%llu %ld core_%u_interrupt\n", (unsigned long long)ts_us, intr_value, i);
             }
         }
+
+        fflush(stdout); // write the complete sample in one write() call
 
         SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION *tmp = prev;
         prev = curr;

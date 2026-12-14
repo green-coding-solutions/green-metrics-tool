@@ -16,7 +16,6 @@ class CpuUtilizationWin32SystemProvider(BaseMetricProvider):
             metric_provider_executable='metric-provider-binary.exe',
             skip_check=skip_check,
             folder=folder,
-            disable_buffer=False,
         )
 
     def check_system(self, check_command="default", check_error_message=None,
@@ -35,7 +34,7 @@ class CpuUtilizationWin32SystemProvider(BaseMetricProvider):
         cmd = [call_string, '-i', str(self._sampling_rate)]
         print(' '.join(cmd))
         self._stdout_file = open(self._filename, 'w', encoding='utf-8')  # pylint: disable=consider-using-with
-        self._ps = subprocess.Popen(
+        self._ps = subprocess.Popen(  # pylint: disable=consider-using-with
             cmd,
             stdout=self._stdout_file,
             stderr=subprocess.PIPE,

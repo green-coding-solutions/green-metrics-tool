@@ -51,6 +51,11 @@
 #define MAX_CHANNELS   16
 #define MAX_NAME_LEN   128
 
+/* Channel names leave room for the "dev{N}_" prefix (N < MAX_DEVICES, so one digit).
+ * Prefixing can then never truncate two unique names to the same string. */
+#define DEVICE_PREFIX_LEN    5
+#define MAX_CHANNEL_NAME_LEN (MAX_NAME_LEN - DEVICE_PREFIX_LEN)
+
 /* 1 pWh = 0.0036 µJ  (= 3.6e-12 Wh × 3.6e6 µJ/Wh × 1e12 pWh/Wh ... = 3.6e-3) */
 #define PWH_TO_UJ      0.0036
 
@@ -158,6 +163,34 @@ static int normalize_name(const WCHAR *wname, char *out, size_t out_size)
     return (i > 0) ? 1 : 0;
 }
 
+/*
+ * Makes the name of channels[count] unique among channels[0..count-1].
+ * Names can collide after normalization (e.g. "CPU-0" and "CPU 0" both become
+ * "cpu_0"). On a collision the original channel index is appended. If that name
+ * is taken too (e.g. by a channel named "cpu_0_2") the number is increased until
+ * the name is free.
+ */
+static void make_name_unique(emi_channel_t *channels, USHORT count, USHORT channel_index)
+{
+    char *name = channels[count].name;
+    char base[MAX_NAME_LEN];
+    snprintf(base, sizeof(base), "%s", name);
+
+    unsigned int suffix_number = channel_index;
+    USHORT k = 0;
+    while (k < count) {
+        if (strcmp(name, channels[k].name) != 0) {
+            k++;
+            continue;
+        }
+        char suffix[16];
+        int suffix_len = snprintf(suffix, sizeof(suffix), "_%u", suffix_number++);
+        snprintf(name, MAX_CHANNEL_NAME_LEN, "%.*s%s",
+                 MAX_CHANNEL_NAME_LEN - 1 - suffix_len, base, suffix);
+        k = 0; /* check the new name against all channels again */
+    }
+}
+
 /* ── EMI device enumeration ─────────────────────────────────────────────── */
 
 /*
@@ -262,7 +295,7 @@ static int open_emi_devices(emi_device_t *devs, int max_devs)
         if (dev->version == EMI_VERSION_V1) {
             const EMI_METADATA_V1 *m = (const EMI_METADATA_V1 *)meta;
             if (normalize_name(m->MeteredHardwareName,
-                               dev->channels[0].name, MAX_NAME_LEN)) {
+                               dev->channels[0].name, MAX_CHANNEL_NAME_LEN)) {
                 dev->channels[0].buf_index = 0;
                 dev->channel_count         = 1;
             }
@@ -283,19 +316,8 @@ static int open_emi_devices(emi_device_t *devs, int max_devs)
 
                 if (valid < MAX_CHANNELS &&
                     normalize_name(ch->ChannelName,
-                                   dev->channels[valid].name, MAX_NAME_LEN)) {
-                    /* Disambiguate names that collide after normalization
-                     * (e.g. "CPU-0" and "CPU 0" both become "cpu_0").
-                     * Append the channel index as a stable suffix. */
-                    for (USHORT k = 0; k < valid; k++) {
-                        if (strcmp(dev->channels[valid].name, dev->channels[k].name) == 0) {
-                            char suffix[16];
-                            snprintf(suffix, sizeof(suffix), "_%u", c);
-                            strncat(dev->channels[valid].name, suffix,
-                                    MAX_NAME_LEN - strlen(dev->channels[valid].name) - 1);
-                            break;
-                        }
-                    }
+                                   dev->channels[valid].name, MAX_CHANNEL_NAME_LEN)) {
+                    make_name_unique(dev->channels, valid, c);
                     dev->channels[valid].buf_index = c;
                     valid++;
                 }
@@ -352,20 +374,17 @@ static int open_emi_devices(emi_device_t *devs, int max_devs)
  * When multiple EMI devices are present, prefix every channel name with
  * dev{N}_ to guarantee uniqueness in GMT's metric database.
  * Single-device setups are unaffected (names stay clean).
+ * Nothing may be printed to stderr here, as GMT aborts the run on any stderr output.
  */
 static void apply_device_prefix_if_needed(emi_device_t *devs, int count)
 {
     if (count <= 1) return;
-
-    fprintf(stderr, "Info: %d EMI devices found — channel names prefixed with dev{N}_\n",
-            count);
 
     for (int i = 0; i < count; i++) {
         for (USHORT c = 0; c < devs[i].channel_count; c++) {
             char prefixed[MAX_NAME_LEN];
             snprintf(prefixed, sizeof(prefixed), "dev%d_%s", i, devs[i].channels[c].name);
             strncpy_s(devs[i].channels[c].name, MAX_NAME_LEN, prefixed, _TRUNCATE);
-            fprintf(stderr, "  dev%d channel %u → %s\n", i, c, devs[i].channels[c].name);
         }
     }
 }
@@ -461,7 +480,8 @@ int main(int argc, char *argv[])
 
     apply_device_prefix_if_needed(devs, device_count);
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
     clock_state_t cs = clock_init();
 
     /*
@@ -473,6 +493,7 @@ int main(int argc, char *argv[])
 
     while (1) {
         sample_devices(devs, device_count, &cs);
+        fflush(stdout); // write the complete sample in one write() call
         Sleep(interval_ms);
     }
 

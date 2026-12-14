@@ -106,7 +106,8 @@ int main(int argc, char **argv)
     int c;
     int check_system_flag = 0;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     for (c = 1; c < argc; c++) {
         if (strcmp(argv[c], "-h") == 0) {
@@ -156,6 +157,7 @@ int main(int argc, char **argv)
         long value = (total_delta > 0) ? (long)((busy_delta * 10000ULL) / total_delta) : 0;
 
         printf("%llu %ld\n", (unsigned long long)ts_us, value);
+        fflush(stdout); // write the complete sample in one write() call
 
         prev = curr;
 

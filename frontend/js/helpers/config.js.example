@@ -592,6 +592,21 @@ METRIC_MAPPINGS = {
         "source": "RAPL (Scaphandre)",
         "explanation": "Derived RAPL based CPU power per domain, read on Windows via the ScaphandreDrv driver"
     },
+    "cpu_energy_rapl_emi_component": {
+        "clean_name": "CPU Energy",
+        "source": "RAPL (EMI)",
+        "explanation": "RAPL based CPU energy per domain, read on Windows via the Energy Meter Interface (EMI)"
+    },
+    "cpu_power_rapl_emi_component": {
+        "clean_name": "CPU Power",
+        "source": "RAPL (EMI)",
+        "explanation": "Derived RAPL based CPU power per domain, read on Windows via the Energy Meter Interface (EMI)"
+    },
+    "cpu_carbon_rapl_emi_component": {
+        "clean_name": "CPU CO₂ (operational)",
+        "source": "Formula (RAPL EMI)",
+        "explanation": "Derived RAPL based CPU operational CO₂ via formula per domain, read on Windows via the Energy Meter Interface (EMI)"
+    },
     "cpu_utilization_procfs_system": {
         "clean_name": "CPU %",
         "source": "procfs",
