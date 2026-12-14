@@ -117,6 +117,18 @@ def test_db_rows_are_written_and_presented():
 
         metric_providers.extend(pm_additional_list)
 
+    # Providers that split their output into multiple metrics (_sub_metrics_name). The runner prints only one
+    # "Imported" line per provider with the total count over all of its sub metrics
+    sub_metrics = {
+        'cpu_utilization_procfs_system': ['cpu_utilization_procfs_system', 'cpu_stats_procfs_system'],
+    }
+    sub_metric_to_provider = {}
+    for provider, provider_sub_metrics in sub_metrics.items():
+        if provider in metric_providers:
+            metric_providers.remove(provider)
+            metric_providers.extend(provider_sub_metrics)
+            sub_metric_to_provider.update({sub_metric: provider for sub_metric in provider_sub_metrics})
+
     # calculate_co2_intensity derives a carbon metric for each energy+carbon_intensity combo.
     # Add those expected derived names so the assertion below can validate them.
     assert any('carbon_intensity_' in p for p in metric_providers), \
@@ -128,9 +140,10 @@ def test_db_rows_are_written_and_presented():
     metric_providers.extend(derived_carbon_metrics)
 
     do_check = True
+    db_counts = {d[0]: d[1] for d in data}
 
     for d in data:
-        d_class_name = utils.get_pascal_case(d[0]) + 'Provider'
+        d_class_name = utils.get_pascal_case(sub_metric_to_provider.get(d[0], d[0])) + 'Provider'
         d_provider = d[0]
         d_count = d[1]
         ## Assert the provider in DB matches one of the metric providers in config
@@ -149,7 +162,11 @@ def test_db_rows_are_written_and_presented():
                 ## Assert the information printed to std.out matches what's in the db
                 match = re.search(rf"Imported \S* (\d+) \S* metrics from\s*{d_class_name}", run_stdout)
                 assert match is not None
-                assert int(match.group(1)) == d_count
+                if d_provider in sub_metric_to_provider:
+                    provider_sub_metrics = sub_metrics[sub_metric_to_provider[d_provider]]
+                    assert int(match.group(1)) == sum(db_counts.get(sub_metric, 0) for sub_metric in provider_sub_metrics)
+                else:
+                    assert int(match.group(1)) == d_count
 
             ## Assert that all the providers in the config are represented
             metric_providers.remove(d_provider)

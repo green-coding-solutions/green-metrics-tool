@@ -119,3 +119,24 @@ def test_remove_docker_images_except_removes_digest_pulled_images(monkeypatch):
 
     assert calls[0][:3] == ['docker', 'images', '--digests']
     assert calls[1] == ['docker', 'rmi', '-f', 'mariadb@sha256:dd9b', 'postgres:18']
+
+
+def _mock_cpuinfo(monkeypatch, tmp_path, content):
+    cpuinfo = tmp_path / 'cpuinfo'
+    cpuinfo.write_text(content, encoding='utf-8')
+    real_open = open
+    monkeypatch.setattr(host_platform, 'open', lambda path, *args, **kwargs: real_open(cpuinfo if path == "/proc/cpuinfo" else path, *args, **kwargs), raising=False) # pylint: disable=consider-using-with
+
+def test_get_cpu_vendor_id_intel(monkeypatch, tmp_path):
+    _mock_cpuinfo(monkeypatch, tmp_path, 'processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n')
+    assert host_platform.get_cpu_vendor_id() == 'GenuineIntel'
+    assert host_platform.is_amd_cpu() is False
+
+def test_get_cpu_vendor_id_amd(monkeypatch, tmp_path):
+    _mock_cpuinfo(monkeypatch, tmp_path, 'processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\n')
+    assert host_platform.get_cpu_vendor_id() == 'AuthenticAMD'
+    assert host_platform.is_amd_cpu() is True
+
+def test_get_cpu_vendor_id_missing(monkeypatch, tmp_path):
+    _mock_cpuinfo(monkeypatch, tmp_path, 'processor\t: 0\nCPU implementer\t: 0x41\n') # e.g. ARM
+    assert host_platform.get_cpu_vendor_id() is None

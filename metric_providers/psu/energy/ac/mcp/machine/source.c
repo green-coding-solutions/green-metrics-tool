@@ -55,8 +55,6 @@ static unsigned int msleep_time=1000;
 
 enum mcp_states { init, wait_ack, get_len, get_data, validate_checksum };
 
-enum mcp_states mcp_state = wait_ack;
-
 #define MCP_POWER_RANGE_SHIFT (19u - MCP_DEFAULT_POWER_RANGE)
 
 static uint32_t parse_le32(const unsigned char *buf)
@@ -109,9 +107,10 @@ int init_serial(const char *port, int baud)
     tty.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
     tty.c_oflag &= ~OPOST;
 
-    /* fetch bytes as they become available */
-    tty.c_cc[VMIN] = 1;
-    tty.c_cc[VTIME] = 1;
+    /* fetch bytes as they become available, but wait at most 1 s for each byte. With VMIN > 0 read() would block
+       forever if the device stops answering. With VMIN = 0 it returns 0 after VTIME tenths of a second instead */
+    tty.c_cc[VMIN] = 0;
+    tty.c_cc[VTIME] = 10;
 
     if (tcsetattr(fd, TCSANOW, &tty) != 0) {
         return -1;
@@ -130,6 +129,9 @@ int mcp_cmd(unsigned char *cmd, unsigned int cmd_length, unsigned char *reply, i
     uint8_t checksum = 0;
     uint8_t datap = 0;
     uint8_t expected_len = 0;
+    // Local, so every command starts parsing fresh. A global state would keep e.g. get_data after a timeout and
+    // then misinterpret the reply of the next command
+    enum mcp_states mcp_state = wait_ack;
 
     // the cmd has a length. Now we create a command_packet with an initializer (0xa5 + length + cmd + checksum), which
     // makes it in the end cmd_length + 3
@@ -163,7 +165,12 @@ int mcp_cmd(unsigned char *cmd, unsigned int cmd_length, unsigned char *reply, i
     }
     while (1) {
         rdlen = read(fd, buf, 1);
-        if (rdlen == 0) {
+        if (rdlen == 0) { // VTIME elapsed without a byte
+            fprintf(stderr, "Error: No reply from MCP device within 1 s\n");
+            return -1;
+        } else if (rdlen < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "Error: Reading from MCP device failed: %s\n", strerror(errno));
             return -1;
         }
         switch (mcp_state) {
@@ -500,7 +507,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     fd = f511_init("/dev/ttyACM0", energy_mode);
 
@@ -537,7 +545,8 @@ int main(int argc, char **argv) {
             }
             if(result != 0) {
                 fprintf(stderr, "Error. Result was not 0 but %d\n", result);
-                break;
+                close(fd);
+                return 1;
             }
             get_time(&now);
 
@@ -546,6 +555,7 @@ int main(int argc, char **argv) {
             } else {
                 printf("%ld%06ld %" PRIu64 "\n", now.tv_sec, now.tv_usec, (uint64_t)(((uint64_t)power_data[0] * 10000u + (1ull << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
             }
+            fflush(stdout); // write the complete sample in one write() call
             usleep(msleep_time*1000);
         }
     }

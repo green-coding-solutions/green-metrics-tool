@@ -1,0 +1,25 @@
+---
+name: Test external named volume
+author: Arne Tarara
+description: Named volume declared as external is never created or removed by GMT
+
+services:
+  test-container:
+    build:
+      context: ../stress-application
+    image: gcb_stress
+    entrypoint: sleep infinity
+    container_name: test-container
+    volumes:
+      - gmt-test-volume-delete-me:/tmp/test-volume
+
+volumes:
+  gmt-test-volume-delete-me:
+    external: true
+
+flow:
+  - name: Stress
+    container: test-container
+    commands:
+      - type: console
+        command: echo 1

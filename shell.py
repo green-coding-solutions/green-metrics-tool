@@ -113,6 +113,9 @@ class ShellScenarioRunner(ScenarioRunner):
     def _setup_networks(self):
         print('Skipping network setup in shell mode')
 
+    def _reap_gmt_containers(self):
+        pass
+
 
 def parse_args():
     parser = argparse.ArgumentParser(

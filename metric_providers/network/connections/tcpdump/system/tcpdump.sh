@@ -23,4 +23,4 @@ if $check_system; then
     exit 0
 fi
 
-tcpdump -tt --micro -n -v
+tcpdump -l -tt --micro -n -v # -l: line buffered, as stdout is a file and we get killed via SIGTERM

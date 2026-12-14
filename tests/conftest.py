@@ -120,6 +120,16 @@ def _initial_db_reset():
 def setup_and_cleanup_test(request, monkeypatch):
     Tests.use_gunicorn_schema(request, monkeypatch)
     GlobalConfig().override_config(config_location=f"{os.path.dirname(os.path.realpath(__file__))}/test-config.yml")
+
+    # The API caches responses in Redis (e.g. /v1/compare keyed by user + run ids) and reset_db() does not
+    # touch Redis. A test that mutates runs (e.g. sets a different branch) and then calls the API leaves a
+    # cache entry that a later test with the same ids gets served instead of the freshly reseeded data.
+    # Only the gunicorn group talks to the API, and it runs on a single worker, so flushing here cannot
+    # interfere with a concurrently running API test.
+    marker = request.node.get_closest_marker('xdist_group')
+    if marker and marker.kwargs.get('name') == Tests.GUNICORN_SEQUENTIAL_GROUP:
+        Tests.flush_redis()
+
     yield
     Tests.reset_db()
 
