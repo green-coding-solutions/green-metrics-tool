@@ -1,5 +1,5 @@
 gunicorn==27.0.1
-psycopg_pool==3.3.3
+psycopg_pool==3.3.4
 psycopg[binary]==3.3.10
 uvicorn[standard]==0.56.0
 fastapi[standard]==0.163.1
