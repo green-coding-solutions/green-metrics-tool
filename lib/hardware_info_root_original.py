@@ -117,8 +117,4 @@ if __name__ == '__main__':
     if platform.system() in ('Darwin', 'Windows'):
         print('{}')
     else:
-        # not using argparse, which needs os.environ
-        if len(sys.argv) > 1 and sys.argv[1] == '--read-rapl-energy-filtering':
-            print(read_rapl_energy_filtering(), end='')
-        else:
-            print(json.dumps(get_values(get_root_list())))
+        print(json.dumps(get_values(get_root_list())))

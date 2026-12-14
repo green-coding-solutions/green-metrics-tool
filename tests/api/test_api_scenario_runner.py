@@ -11,6 +11,7 @@ from api.api_helpers import MAX_LOG_CHARS
 from lib.db import DB
 from lib import utils
 from lib.job.run import RunJob
+from lib.watchlist import Watchlist
 from lib import metric_importer
 from lib.global_config import GlobalConfig
 from lib.phase_stats import build_and_store_phase_stats
@@ -166,6 +167,17 @@ def test_get_jobs_redacts_url_credentials():
     raw_url = DB().fetch_one('SELECT url FROM jobs WHERE id = %s', params=(job_id,))[0]
     assert raw_url == credentialed_url
 
+def test_get_watchlist_never_returns_email():
+    run_name = 'test_' + utils.randomword(12)
+    email = f"{run_name}@example.com"
+
+    watchlist_id = Watchlist.insert(name=run_name, email=email, image_url='', repo_url='https://github.com/green-coding-solutions/green-metrics-tool', branch='main', filename='usage_scenario.yml', usage_scenario_variables={}, category_ids=None, machine_id=1, user_id=1, schedule_mode='daily', last_marker=None)
+
+    response = requests.get(f"{API_URL}/v1/watchlist", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert watchlist_id in [row[0] for row in response.json()['data']]
+    assert email not in response.text
+
 def test_compare_valid():
     Tests.import_demo_data()
     Tests.flush_redis()
@@ -204,6 +216,7 @@ def test_compare_force_mode_same_style():
 
     # only the hash hash changed, but it will still force the same mode
     data['comparison_details'][0][0]['commit_hash'] = 'test' # we need to overload the test data to make it flexible
+    del data['common_info']['Commit'] # the commits differ now, so they must not be shown as common
 
     assert data['comparison_case'] == 'Usage Scenario'
     assert res_json['data'] == data
@@ -223,6 +236,7 @@ def test_compare_force_mode_different_style():
 
     # only the hash hash changed, but it will still force the same mode
     data['comparison_details'][0][0]['commit_hash'] = 'test'
+    del data['common_info']['Commit'] # the commits differ now, so they must not be shown as common
 
     assert data['comparison_case'] == 'Machine'
     assert res_json['data'] == data
@@ -289,6 +303,65 @@ def test_compare_force_unknown_mode():
     res_json = response.json()
     assert response.status_code == 422
     assert res_json['err'] == 'Forcing a comparison mode for unknown mode'
+
+# two IDs used to hit the 'IDs' fallback and crash with a 500 in get_comparison_details(); three+ IDs used to return a misleading 409
+@pytest.mark.parametrize('ids', [
+    'b3a6c1d0-0000-4000-8000-000000000001,b3a6c1d0-0000-4000-8000-000000000002',
+    'b3a6c1d0-0000-4000-8000-000000000001,b3a6c1d0-0000-4000-8000-000000000002,b3a6c1d0-0000-4000-8000-000000000003',
+])
+@pytest.mark.parametrize('force_mode', [None, 'machine_ids'])
+def test_compare_non_existing_runs(ids, force_mode):
+    Tests.import_demo_data()
+
+    url = f"{API_URL}/v1/compare?ids={ids}" + (f"&force_mode={force_mode}" if force_mode else '')
+    response = requests.get(url, timeout=15)
+    assert response.status_code == 404, Tests.assertion_info('not found', response.text)
+    assert response.json()['err'] == 'None of the requested runs exist or you do not have access to them'
+
+@pytest.mark.parametrize('ids', [f"{RUN_3},{RUN_1}", f"{RUN_3},{RUN_1},{RUN_2}"])
+def test_compare_runs_not_visible_for_user(ids):
+    Tests.import_demo_data()
+    Tests.insert_user(2, 'OTHER_USER')
+
+    response = requests.get(f"{API_URL}/v1/compare?ids={ids}", headers={'X-Authentication': 'OTHER_USER'}, timeout=15)
+    assert response.status_code == 404, Tests.assertion_info('not found', response.text)
+    assert response.json()['err'] == 'None of the requested runs exist or you do not have access to them'
+
+RUN_NO_PHASE_STATS = 'af76f822-c042-4bf1-a5aa-5566761ef351' # stress/usage_scenario.yml, same config as RUN_3 and RUN_2
+RUN_DIFFERENT_SCENARIO = '6f07bd8a-ac53-47aa-a9df-17417a72238b' # different/usage_scenario.yml, same config as RUN_1
+OTHER_REPO = "uri = 'https://example.com/other-repo', commit_hash = 'other'"
+
+# Repository and Branch mode allow e.g. two usage scenarios in total, but each group must only have one.
+# Otherwise the runs of one group would be averaged over different configurations, so these must fall back to the table view
+@pytest.mark.parametrize('updates, ids', [
+    ([f"UPDATE runs SET {OTHER_REPO} WHERE id = '{RUN_2}'"], [RUN_3, RUN_4, RUN_2]), # repo A has two variable sets
+    ([f"UPDATE runs SET {OTHER_REPO} WHERE id = '{RUN_2}'"], [RUN_3, RUN_DIFFERENT_SCENARIO, RUN_2]), # repo A has two usage scenarios
+    ([f"UPDATE runs SET branch = 'dev' WHERE id = '{RUN_2}'", f"UPDATE runs SET {OTHER_REPO} WHERE id = '{RUN_1}'"], [RUN_3, RUN_2, RUN_1]), # repo A has two branches
+    ([f"UPDATE runs SET uri = 'https://example.com/fork' WHERE id = '{RUN_2}'", f"UPDATE runs SET commit_hash = 'c2' WHERE id = '{RUN_3}'"], [RUN_NO_PHASE_STATS, RUN_3, RUN_2]), # repo A has two commits, its fork shares one
+    ([f"UPDATE runs SET branch = 'feature' WHERE id = '{RUN_NO_PHASE_STATS}'", f"UPDATE runs SET commit_hash = 'c2' WHERE id = '{RUN_2}'"], [RUN_3, RUN_2, RUN_NO_PHASE_STATS]), # main has two commits, feature shares one
+])
+def test_compare_mixed_configurations_within_group_fall_back_to_table_mode(updates, ids):
+    Tests.import_demo_data()
+    Tests.flush_redis()
+    for update in updates:
+        DB().query(update)
+
+    response = requests.get(f"{API_URL}/v1/compare?ids={','.join(ids)}", timeout=15)
+    assert response.status_code == 409, Tests.assertion_info('fallback to table mode', response.text)
+
+@pytest.mark.parametrize('update, ids, comparison_case, comparison_identifiers', [
+    (f"UPDATE runs SET {OTHER_REPO} WHERE id = '{RUN_1}'", [RUN_3, RUN_2, RUN_1], 'Repository', ['https://example.com/other-repo', '/home/arne/Sites/green-coding/example-applications/']),
+    (f"UPDATE runs SET branch = 'feature', commit_hash = 'c2' WHERE id = '{RUN_NO_PHASE_STATS}'", [RUN_3, RUN_2, RUN_NO_PHASE_STATS], 'Branch', ['feature', 'main']),
+])
+def test_compare_one_configuration_per_group(update, ids, comparison_case, comparison_identifiers):
+    Tests.import_demo_data()
+    Tests.flush_redis()
+    DB().query(update)
+
+    response = requests.get(f"{API_URL}/v1/compare?ids={','.join(ids)}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert response.json()['data']['comparison_case'] == comparison_case
+    assert response.json()['data']['comparison_identifiers'] == comparison_identifiers
 
 def test_get_insights():
     Tests.import_demo_data()
@@ -378,6 +451,42 @@ def test_phase_stats_single_returns_component_carbon():
     cpu_energy = Tests.filter_df_runtime_subphase(df, hidden=False)['value'].sum()
     operational_carbon_expected = int(cpu_energy * MICROJOULES_TO_KWH * carbon_intensity_value * 1_000_000)
     assert detail['mean'] == pytest.approx(operational_carbon_expected, abs=10)
+
+@pytest.mark.parametrize('spelling', [
+    pytest.param(str.upper, id='uppercase'),
+    pytest.param(lambda run_id: run_id.replace('-', ''), id='no-hyphens'),
+    pytest.param(lambda run_id: f"{{{run_id}}}", id='braces'),
+    pytest.param(lambda run_id: f"urn:uuid:{run_id}", id='urn'), # accepted by uuid.UUID(), but not by Postgres
+])
+def test_phase_stats_single_non_canonical_run_id(spelling):
+    # all spellings accepted by is_valid_uuid() must return the data keyed and identified by the canonical run id
+    # Before, the raw spelling was used as comparison identifier and matched no key in the data, so stats.html showed nothing
+    run_id = str(Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES))
+    Tests.import_cpu_energy(run_id)
+    build_and_store_phase_stats(run_id, sci={})
+
+    response = requests.get(f"{API_URL}/v1/phase_stats/single/{spelling(run_id)}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+
+    phase_stats_object = response.json()['data']
+    assert phase_stats_object['comparison_identifiers'] == [run_id]
+    assert run_id in phase_stats_object['data']['[RUNTIME]']['data']['cpu_energy_rapl_msr_component']['data']['Package_0']['data']
+
+def test_phase_stats_single_called_directly_with_uuid_object():
+    # optimization_providers/base.py calls the route function directly with runner._run_id, which is a uuid.UUID
+    # object and not a string. uuid.UUID() only accepts strings
+    import asyncio # pylint: disable=import-outside-toplevel
+    from api.scenario_runner import get_phase_stats_single # pylint: disable=import-outside-toplevel
+    from lib.user import User # pylint: disable=import-outside-toplevel
+
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_cpu_energy(run_id)
+    build_and_store_phase_stats(run_id, sci={})
+
+    response = asyncio.run(get_phase_stats_single(run_id, User(1)))
+
+    phase_stats_object = response['data'] # route functions return the plain dict, FastAPI serializes it
+    assert phase_stats_object['comparison_identifiers'] == [str(run_id)]
 
 def _insert_run_with_logs(logs):
     return DB().fetch_one(
@@ -492,3 +601,62 @@ def test_get_system_logs_clips_message():
     assert rows[1][5] is True
     assert rows[2][2] == 'b' * MAX_LOG_CHARS
     assert rows[2][5] is False
+
+def test_compare_common_info_only_contains_identical_values():
+    Tests.import_demo_data()
+    Tests.flush_redis()
+
+    # Repository mode allows a different branch per repo. Branch must then not be shown as common
+    DB().query(f"UPDATE runs SET uri = 'https://example.com/other-repo', commit_hash = 'other', branch = 'master' WHERE id = '{RUN_1}'")
+
+    response = requests.get(f"{API_URL}/v1/compare?ids={RUN_3},{RUN_2},{RUN_1}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    res_json = response.json()
+
+    assert res_json['data']['comparison_case'] == 'Repository'
+    assert res_json['data']['common_info'] == {'Machine': 'Development machine for testing'}
+
+def test_compare_common_info_force_mode():
+    Tests.import_demo_data()
+
+    # force_mode skips all checks. RUN_3 and RUN_1 differ in filename, which must not be shown as common
+    response = requests.get(f"{API_URL}/v1/compare?ids={RUN_3},{RUN_1}&force_mode=machine_ids", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    res_json = response.json()
+
+    assert res_json['data']['comparison_case'] == 'Machine'
+    assert res_json['data']['common_info'] == {
+        'Repository': '/home/arne/Sites/green-coding/example-applications/',
+        'Usage Scenario': 'Stress Container One Core 5 Seconds',
+        'Branch': 'main',
+        'Commit': '58c7a5002c684f41f8d7a355f3ede641d8e45ddc',
+    }
+
+# Duplicate and non existing IDs are not part of the comparison and must not count towards the amount of runs
+@pytest.mark.parametrize('ids', [
+    f"{RUN_3},{RUN_3},{RUN_2}",
+    f"{RUN_3},{RUN_2},00000000-0000-0000-0000-000000000000",
+])
+def test_compare_two_runs_with_duplicate_or_non_existing_ids(ids):
+    Tests.import_demo_data()
+    Tests.flush_redis()
+
+    response = requests.get(f"{API_URL}/v1/compare?ids={ids}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    res_json = response.json()
+
+    assert res_json['data']['comparison_case'] == 'Repeated Run (Two only) on same Commit Hash'
+    assert sorted(res_json['data']['comparison_identifiers']) == sorted([RUN_3, RUN_2])
+
+def test_compare_ids_mode_with_duplicate_ids():
+    Tests.import_demo_data()
+    Tests.flush_redis()
+
+    DB().query(f"UPDATE runs SET commit_hash = 'test' WHERE id = '{RUN_1}' ")
+
+    response = requests.get(f"{API_URL}/v1/compare?ids={RUN_3},{RUN_1},{RUN_1}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    res_json = response.json()
+
+    assert res_json['data']['comparison_case'] == 'IDs'
+    assert res_json['data']['comparison_identifiers'] == [RUN_1, RUN_3]

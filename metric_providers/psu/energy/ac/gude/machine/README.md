@@ -2,12 +2,12 @@ Slimmed down version of check_gude.py from https://github.com/gudesystems/check_
 for the Blauer Engel für Software Measurements
 ===============
 
-This script expects the GUDE Powermeter to be fixed on the IP 192.168.178.32
+The IP of the GUDE Powermeter defaults to 192.168.178.32 and can be changed with the `ip` key in the `config.yml` (`--ip` when calling the script directly)
 
 - Create **venv**: `python3 -m venv .venv`
 - Activate: `source .venv/bin/activate`
 - Install requests: `pip3 install requests`
-- Run: `python3 check_gude.py`
+- Run: `python3 check_gude_modified.py -i 100 --ip 192.168.178.32`
 
 
 This metric providers is no longer officially mainted by us anymore, but remains here for backwards compatability.

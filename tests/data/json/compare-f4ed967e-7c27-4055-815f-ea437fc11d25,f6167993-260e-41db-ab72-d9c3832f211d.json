@@ -5,10 +5,10 @@
             {
                 "run_id": "f6167993-260e-41db-ab72-d9c3832f211d",
                 "name": "Stress Test #2",
-                "created_at": "2024-09-13T16:43:51.948989+00:00",
+                "created_at": "2024-09-13T16:43:51.948989Z",
                 "repo": "/home/arne/Sites/green-coding/example-applications/",
                 "commit_hash": "58c7a5002c684f41f8d7a355f3ede641d8e45ddc",
-                "commit_timestamp": "2024-07-10T13:48:46+00:00",
+                "commit_timestamp": "2024-07-10T13:48:46Z",
                 "gmt_hash": "64134395e83e6e57cf6247a2b0ec11b562d1fa95",
                 "usage_scenario_variables": {},
                 "index": 0
@@ -18,10 +18,10 @@
             {
                 "run_id": "f4ed967e-7c27-4055-815f-ea437fc11d25",
                 "name": "Stress Test #3",
-                "created_at": "2024-09-13T16:44:37.917402+00:00",
+                "created_at": "2024-09-13T16:44:37.917402Z",
                 "repo": "/home/arne/Sites/green-coding/example-applications/",
                 "commit_hash": "58c7a5002c684f41f8d7a355f3ede641d8e45ddc",
-                "commit_timestamp": "2024-07-10T13:48:46+00:00",
+                "commit_timestamp": "2024-07-10T13:48:46Z",
                 "gmt_hash": "64134395e83e6e57cf6247a2b0ec11b562d1fa95",
                 "usage_scenario_variables": {},
                 "index": 0

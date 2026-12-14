@@ -131,6 +131,7 @@ const displaySimpleMetricBox = (phase, metric_name, metric_data, detail_name, de
     const [transformed_value, transformed_unit] = convertValue(detail_data.mean, metric_data.unit);
 
     let tr = document.querySelector(`div.tab[data-tab='${phase}'] table.compare-metrics-table tbody`).insertRow();
+    if (detail_name === 'GMT Overhead') tr.classList.add('gmt-overhead-row');
     if(comparison_case != null) {
         tr.innerHTML = `
             <td data-position="bottom left" data-inverted="" data-tooltip="${getPretty(metric_name, 'explanation')}"><i class="question circle icon"></i>${getPretty(metric_name, 'clean_name')}</td>
@@ -196,12 +197,16 @@ const displayDiffMetricBox = (phase, metric_name, metric_data, detail_name, deta
         relative_difference = 0;
     } else if (detail_data_array[0] == null || detail_data_array[1] == null) {
         relative_difference = 'not comparable';
+    } else if (detail_data_array[0] == 0) {
+        relative_difference = 'not comparable (baseline is 0)'; // relative change from 0 is undefined
     } else {
-       relative_difference = detail_data_array[0] == 0 ? 0: (((detail_data_array[1] - detail_data_array[0])/detail_data_array[0])*100).toFixed(2);
+       relative_difference = (((detail_data_array[1] - detail_data_array[0])/detail_data_array[0])*100).toFixed(2);
     }
 
     let icon_color = 'positive';
-    if (relative_difference > 0) {
+    if (typeof relative_difference === 'string' && relative_difference.startsWith('not comparable')) {
+        icon_color = '';
+    } else if (relative_difference > 0) {
         icon_color = 'error';
         relative_difference = `+ ${relative_difference} %`;
     } else {
@@ -215,6 +220,7 @@ const displayDiffMetricBox = (phase, metric_name, metric_data, detail_name, deta
     const [transformed_value_2, _] = convertValue(detail_data_array[1], metric_data.unit);
 
     let tr = document.querySelector(`div.tab[data-tab='${phase}'] table.compare-metrics-table tbody`).insertRow();
+    if (detail_name === 'GMT Overhead') tr.classList.add('gmt-overhead-row');
     tr.innerHTML = `
         <td data-position="bottom left" data-inverted="" data-tooltip="${getPretty(metric_name, 'explanation')}"><i class="question circle icon"></i>${getPretty(metric_name, 'clean_name')}</td>
         <td>${getPretty(metric_name, 'source')}</td>
@@ -240,7 +246,6 @@ const calculateCO2 = (phase, total_CO2_in_ug) => {
 
     // network via formula: https://www.green-coding.io/co2-formulas/
     let total_CO2_in_kg = total_CO2_in_ug / 1_000_000_000;
-    const [component_co2_value, component_co2_unit] = rescaleCO2Value(total_CO2_in_kg)
 
     const daily_co2_budget_in_kg_per_day = 1.739; // (12.7 * 1000 * 0.05) / 365 from https://www.pawprint.eco/eco-blog/average-carbon-footprint-uk and https://www.pawprint.eco/eco-blog/average-carbon-footprint-globally
     const co2_budget_utilization = total_CO2_in_kg*100 / daily_co2_budget_in_kg_per_day;
@@ -377,8 +382,10 @@ const updateKeyMetric = (
             return;
         }
 
-        const cleanedValue = valueNode.innerText.replace(/[^0-9.]/g, '');
-        let total = (parseFloat(cleanedValue) + parseFloat(value))
+        // running total is kept as number in a data attribute. Parsing it back from the display text would drop
+        // the minus sign and glue in the digits of a "± x.xx%" std-dev text
+        let total = (parseFloat(valueNode.dataset.total) + parseFloat(value))
+        valueNode.dataset.total = total;
 
         if (Number.isNaN(total)) { // can happen when "not comparable" as we are in compare mode and a certain network provider does not exist
             total = "Not comparable";
@@ -401,6 +408,7 @@ const updateKeyMetric = (
         // fields like unit etc.
 
         valueNode.innerText = `${value} ${std_dev_text}`;
+        valueNode.dataset.total = parseFloat(value);
 
         if (display_mode != 'std_dev') {
             valueNode.setAttribute('title', `${raw_value} [${raw_unit}]`);

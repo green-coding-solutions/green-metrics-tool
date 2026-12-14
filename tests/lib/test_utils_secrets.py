@@ -66,9 +66,9 @@ def test_command_lists_are_filtered_before_formatting():
     # containing both quote types would not match anymore if the formatted string was filtered afterwards
     secret_value = '''pass'wo"rd'''
     try:
-        utils.register_sensitive_values([secret_value, utils.quote_for_single_quotes(secret_value)])
+        utils.register_sensitive_values([secret_value])
 
-        command = ['docker', 'exec', 'test-container', 'sh', '-c', f"echo '{utils.quote_for_single_quotes(secret_value)}'", f"--env=MY_SECRET={secret_value}"]
+        command = ['docker', 'run', '-e', f"MY_SECRET={secret_value}", 'test-image', 'sh', '-c', f"echo {secret_value}"]
 
         assert utils.REDACTED not in utils.filter_sensitive_data(str(command)) # documents why filtering the formatted list is not enough
 

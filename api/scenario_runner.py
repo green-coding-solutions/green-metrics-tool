@@ -1,17 +1,20 @@
 import os
 import re
-import orjson
-from typing import Annotated
+import uuid
+from typing import Annotated, Any
 from xml.sax.saxutils import escape as xml_escape
 from datetime import date, datetime, timedelta
 import pprint
 
+from pydantic_core import from_json, to_json
+
 from fastapi import APIRouter, Response, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 import anybadge
 
 from api.object_specifications import Software, JobChange, WatchlistChange, RunChange, ArtifactType
-from api.api_helpers import (CustomORJSONResponse, ORJSONResponseObjKeep, add_phase_stats_statistics,
-                         determine_comparison_case,get_comparison_details,
+from api.api_helpers import (add_phase_stats_statistics,
+                         determine_comparison_case,get_comparison_details, get_common_info,
                          get_phase_stats, get_phase_stats_object, check_run_failed,
                          is_valid_uuid, convert_value, get_timeline_query,
                          get_run_info, get_machine_list, get_artifact, store_artifact,
@@ -43,12 +46,12 @@ def check_offset_field_api(offset):
 def paginated_response(data, total, with_count):
     if data is None or data == []:
         if with_count and total: # offset is beyond the last page, but the filter in general matches rows
-            return CustomORJSONResponse({'success': True, 'data': [], 'total': total})
+            return {'success': True, 'data': [], 'total': total}
         return Response(status_code=204) # No-Content
 
     if with_count:
-        return CustomORJSONResponse({'success': True, 'data': data, 'total': total})
-    return CustomORJSONResponse({'success': True, 'data': data})
+        return {'success': True, 'data': data, 'total': total}
+    return {'success': True, 'data': data}
 
 def parse_usage_scenario_variables(request: Request, usage_scenario_variables: str | None = None) -> dict[str, str] | str | None:
     usage_scenario_variables_pairs = {}
@@ -77,17 +80,17 @@ def parse_usage_scenario_variables(request: Request, usage_scenario_variables: s
 async def get_machines(
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate), # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
     data = get_machine_list()
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @router.get('/v1/jobs', deprecated=True)
-def old_v1_jobs_endpoint():
-    return CustomORJSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v2/jobs'}, status_code=410)
+def old_v1_jobs_endpoint() -> Response:
+    return JSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v2/jobs'}, status_code=410)
 
 
 @router.get('/v2/jobs')
@@ -96,7 +99,7 @@ async def get_jobs(
     state: str | None = None,
     job_id: int | None = None,
     user: User = Depends(authenticate),
-    ):
+    ) -> dict[str, Any]:
 
     params = [user.is_super_user(), user.visible_users()]
     machine_id_condition = ''
@@ -137,13 +140,13 @@ async def get_jobs(
     # credentials to clone the repo. Redact it here as it is never needed by the client.
     data = [(*row[:3], utils.filter_sensitive_data(row[3]), *row[4:]) for row in data]
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @router.put('/v1/job')
 async def update_job(
     job: JobChange,
     user: User = Depends(authenticate),
-    ):
+    ) -> Response:
 
     params = [user.is_super_user(), user._id, job.job_id]
 
@@ -193,7 +196,7 @@ async def update_job(
 async def update_watchlist(
     change: WatchlistChange,
     user: User = Depends(authenticate),  # consistent with jobs
-    ):
+    ) -> Response:
 
     if change.action != 'delete':
         raise HTTPException(status_code=422, detail=f"Unsupported action: {change.action}")
@@ -210,11 +213,11 @@ async def update_watchlist(
     if not deleted:
         raise HTTPException(status_code=404, detail='Watchlist entry not found or not owned by user')
 
-    return CustomORJSONResponse({'success': True, 'deleted_id': deleted[0]}, status_code=202)
+    return JSONResponse({'success': True, 'deleted_id': deleted[0]}, status_code=202)
 
 # A route to return all of the available entries in our catalog.
 @router.get('/v1/notes/{run_id}')
-async def get_notes(run_id, user: User = Depends(authenticate)):
+async def get_notes(run_id, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
@@ -235,11 +238,11 @@ async def get_notes(run_id, user: User = Depends(authenticate)):
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return ORJSONResponseObjKeep({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @router.get('/v1/logs/{run_id}')
-async def get_logs(run_id, user: User = Depends(authenticate)):
+async def get_logs(run_id, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
@@ -256,11 +259,11 @@ async def get_logs(run_id, user: User = Depends(authenticate)):
     if data is None or not data[0]: # no access or the run did not produce any logs
         return Response(status_code=204) # No-Content
 
-    return ORJSONResponseObjKeep({'success': True, 'data': data[0]})
+    return {'success': True, 'data': data[0]}
 
 
 @router.get('/v1/warnings/{run_id}')
-async def get_warnings(run_id, user: User = Depends(authenticate)):
+async def get_warnings(run_id, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
@@ -279,13 +282,13 @@ async def get_warnings(run_id, user: User = Depends(authenticate)):
     if data is None or data == []:
         return Response(status_code=204)
 
-    return ORJSONResponseObjKeep({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @router.get('/v1/network/{run_id}')
-async def get_network(run_id: str, user: User = Depends(authenticate)):
+async def get_network(run_id: str, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
-        return ORJSONResponseObjKeep({'success': False, 'err': 'Run ID is not a valid UUID or empty'}, status_code=422)
+        return JSONResponse({'success': False, 'err': 'Run ID is not a valid UUID or empty'}, status_code=422)
 
     run = DB().fetch_one(
         '''
@@ -298,7 +301,7 @@ async def get_network(run_id: str, user: User = Depends(authenticate)):
         params=(user.is_super_user(), user.visible_users(), run_id)
     )
     if not run:
-        return ORJSONResponseObjKeep({'success': False, 'err': 'Run not found'}, status_code=404)
+        return JSONResponse({'success': False, 'err': 'Run not found'}, status_code=404)
 
     # 204 must only mean "provider was active, but no connections were made". If the provider was not active
     # we cannot make any statement about network connections and must tell the client.
@@ -309,7 +312,7 @@ async def get_network(run_id: str, user: User = Depends(authenticate)):
         for provider in configured_metric_providers
     ):
         # Expected case, so returned directly instead of raising HTTPException, which would log an error
-        return ORJSONResponseObjKeep({'success': False, 'err': 'Network connections metric provider was not active for this run'}, status_code=422)
+        return JSONResponse({'success': False, 'err': 'Network connections metric provider was not active for this run'}, status_code=422)
 
     query = '''
             SELECT ni.*
@@ -326,7 +329,7 @@ async def get_network(run_id: str, user: User = Depends(authenticate)):
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return ORJSONResponseObjKeep({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @router.get('/v1/repositories')
@@ -340,7 +343,7 @@ async def get_repositories(
     show_archived: bool | None = None,
     show_other_users: bool | None = None,
     user: User = Depends(authenticate),
-    ):
+    ) -> dict[str, Any]:
 
     query = '''
             SELECT
@@ -395,12 +398,12 @@ async def get_repositories(
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @router.get('/v1/runs', deprecated=True)
-def old_v1_runs_endpoint():
-    return CustomORJSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v2/runs'}, status_code=410)
+def old_v1_runs_endpoint() -> Response:
+    return JSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v2/runs'}, status_code=410)
 
 # A route to return all of the available entries in our catalog.
 @router.get('/v2/runs')
@@ -426,7 +429,7 @@ async def get_runs(
     start_date: date | None = None,
     end_date: date | None = None,
     user: User = Depends(authenticate)
-    ):
+    ) -> dict[str, Any]:
 
     check_int_field_api(limit, 'limit', MAX_PAGE_LIMIT)
     check_offset_field_api(offset)
@@ -552,7 +555,7 @@ async def get_runs(
 # later if supplied. Also deprecation shall be used once we move to v2 for all v1 routesthrough
 
 @router.get('/v1/compare')
-async def compare_in_repo(ids: str, force_mode:str | None = None, user: User = Depends(authenticate)):
+async def compare_in_repo(ids: str, force_mode:str | None = None, user: User = Depends(authenticate)) -> dict[str, Any]:
     if ids is None or not ids.strip():
         raise HTTPException(status_code=422, detail='run_id is empty')
 
@@ -563,7 +566,7 @@ async def compare_in_repo(ids: str, force_mode:str | None = None, user: User = D
 
     if not force_mode: # force_mode must always get fresh data
         if artifact := get_artifact(ArtifactType.COMPARE, f"{user._id}_{str(ids)}"):
-            return CustomORJSONResponse({'success': True, 'data': orjson.loads(artifact)}) # pylint: disable=no-member
+            return {'success': True, 'data': from_json(artifact)}
 
     try:
         case, comparison_db_key = determine_comparison_case(user, ids, force_mode=force_mode)
@@ -594,98 +597,46 @@ async def compare_in_repo(ids: str, force_mode:str | None = None, user: User = D
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    phase_stats_object['common_info'] = {}
-
-    try:
-        run_info = get_run_info(user, ids[0])
-
-        machine_list = get_machine_list()
-        machines = {machine[0]: machine[1] for machine in machine_list}
-
-        machine = machines[run_info['machine_id']]
-        uri = run_info['uri']
-        usage_scenario = run_info['usage_scenario']['name']
-        branch = run_info['branch']
-        commit = run_info['commit_hash']
-        filename = run_info['filename']
-
-        match case:
-
-            case 'Repeated Run on same Commit Hash' | 'Repeated Run (Two only) on same Commit Hash':
-                # same repo, same usage scenarios, same machines, same branches, same commit hashes
-                phase_stats_object['common_info']['Repository'] = uri
-                phase_stats_object['common_info']['Filename'] = filename
-                phase_stats_object['common_info']['Usage Scenario'] = usage_scenario
-                phase_stats_object['common_info']['Machine'] = machine
-                phase_stats_object['common_info']['Branch'] = branch
-                phase_stats_object['common_info']['Commit'] = commit
-            case 'Usage Scenario':
-                # same repo, diff usage scenarios, same machines, same branches, same commit hashes
-                phase_stats_object['common_info']['Repository'] = uri
-                phase_stats_object['common_info']['Machine'] = machine
-                phase_stats_object['common_info']['Branch'] = branch
-                phase_stats_object['common_info']['Commit'] = commit
-            case 'Machine':
-                # same repo, same usage scenarios, diff machines, same branches, same commit hashes
-                phase_stats_object['common_info']['Repository'] = uri
-                phase_stats_object['common_info']['Filename'] = filename
-                phase_stats_object['common_info']['Usage Scenario'] = usage_scenario
-                phase_stats_object['common_info']['Branch'] = branch
-                phase_stats_object['common_info']['Commit'] = commit
-            case 'Commit':
-                # same repo, same usage scenarios, same machines, diff commit hashes
-                phase_stats_object['common_info']['Repository'] = uri
-                phase_stats_object['common_info']['Filename'] = filename
-                phase_stats_object['common_info']['Usage Scenario'] = usage_scenario
-                phase_stats_object['common_info']['Machine'] = machine
-            case 'Repository':
-                # diff repo, diff usage scenarios, same machine,  same branches, diff/same commits_hashes
-                phase_stats_object['common_info']['Machine'] = machine
-                phase_stats_object['common_info']['Branch'] = branch
-            case 'Branch':
-                # same repo, same usage scenarios, same machines, diff branch
-                phase_stats_object['common_info']['Repository'] = uri
-                phase_stats_object['common_info']['Filename'] = filename
-                phase_stats_object['common_info']['Usage Scenario'] = usage_scenario
-                phase_stats_object['common_info']['Machine'] = machine
-
-    except RuntimeError as err:
-        raise HTTPException(status_code=422, detail=str(err)) from err
-    except HTTPException as err:
-        return ORJSONResponseObjKeep({'success': False, 'data': err.detail}, status_code=err.status_code)
+    phase_stats_object['common_info'] = get_common_info(user, ids, case)
 
     if not force_mode: # force_mode must never store data
-        store_artifact(ArtifactType.COMPARE, f"{user._id}_{str(ids)}", orjson.dumps(phase_stats_object)) # pylint: disable=no-member
+        store_artifact(ArtifactType.COMPARE, f"{user._id}_{str(ids)}", to_json(phase_stats_object))
 
 
-    return CustomORJSONResponse({'success': True, 'data': phase_stats_object})
+    return {'success': True, 'data': phase_stats_object}
 
 
 @router.get('/v1/phase_stats/single/{run_id}')
-async def get_phase_stats_single(run_id: str, user: User = Depends(authenticate)):
+async def get_phase_stats_single(run_id: str, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
-    if artifact := get_artifact(ArtifactType.STATS, f"{user._id}_{str(run_id)}"):
-        return CustomORJSONResponse({'success': True, 'data': orjson.loads(artifact)}) # pylint: disable=no-member
+    # uuid.UUID() also accepts uppercase, missing / misplaced hyphens, braces and an 'urn:uuid:' prefix. Postgres only
+    # accepts some of these. Normalizing makes them all work and caches one run only once and not once per spelling
+    run_id = str(uuid.UUID(str(run_id))) # str() as internal callers (optimization providers) pass a UUID object
+
+    if artifact := get_artifact(ArtifactType.STATS, f"{user._id}_{run_id}"):
+        return {'success': True, 'data': from_json(artifact)}
 
     if not (phase_stats := get_phase_stats(user, [run_id])):
         return Response(status_code=204) # No-Content
 
     try:
-        phase_stats_object = get_phase_stats_object(phase_stats, None, None, [run_id])
+        # no comparison_identifiers are passed, so they are taken from the keys that actually occur in the data.
+        # A caller-supplied identifier that does not match these keys would make the frontend find no data at all
+        phase_stats_object = get_phase_stats_object(phase_stats)
         phase_stats_object = add_phase_stats_statistics(phase_stats_object)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    store_artifact(ArtifactType.STATS, f"{user._id}_{str(run_id)}", orjson.dumps(phase_stats_object)) # pylint: disable=no-member
+    store_artifact(ArtifactType.STATS, f"{user._id}_{run_id}", to_json(phase_stats_object))
 
-    return ORJSONResponseObjKeep({'success': True, 'data': phase_stats_object})
+    return {'success': True, 'data': phase_stats_object}
 
 
 # This route gets the measurements to be displayed in a timeline chart
 @router.get('/v1/measurements/single/{run_id}')
-async def get_measurements_single(run_id: str, user: User = Depends(authenticate)):
+async def get_measurements_single(run_id: str, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
@@ -711,7 +662,7 @@ async def get_measurements_single(run_id: str, user: User = Depends(authenticate
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return ORJSONResponseObjKeep({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @router.get('/v1/timeline', deprecated=True)
 async def get_timeline_stats(
@@ -721,7 +672,7 @@ async def get_timeline_stats(
     start_date: date | None = None, end_date: date | None = None,  sorting: str | None = None,
     usage_scenario_variables: Annotated[dict[str, str] | str | None, Depends(parse_usage_scenario_variables)] = None,
     user: User = Depends(authenticate)
-    ):
+    ) -> dict[str, Any]:
 
     if uri is None or uri.strip() == '':
         raise HTTPException(status_code=422, detail='URI is empty')
@@ -737,7 +688,7 @@ async def get_timeline_stats(
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @router.get('/v2/timeline')
 async def get_timeline_stats_v2(
@@ -747,7 +698,7 @@ async def get_timeline_stats_v2(
     start_date: date | None = None, end_date: date | None = None,  sorting: str | None = None,
     usage_scenario_variables: Annotated[dict[str, str] | str | None, Depends(parse_usage_scenario_variables)] = None,
     user: User = Depends(authenticate)
-    ):
+    ) -> dict[str, Any]:
 
     if uri is None or uri.strip() == '':
         raise HTTPException(status_code=422, detail='URI is empty')
@@ -763,7 +714,7 @@ async def get_timeline_stats_v2(
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 # Show the timeline badges with regression trend
 ## A complex case to allow public visibility of the badge but restricting everything else would be to have
@@ -780,7 +731,7 @@ async def get_timeline_badge(
     show_archived: bool | None = None,
     usage_scenario_variables: Annotated[dict[str, str] | str | None, Depends(parse_usage_scenario_variables)] = None,
     user: User = Depends(authenticate),
-    ):
+    ) -> Response:
 
     if uri is None or uri.strip() == '':
         raise HTTPException(status_code=422, detail='URI is empty')
@@ -845,7 +796,7 @@ async def get_timeline_badge(
 ## A complex case to allow public visibility of the badge but restricting everything else would be to have
 ## User 1 restricted to only this route but a fully populated 'visible_users' array
 @router.get('/v1/badge/single/{run_id}')
-async def get_badge_single(run_id: str, metric: str = 'cpu_energy_rapl_msr_component', unit: str = 'watt-hours', phase: str | None = None, user: User = Depends(authenticate)):
+async def get_badge_single(run_id: str, metric: str = 'cpu_energy_rapl_msr_component', unit: str = 'watt-hours', phase: str | None = None, user: User = Depends(authenticate)) -> Response:
 
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
@@ -904,7 +855,7 @@ async def get_badge_single(run_id: str, metric: str = 'cpu_energy_rapl_msr_compo
 
     matches = re.findall(r"METRIC_MAPPINGS\s*=\s*(\{.*\}) \/\/ PLEASE DO NOT REMOVE THIS COMMENT -- END METRIC_MAPPINGS", content, re.DOTALL)
 
-    nice_name_dict = orjson.loads(matches[0]).get(metric, None) # pylint: disable=no-member
+    nice_name_dict = from_json(matches[0]).get(metric, None)
     if nice_name_dict:
         nice_name = nice_name_dict.get('clean_name', metric)
     else:
@@ -936,7 +887,7 @@ async def get_badge_single(run_id: str, metric: str = 'cpu_energy_rapl_msr_compo
 
 
 @router.get('/v1/watchlist')
-async def get_watchlist(user: User = Depends(authenticate)):
+async def get_watchlist(user: User = Depends(authenticate)) -> dict[str, Any]:
     # Do not get the email jobs as they do not need to be display in the frontend atm
     # Also do not get the email field for privacy
     query = '''
@@ -956,9 +907,11 @@ async def get_watchlist(user: User = Depends(authenticate)):
                     AND tp.branch = r.branch
                     AND tp.filename = r.filename
                     AND tp.machine_id = r.machine_id
+                    AND tp.usage_scenario_variables = r.usage_scenario_variables
                 ORDER BY r.created_at DESC
                 LIMIT 1
-            ) as "last_run"
+            ) as "last_run",
+            tp.usage_scenario_variables
         FROM watchlist as tp
         LEFT JOIN machines as m ON m.id = tp.machine_id
         WHERE
@@ -970,11 +923,11 @@ async def get_watchlist(user: User = Depends(authenticate)):
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @router.post('/v1/runs/add')
-async def runs_add(software: Software, no_url_check: bool = False, user: User = Depends(authenticate)):
+async def runs_add(software: Software, no_url_check: bool = False, user: User = Depends(authenticate)) -> Response:
 
     if software.name is None or software.name.strip() == '':
         raise HTTPException(status_code=422, detail='Name is empty')
@@ -982,6 +935,8 @@ async def runs_add(software: Software, no_url_check: bool = False, user: User = 
     # Note that we use uri as the general identifier, however when adding through web interface we only allow urls
     if software.repo_url is None or software.repo_url.strip() == '':
         raise HTTPException(status_code=422, detail='URL is empty')
+
+    software.repo_url = utils.normalize_repo_url(software.repo_url)
 
     if software.image_url is None:
         software.image_url = ''
@@ -1056,7 +1011,7 @@ async def runs_add(software: Software, no_url_check: bool = False, user: User = 
             except RuntimeError as exc:
                 raise HTTPException(status_code=422, detail=utils.filter_sensitive_data(str(exc))) from exc
 
-        Watchlist.insert(name=software.name, image_url=software.image_url, repo_url=software.repo_url, branch=software.branch, filename=software.filename, machine_id=software.machine_id, usage_scenario_variables=software.usage_scenario_variables, category_ids=unique_category_ids, carbon_simulation=software.carbon_simulation, user_id=user._id, schedule_mode=software.schedule_mode, last_marker=last_marker)
+        Watchlist.insert(name=software.name, email=software.email, image_url=software.image_url, repo_url=software.repo_url, branch=software.branch, filename=software.filename, machine_id=software.machine_id, usage_scenario_variables=software.usage_scenario_variables, category_ids=unique_category_ids, carbon_simulation=software.carbon_simulation, user_id=user._id, schedule_mode=software.schedule_mode, last_marker=last_marker)
 
     job_ids_inserted = []
 
@@ -1074,33 +1029,33 @@ async def runs_add(software: Software, no_url_check: bool = False, user: User = 
     if notification_email := GlobalConfig().config['admin']['notification_email']:
         EmailSimpleJob.insert(user_id=user._id, name='New run added from Web Interface', message=pprint.pformat(software.model_dump(), width=60, indent=2), email=notification_email)
 
-    return CustomORJSONResponse({'success': True, 'data': job_ids_inserted}, status_code=202)
+    return JSONResponse({'success': True, 'data': job_ids_inserted}, status_code=202)
 
 @router.get('/v1/run/{run_id}', deprecated=True)
-def old_v1_run_endpoint():
-    return CustomORJSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v2/run/{run_id}'}, status_code=410)
+def old_v1_run_endpoint() -> Response:
+    return JSONResponse({'success': False, 'err': 'This endpoint is deprecated. Please migrate to /v2/run/{run_id}'}, status_code=410)
 
 
 @router.get('/v2/run/{run_id}')
-async def get_run(run_id: str, user: User = Depends(authenticate)):
+async def get_run(run_id: str, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
     try:
         data = get_run_info(user, run_id)
     except HTTPException as err:
-        return ORJSONResponseObjKeep({'success': False, 'data': err.detail}, status_code=err.status_code)
+        return JSONResponse({'success': False, 'data': err.detail}, status_code=err.status_code)
 
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return ORJSONResponseObjKeep({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @router.put('/v1/run/{run_id}')
 def update_run(
     run_id: str,
     run: RunChange,
     user: User = Depends(authenticate),
-    ):
+    ) -> Response:
 
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
@@ -1146,7 +1101,7 @@ def update_run(
 
 
 @router.get('/v1/optimizations/{run_id}')
-async def get_optimizations(run_id: str, user: User = Depends(authenticate)):
+async def get_optimizations(run_id: str, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
@@ -1165,12 +1120,12 @@ async def get_optimizations(run_id: str, user: User = Depends(authenticate)):
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return ORJSONResponseObjKeep({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 
 @router.get('/v1/diff')
-async def diff(ids: str, user: User = Depends(authenticate)):
+async def diff(ids: str, user: User = Depends(authenticate)) -> dict[str, Any]:
     if ids is None or not ids.strip():
         raise HTTPException(status_code=422, detail='run_ids are empty')
     ids = ids.split(',')
@@ -1180,7 +1135,7 @@ async def diff(ids: str, user: User = Depends(authenticate)):
         raise HTTPException(status_code=422, detail='Run IDs != 2. Only exactly 2 Run IDs can be diffed.')
 
     if artifact := get_artifact(ArtifactType.DIFF, f"{user._id}_{str(ids)}"):
-        return CustomORJSONResponse({'success': True, 'data': artifact})
+        return {'success': True, 'data': artifact}
 
     try:
         diff_runs = diff_rows(get_diffable_rows(user, ids))
@@ -1189,11 +1144,11 @@ async def diff(ids: str, user: User = Depends(authenticate)):
 
     store_artifact(ArtifactType.DIFF, f"{user._id}_{str(ids)}", diff_runs)
 
-    return CustomORJSONResponse({'success': True, 'data': diff_runs})
+    return {'success': True, 'data': diff_runs}
 
 
 @router.get('/v1/insights')
-async def get_insights(user: User = Depends(authenticate)):
+async def get_insights(user: User = Depends(authenticate)) -> dict[str, Any]:
 
     query = '''
             SELECT COUNT(id), DATE(MIN(created_at))
@@ -1207,4 +1162,4 @@ async def get_insights(user: User = Depends(authenticate)):
     if data is None:
         return Response(status_code=204) # No-Content
 
-    return ORJSONResponseObjKeep({'success': True, 'data': data})
+    return {'success': True, 'data': data}

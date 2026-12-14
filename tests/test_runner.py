@@ -152,6 +152,7 @@ def test_uri_github_repo_and_using_default_filename():
 
     # also check that the tmp folder was emptied locally
     assert tmp_folder.exists() and not any(tmp_folder.iterdir()), '/tmp/green-metrics-tool was not emptied after run although --file-cleanup was set'
+    assert Tests.repo_tmp_folder_emptied(), 'repo/ and relations/ in /var/tmp/green-metrics-tool were not emptied after run although --file-cleanup was set'
 
 ## --branch BRANCH
 #    Optionally specify the git branch when targeting a git repository
@@ -197,9 +198,12 @@ def test_uri_github_repo_branch_missing():
     runner = ScenarioRunner(uri='https://github.com/green-coding-solutions/pytest-dummy-repo', uri_type='URL', branch='missing-branch', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_sleeps=True, dev_cache_build=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
     with pytest.raises(subprocess.CalledProcessError) as e:
         runner.run()
-    expected_exception = f"Command '['git', 'clone', '--depth', '1', '-b', 'missing-branch', '--single-branch', '--recurse-submodules', '--shallow-submodules', 'https://github.com/green-coding-solutions/pytest-dummy-repo', '{os.path.realpath(runner._repo_folder)}']' returned non-zero exit status 128."
-    assert expected_exception == str(e.value),\
-        Tests.assertion_info(f"Exception: {expected_exception}", str(e.value))
+    # Compare structured fields, not str(e.value): CalledProcessError.__str__ formatting differs between Python versions
+    expected_cmd = ['git', 'clone', '--depth', '1', '-b', 'missing-branch', '--single-branch', '--recurse-submodules', '--shallow-submodules', 'https://github.com/green-coding-solutions/pytest-dummy-repo', os.path.realpath(runner._repo_folder)]
+    assert e.value.cmd == expected_cmd, \
+        Tests.assertion_info(f"cmd: {expected_cmd}", e.value.cmd)
+    assert e.value.returncode == 128, \
+        Tests.assertion_info('returncode: 128', e.value.returncode)
 
 def test_uri_github_repo_commit_hash_checkout():
     commit_hash = 'b60dd7b9c0d533d0c7fbb1afcfe9fccf13d457bf'
@@ -505,6 +509,84 @@ def test_file_cleanup():
     tmp_folder = Tests.get_tmp_folder()
     assert tmp_folder.exists() and not any(tmp_folder.iterdir()), \
         Tests.assertion_info('tmp directory emptied', f"exists={tmp_folder.exists()}, contents={list(tmp_folder.iterdir()) if tmp_folder.exists() else None}")
+    assert Tests.repo_tmp_folder_emptied(), \
+        Tests.assertion_info('repo/ and relations/ emptied', list(Tests.get_repo_tmp_folder().rglob('*')))
+
+## Location of the repository checkout
+#   Repositories must not be checked out to /tmp, as it is typically a tmpfs and they would be kept in RAM for the whole run
+def test_repo_checkouts_not_in_tmp():
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_save=True, dev_no_system_checks=True, skip_download_dependencies=True)
+    runner._create_folders()
+
+    assert runner._metrics_folder.parent == Tests.get_tmp_folder()
+    assert runner._build_dir.parent == Tests.get_tmp_folder()
+    assert runner._repo_folder == Tests.get_repo_tmp_folder().joinpath('repo')
+    assert runner._relations_folder == Tests.get_repo_tmp_folder().joinpath('relations')
+    assert runner._repo_folder.is_dir() and runner._relations_folder.is_dir()
+
+#   repo/ and the checkouts in relations/ are bind mount sources and must only be emptied, never deleted, so their inodes stay stable
+#   for the virtiofs cache of Docker Desktop on macOS. For local folder runs the folder of the user must never be touched
+def test_empty_repo_and_relations_folder_keeps_inodes_and_user_folder(tmp_path):
+    user_folder = tmp_path / 'user-repo'
+    user_folder.mkdir()
+    user_folder.joinpath('usage_scenario.yml').write_text('must survive', encoding='utf-8')
+
+    runner = ScenarioRunner(uri=str(user_folder), uri_type='folder', filename='usage_scenario.yml', dev_no_save=True, dev_no_system_checks=True, skip_download_dependencies=True)
+    runner._create_folders()
+    repo_folder = Tests.get_repo_tmp_folder().joinpath('repo')
+    relation_folder = Tests.get_repo_tmp_folder().joinpath('relations', 'helpers')
+    relation_folder.mkdir(exist_ok=True) # may be left by an earlier run, as it is only emptied
+    inodes = (repo_folder.stat().st_ino, relation_folder.stat().st_ino)
+    repo_folder.joinpath('subdir').mkdir()
+    repo_folder.joinpath('subdir', 'file').write_text('x', encoding='utf-8')
+    relation_folder.joinpath('subdir').mkdir()
+    relation_folder.joinpath('subdir', 'file').write_text('x', encoding='utf-8')
+
+    runner._repo_folder = user_folder # what _checkout_repository() does for local folder runs
+    runner._empty_repo_folder()
+    runner._empty_relations_folder()
+
+    assert Tests.repo_tmp_folder_emptied(), Tests.assertion_info('repo/ and relations/ emptied', list(Tests.get_repo_tmp_folder().rglob('*')))
+    assert (repo_folder.stat().st_ino, relation_folder.stat().st_ino) == inodes, 'repo/ or relations/helpers/ were deleted instead of emptied'
+    assert user_folder.joinpath('usage_scenario.yml').exists(), 'folder of the user was touched'
+
+#   A normal run must re-clone relations into their existing folders instead of deleting and re-creating them
+def test_relations_emptied_in_place_before_checkout(tmp_path):
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_save=True, dev_no_system_checks=True, skip_download_dependencies=True)
+    runner._create_folders()
+    relation_folder = runner._relations_folder.joinpath('helpers')
+    relation_folder.mkdir(exist_ok=True)
+    relation_folder.joinpath('stale').write_text('x', encoding='utf-8')
+    stray_file = runner._relations_folder.joinpath('stray-file')
+    stray_file.write_text('x', encoding='utf-8')
+    symlink_target = tmp_path / 'symlink-target'
+    symlink_target.mkdir()
+    symlink_target.joinpath('must-survive').write_text('x', encoding='utf-8')
+    planted_symlink = runner._relations_folder.joinpath('planted')
+    planted_symlink.symlink_to(symlink_target)
+    inode = relation_folder.stat().st_ino
+
+    runner._empty_relations_folder()
+
+    assert relation_folder.is_dir() and not any(relation_folder.iterdir()), Tests.assertion_info('relation emptied', list(relation_folder.iterdir()))
+    assert relation_folder.stat().st_ino == inode, 'relation folder was deleted instead of emptied'
+    assert not stray_file.exists(), 'files directly in relations/ must be removed'
+    assert not planted_symlink.is_symlink(), 'symlinks in relations/ must be removed'
+    assert symlink_target.joinpath('must-survive').exists(), 'the target of a symlink in relations/ must never be emptied'
+
+#   The tmp folders hold secrets and the checked out code. They must not be usable if pre-planted as symlink
+def test_tmp_folder_symlink_refused(tmp_path):
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_save=True, dev_no_system_checks=True, skip_download_dependencies=True)
+    planted = tmp_path / 'planted-symlink'
+    planted.symlink_to(tmp_path)
+
+    with pytest.raises(RuntimeError) as e:
+        runner._check_private_folder(planted)
+    assert 'is a symlink or not a directory' in str(e.value)
+
+    # lib/job/run.py relies on this to skip emptying folders that run() never created
+    with pytest.raises(OSError):
+        runner._check_private_folder(tmp_path / 'missing')
 
 ## --skip-unsafe and --allow-unsafe
 #pylint: disable=unused-variable
@@ -586,31 +668,40 @@ def test_usage_scenario_variable_replacement_done_correctly():
 
     assert runner._usage_scenario_original['flow'][0]['commands'][0]['command'] == 'stress-ng -c 1 -t 1 -q'
 
-def test_usage_scenario_variable_quote_modifier():
+@pytest.mark.parametrize('value', [
+    'First line\n  second line: indented # not a comment\n\nlast line',
+    '''This is a "string for ' me to know.''',
+    "it's $HOME `id` $(id) \\ ; | & *",
+    '"starts with a quote',
+    "key: value # comment",
+    '- not a list item',
+    '123',
+    'yes',
+    '',
+    'contains __GMT_VAR_TEXT__ and __GMT_VAR_NOT_GIVEN__ itself',
+])
+def test_usage_scenario_variable_value_reaches_shell_unchanged(value):
 
-    value = '''This is a "string for ' me to know.'''
-
-    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_quoted_variables.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_TEXT__': value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_variable_in_env.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_TEXT__': value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
 
     with Tests.RunUntilManager(runner) as context:
         context.run_until('setup_services')
+        command = runner._usage_scenario_original['flow'][0]['commands'][0]['command']
+        output = subprocess.check_output(['docker', 'exec', container_name('test-container'), 'sh', '-c', command], encoding='UTF-8')
 
-    # the plain variable is replaced as is ...
+    # the value is put into the parsed yml as is: no YAML breakage, no type conversion and no second replacement ...
     assert runner._usage_scenario_original['services']['test-container']['environment']['MY_TEXT'] == value
 
-    # ... and the |quote one is escaped so that the shell gets back the original value as one argument
-    command = runner._usage_scenario_original['flow'][0]['commands'][0]['command']
-    assert command == '''echo 'This is a "string for '"'"' me to know.\''''
-    assert subprocess.check_output(['sh', '-c', command], encoding='UTF-8') == f"{value}\n"
+    # ... and used as "$MY_TEXT" the shell gets back exactly the original value as one argument, newlines included
+    assert output == value
 
-def test_usage_scenario_secret_variable_quoted_form_is_redacted():
+def test_usage_scenario_variable_removed_quote_modifier():
 
-    secret_value = "my-super-secret-pass'word"
+    with pytest.raises(ValueError) as e:
+        runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_removed_quote_modifier.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_TEXT__': 'text'}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+        runner.run()
 
-    # instantiating the runner registers the secret, so anything it logs afterwards gets scrubbed
-    ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress_with_secret_variables.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, usage_scenario_variables={'__GMT_VAR_SECRET_PASSWORD__': secret_value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
-
-    assert utils.filter_sensitive_data(f"echo '{utils.quote_for_single_quotes(secret_value)}'") == f"echo '{utils.REDACTED}'"
+    assert "The |quote modifier is not supported anymore: ['__GMT_VAR_TEXT__|quote']" in str(e.value)
 
 def test_usage_scenario_secret_variable_replaced_but_never_stored_in_plaintext():
 
@@ -670,6 +761,26 @@ def test_usage_scenario_secret_variable_is_redacted_from_run_logs():
     logged = json.dumps(runner._ScenarioRunner__current_run_logs)
     assert secret_value not in logged
     assert logged.count(utils.REDACTED) == 3
+
+def test_usage_scenario_multiline_secret_variable_is_redacted_when_docker_run_fails():
+    # str(CalledProcessError) repr()-escapes the argv, which turns the newline into \n. If the argv was only
+    # filtered after formatting, the escaped secret would not match anymore and end up in the exception log
+    secret_value = 'first-line-secret\nsecond-line-secret'
+
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/invalid_container_name_with_secret_variable.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, dev_no_phase_stats=True, usage_scenario_variables={'__GMT_VAR_SECRET_PASSWORD__': secret_value}, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err), pytest.raises(subprocess.CalledProcessError) as e:
+        runner.run()
+
+    assert e.value.returncode == 125, Tests.assertion_info('returncode: 125', e.value.returncode)
+    assert f"MY_SECRET={utils.REDACTED}" in e.value.cmd, Tests.assertion_info('redacted env in cmd', e.value.cmd)
+    assert 'line-secret' not in str(e.value), Tests.assertion_info('no secret in str(exc)', str(e.value))
+
+    logs = DB().fetch_one('SELECT logs FROM runs WHERE id = %s', params=(runner._run_id,))[0]
+    assert 'line-secret' not in json.dumps(logs), Tests.assertion_info('no secret in run logs', logs)
+    assert 'line-secret' not in out.getvalue() + err.getvalue()
 
 ## Check if metrics provider are already running
 # Starts real metric providers with dev_no_system_checks=False, so it must never overlap with any
@@ -1513,3 +1624,22 @@ def test_container_metric_providers_imported_with_services():
 
     assert any(name.endswith('_container') for name in imported_metric_names), \
         Tests.assertion_info('container bound metric providers imported', imported_metric_names)
+
+
+def test_custom_metric_parse_error_does_not_skip_other_custom_metrics():
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_save=True, skip_download_dependencies=True)
+
+    # broken is sorted first, so before the fix its parse error returned early and skipped the good metric
+    runner._ScenarioRunner__custom_metrics = {
+        'custom_broken': {'unit': 'Broken', 'regex': r'^(\d{16,19}) broken=(\S+)$'},
+        'custom_good': {'unit': 'Good', 'regex': r'^(\d{16,19}) good=(\d+)$'},
+    }
+
+    stdout = '1759592263190500 broken=not_a_number\n1759592263190600 good=42\n'
+    with redirect_stdout(io.StringIO()):
+        runner._handle_process_output(stdout=stdout, stderr=None, container_name='test-container', log_type=LogType.FLOW_COMMAND, log_id=1, cmd='echo', phase='Stress', flow='Stress')
+
+    custom_metrics = runner._ScenarioRunner__custom_metrics
+    assert 'data' not in custom_metrics['custom_broken']
+    assert custom_metrics['custom_good']['data']['value'].tolist() == [42]
+    assert any('Parsing time / value for custom metric from stdout failed' in w for w in runner._ScenarioRunner__warnings)

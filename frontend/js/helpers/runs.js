@@ -56,7 +56,9 @@ let lastChecked = null;
 
 function handleCheckboxClick(e){
     const checkboxes = document.querySelectorAll('input[type="checkbox"]');
-    if (lastChecked && e.shiftKey) {
+    // lastChecked is detached after a table redraw (paging, sorting). Without this check the range has no
+    // end marker and every checkbox after the clicked one would be selected
+    if (lastChecked && lastChecked.isConnected && e.shiftKey) {
         let inBetween = false;
         checkboxes.forEach(checkbox => {
             if (checkbox === this || checkbox === lastChecked) {
@@ -549,7 +551,9 @@ const getRunsTable = async (el, query_string, include_uri=true, include_button=t
         document.querySelectorAll('input.filter-option').forEach((el) => {
             el.value = '';
         })
-        getRunsTable($('#runs-and-repos-table tbody table'), '')
+        // Clear only resets the text filters. show_archived and show_other_users are kept, as their radios and the
+        // stored values in localStorage stay set. Sending none of them would show the API defaults instead
+        getRunsTable($('#runs-and-repos-table tbody table'), getFilterQueryStringFromInputs())
         $('.ui.accordion').accordion('close', 0); // close all accordions
         document.querySelector('#filters-active').classList.add('hidden');
     });

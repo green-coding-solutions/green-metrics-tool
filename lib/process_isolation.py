@@ -1,6 +1,7 @@
 import signal
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 
 from lib.global_config import GlobalConfig
 
@@ -15,6 +16,7 @@ from lib.global_config import GlobalConfig
 #
 # Transport of results / exceptions (incl. the remote traceback as __cause__) and crash detection
 # (BrokenProcessPool) are handled by ProcessPoolExecutor. Exceptions must be picklable to reach the parent.
+# A BrokenProcessPool alone does not say how the child died, so we re-raise it with the exit code / signal.
 #
 # We use 'spawn' and not 'fork' as the parent holds a threaded psycopg connection pool which must not be
 # duplicated into the child, and because a fork would inherit the already bloated memory of the parent.
@@ -57,11 +59,42 @@ def _call(func, args, kwargs):
         from lib.db import DB # pylint: disable=import-outside-toplevel
         DB.shutdown_if_initialized()
 
+def _describe_exit(processes):
+    descriptions = []
+    for process in processes:
+        exitcode = process.exitcode
+        if exitcode is None:
+            descriptions.append(f"Child process (PID {process.pid}) has no exit status yet.")
+        elif exitcode < 0:
+            try:
+                signal_name = signal.Signals(-exitcode).name
+            except ValueError:
+                signal_name = 'unknown signal'
+            hint = ''
+            if -exitcode == signal.SIGKILL:
+                hint = ' SIGKILL is usually sent by the kernel OOM killer (see dmesg) or by systemd when stopping the service (FinalKillSignal).'
+            elif -exitcode in (signal.SIGSEGV, signal.SIGILL, signal.SIGBUS, signal.SIGFPE, signal.SIGABRT):
+                hint = ' This is a crash in native code. faulthandler output, if any, is in the stderr of the process (e.g. the journal).'
+            descriptions.append(f"Child process (PID {process.pid}) was killed by signal {-exitcode} ({signal_name}).{hint}")
+        else:
+            descriptions.append(f"Child process (PID {process.pid}) exited with code {exitcode}.")
+
+    return ' '.join(descriptions) or 'Exit status of the child process is unknown.'
+
 def run_isolated(func, *args, **kwargs):
-    with ProcessPoolExecutor(
-        max_workers=1,
-        mp_context=multiprocessing.get_context('spawn'),
-        initializer=_init_child,
-        initargs=(GlobalConfig().config_location, ),
-    ) as executor:
-        return executor.submit(_call, func, args, kwargs).result()
+    processes = []
+    try:
+        with ProcessPoolExecutor(
+            max_workers=1,
+            mp_context=multiprocessing.get_context('spawn'),
+            initializer=_init_child,
+            initargs=(GlobalConfig().config_location, ),
+        ) as executor:
+            future = executor.submit(_call, func, args, kwargs)
+            # References to the worker processes to report how they died. The processes are started in submit()
+            # _processes is private API, so we do not rely on it being there
+            processes = list((getattr(executor, '_processes', None) or {}).values())
+            return future.result()
+    except BrokenProcessPool as exc:
+        # Leaving the with block has shut down the executor and joined the workers, so the exitcode is set now
+        raise BrokenProcessPool(f"{exc} {_describe_exit(processes)}") from exc
