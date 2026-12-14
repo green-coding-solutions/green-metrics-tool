@@ -82,7 +82,7 @@ class RunJob(Job):
             allow_unsafe=False, # cluster runs should never allow this. All should go through individual user permissions,
             skip_unsafe=True, # Always True in cluster as no way to use unsafe rules anyway since we do not expose allow_unsafe atm
             dev_no_system_checks=user._capabilities['measurement']['dev_no_system_checks'],
-            skip_volume_inspect=user._capabilities['measurement']['skip_volume_inspect'],
+            skip_mount_inspect=user._capabilities['measurement']['skip_mount_inspect'],
             optimizations=user._capabilities['measurement'].get('optimizations', False),
             full_docker_prune=config['cluster']['client']['full_docker_prune'], # is no user setting as it can change behaviour of subsequent runs. Thus set by machine / cluster
             docker_prune=config['cluster']['client']['docker_prune'], # is no user setting as it can change behaviour of subsequent runs. Thus set by machine / cluster

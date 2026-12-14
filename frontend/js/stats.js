@@ -290,9 +290,12 @@ const fetchAndFillRunData = async (run_id) => {
                         <p>Memory Swappiness: ${escapeString(run_data[item][ctr_name].memory_swappiness)}</p>
                         <p>OOM Score Adj.: ${escapeString(run_data[item][ctr_name].oom_score_adj)}</p>
                         <p>Image: ${escapeString(run_data?.container_dependencies?.[ctr_name]?.['source']?.['image'])}</p>
+                        <p>Image Size: ${run_data[item][ctr_name].image_size == null ? 'N/A' : `${escapeString((run_data[item][ctr_name].image_size/1e6).toFixed(2))} MB`}</p>
                         <p>Hash: ${escapeString(run_data?.container_dependencies?.[ctr_name]?.['source']?.['hash'])}</p>
                         <p>OS: ${escapeString(run_data?.container_dependencies?.[ctr_name]?.['source']?.['os'])}</p>
                         <p data-tooltip="Kernel Version will be same as host for Linux docker containers. On macOS it will be the kernel of the VM" data-position="top center">Kernel Version <i class="question circle icon"></i>: ${escapeString(run_data?.container_dependencies?.[ctr_name]?.['source']?.['kernel_version'])}</p>
+                        <h4>Mounts</h4>
+                        ${renderContainerMounts(run_data[item][ctr_name].mounts)}
                         <h4>Dependencies</h4>
                         ${renderUsageScenarioDependencies(ctr_name, run_data?.container_dependencies)}
                 </div>`);
@@ -486,6 +489,19 @@ const fetchAndFillRunData = async (run_id) => {
 
     return run_data;
 }
+
+const renderContainerMounts = (mounts) => {
+    // mounts are only logged by newer GMT versions
+    if (!Array.isArray(mounts) || mounts.length == 0) return '<p>N/A</p>';
+    const describe = (mount) => {
+        const flags = [mount.readonly ? 'read-only' : 'read-write'];
+        if (mount.ephemeral) flags.push('ephemeral');
+        if (mount.in_repository) flags.push('in repository');
+        const size = mount.size == null ? 'size not determined' : `${(mount.size/1e6).toFixed(2)} MB`;
+        return `<li><strong>${escapeString(mount.type)}</strong>: ${escapeString(mount.name ?? mount.source ?? 'anonymous')} → ${escapeString(mount.target)} (${escapeString(flags.join(', '))}, ${escapeString(size)})</li>`;
+    };
+    return `<ul>${mounts.map(describe).join('')}</ul>`;
+};
 
 const fillRunTab = (selector, data, parent = '', is_top_level = true) => {
     const node = document.querySelector(selector);

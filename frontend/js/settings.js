@@ -171,7 +171,7 @@ const getSettings = async () => {
         // Checkboxes
         document.querySelector('#measurement-optimizations').checked = data?.data?._capabilities?.measurement?.optimizations === true;
         document.querySelector('#measurement-dev-no-sleeps').checked = data?.data?._capabilities?.measurement?.dev_no_sleeps === true;
-        document.querySelector('#measurement-skip-volume-inspect').checked = data?.data?._capabilities?.measurement?.skip_volume_inspect === true;
+        document.querySelector('#measurement-skip-mount-inspect').checked = data?.data?._capabilities?.measurement?.skip_mount_inspect === true;
 
         // Other
         document.querySelector('#measurement-flow-process-duration').value = data?.data?._capabilities?.measurement?.flow_process_duration;

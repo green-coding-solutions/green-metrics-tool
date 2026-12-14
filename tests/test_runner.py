@@ -1008,10 +1008,10 @@ def test_docker_pull_private_image_with_credentials_succeeds():
     err = io.StringIO()
 
     with redirect_stdout(out), redirect_stderr(err), Tests.RunUntilManager(runner) as context:
-        context.run_until('save_image_and_volume_sizes')
+        context.run_until('collect_image_sizes')
 
     assert 'Pulling greencoding/simple-test' in out.getvalue() # step in question
-    assert 'Saving image and volume sizes' in out.getvalue() # step after
+    assert 'Collecting image sizes' in out.getvalue() # step after
 
 
 
@@ -1537,7 +1537,7 @@ def test_database_reconnection_during_run():
     This test simulates a database outage scenario:
     1. A first succesful database query occurs at step 'initialize_run'
     2. After this step, a database restart is triggered to simulate an outage
-    3. The next database query occurs at step 'save_image_and_volume_sizes':
+    3. The next database query occurs at step 'check_process_returncodes' (storing the containers after [BOOT]):
        Initially it fails due to the outage, but the retry mechanism should recover it
     """
 
@@ -1547,7 +1547,7 @@ def test_database_reconnection_during_run():
 
     with redirect_stdout(out), redirect_stderr(err):
         with Tests.RunUntilManager(runner) as context:
-            for pause_point in context.run_steps(stop_at='save_image_and_volume_sizes'):
+            for pause_point in context.run_steps(stop_at='check_process_returncodes'):
                 if pause_point == 'initialize_run':
                     # Simulate short db outage
                     result = subprocess.run(['docker', 'restart', '-t', '0', 'test-green-coding-postgres-container'],
