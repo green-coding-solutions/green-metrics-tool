@@ -638,7 +638,7 @@ async def get_phase_stats_single(run_id: str, user: User = Depends(authenticate)
 # The frontend uses it to fetch the measurements of one metric after the other, as all of them in one
 # response can need more than a GB of memory for long runs
 @router.get('/v1/measurements/metrics/{run_id}')
-async def get_measurement_metrics(run_id: str, user: User = Depends(authenticate)):
+async def get_measurement_metrics(run_id: str, user: User = Depends(authenticate)) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
 
@@ -658,7 +658,7 @@ async def get_measurement_metrics(run_id: str, user: User = Depends(authenticate
     if data is None or data == []:
         return Response(status_code=204) # No-Content
 
-    return ORJSONResponseObjKeep({'success': True, 'data': [row[0] for row in data]})
+    return {'success': True, 'data': [row[0] for row in data]}
 
 # This route gets the measurements to be displayed in a timeline chart
 # Without metric it returns all metrics of the run at once. This can be a very large response for long runs
