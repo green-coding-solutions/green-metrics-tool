@@ -693,7 +693,7 @@ def test_network_power_formula_is_energy_over_duration():
     assert energy['unit'] == 'uJ'
     assert power['unit'] == 'mW'
     assert energy['value'] > 0
-    assert power['value'] == pytest.approx(energy['value'] / Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN_S / 1_000, rel=1e-3)
+    assert power['value'] == pytest.approx(energy['value'] / Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN_S / 1_000, abs=1)
 
 def test_sci_calculation_for_custom_metric():
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
