@@ -531,8 +531,8 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
                 csv_buffer.write(generate_csv_line(phase['hidden'], run_id, 'network_energy_formula_global', '[FORMULA]', f"{idx:03}_{phase['name']}", network_io_in_uJ, 'TOTAL', None, None, None, None, None, 'uJ'))
 
                 #power calculations
-                network_io_power_in_mW = network_io_in_kWh * Decimal(3_600) / duration_in_s
-                csv_buffer.write(generate_csv_line(phase['hidden'], run_id, 'network_power_formula_global', '[FORMULA]', f"{idx:03}_{phase['name']}", network_io_power_in_mW, 'TOTAL', None, None, None, None, None, 'mW'))
+                network_io_power_in_mW = network_io_in_uJ / duration_in_s / 1_000
+                csv_buffer.write(generate_csv_line(phase['hidden'], run_id, 'network_power_formula_global', '[FORMULA]', f"{idx:03}_{phase['name']}", network_io_power_in_mW, 'MEAN', None, None, None, None, None, 'mW'))
 
                 # co2 calculations
                 if carbon_intensity is not None:
