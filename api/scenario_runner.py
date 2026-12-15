@@ -662,14 +662,6 @@ async def get_measurement_metrics(run_id: str, user: User = Depends(authenticate
 
 # This route gets the measurements to be displayed in a timeline chart
 # Without metric it returns all metrics of the run at once. This can be a very large response for long runs
-#
-# With buckets (and a metric) the time range is split into that many buckets and every series returns at most
-# the first, last, smallest and biggest value of each bucket (M4 downsampling). A line chart that is not wider than
-# the number of buckets in pixels looks the same as with all values. start_time and end_time (in us) restrict
-# the time range, so the frontend can fetch the details of a zoomed-in window.
-# If no series has more than 4 * buckets values in the range all values are returned.
-# The rows then carry a sixth column time_delta: the time in us since the previous value of the series in the whole run.
-# The frontend needs it to convert energy to power, as it cannot derive it from a downsampled selection
 @router.get('/v1/measurements/single/{run_id}')
 async def get_measurements_single(
     run_id: str,
