@@ -928,7 +928,11 @@ const displayTimelineCharts = (metrics, notes) => {
             series.push({
                 name: detail_name,
                 type: 'line',
-                smooth: true,
+                // Long runs have hundreds of thousands of points per series. Drawing all of them as a smoothed
+                // and filled path blocks the browser for many seconds. LTTB only reduces what is drawn to the
+                // available pixels and keeps the full data, so zooming in still shows every value
+                smooth: false,
+                sampling: 'lttb',
                 symbol: 'none',
                 areaStyle: {},
                 data: metrics[metric_name].series[detail_name].data,
