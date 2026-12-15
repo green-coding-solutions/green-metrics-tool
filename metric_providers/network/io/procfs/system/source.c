@@ -16,7 +16,6 @@
 // between Threads.
 // in any case, none of these variables should change between threads
 static unsigned int msleep_time=1000;
-static struct timespec offset;
 
 static char *trimwhitespace(char *str) {
   char *end;
@@ -60,7 +59,7 @@ static void output_network_procfs() {
     int match_result = 0;
 
     // we only make this one time as we believe the overhead of the systemcall is more harmful than the mini time delay for every loop iteration
-    get_adjusted_time(&now, &offset);
+    get_time(&now);
 
     while (fgets(buf, 200, fd)) {
         // We are not counting dropped packets, as we believe they will at least show up in the
@@ -78,6 +77,7 @@ static void output_network_procfs() {
 
     fclose(fd);
 
+    fflush(stdout); // write the complete sample in one write() call
     usleep(msleep_time*1000);
 }
 
@@ -86,12 +86,13 @@ int main(int argc, char **argv) {
     int c;
     bool check_system_flag = false;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     static struct option long_options[] =
     {
         {"help", no_argument, NULL, 'h'},
-        {"interval", no_argument, NULL, 'i'},
+        {"interval", required_argument, NULL, 'i'},
         {"check", no_argument, NULL, 'c'},
         {NULL, 0, NULL, 0}
     };
@@ -120,8 +121,6 @@ int main(int argc, char **argv) {
     if(check_system_flag){
         exit(check_path("/proc/net/dev"));
     }
-
-    get_time_offset(&offset);
 
     while(1) {
         output_network_procfs();

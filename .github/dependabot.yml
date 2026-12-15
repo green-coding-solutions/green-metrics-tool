@@ -11,25 +11,40 @@ updates:
     schedule:
       interval: "daily"
     open-pull-requests-limit: 300
+    rebase-strategy: "disabled"
   - package-ecosystem: "docker"
     directory: "/docker/"
     target-branch: "main"
     schedule:
-      interval: "weekly"  
+      interval: "weekly"
     open-pull-requests-limit: 300
+    rebase-strategy: "disabled"
+    # Dependabot does not detect Python's short pre-release tags (e.g. 3.16.0a2) as pre-releases.
+    # Ignore alpha/beta/rc tags of upcoming minors explicitly. Extend this list when it runs out.
+    ignore:
+      - dependency-name: "python"
+        versions:
+          - ">= 3.16.0a0, < 3.16.0"
+          - ">= 3.17.0a0, < 3.17.0"
+          - ">= 3.18.0a0, < 3.18.0"
+          - ">= 3.19.0a0, < 3.19.0"
+          - ">= 3.20.0a0, < 3.20.0"
 #  - package-ecosystem: "docker"
 #    directory: "/docker/auxiliary-containers/gcb_playwright/"
 #    target-branch: "main"
 #    schedule:
 #      interval: "weekly"
-    open-pull-requests-limit: 300
+#    open-pull-requests-limit: 300
+#    rebase-strategy: "disabled"
   - package-ecosystem: "github-actions"
     directory: "/.github/workflows"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 300
+    rebase-strategy: "disabled"
   - package-ecosystem: "github-actions"
     directory: "/.github/actions/gmt-pytest"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 300
+    rebase-strategy: "disabled"

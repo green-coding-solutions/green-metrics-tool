@@ -20,6 +20,12 @@ class FrozenDict(dict):
     def setdefault(self, *args, **kwargs):
         raise TypeError("GlobalConfig is immutable once loaded! (setdefault)")
 
+    # pickle (and copy.deepcopy) rebuild a dict subclass by creating an empty instance and calling __setitem__,
+    # which raises here. Rebuild through the constructor instead, which fills the dict without __setitem__.
+    # Needed e.g. when parts of the config are passed to a child process via lib/process_isolation.py
+    def __reduce__(self):
+        return (FrozenDict, (dict(self), ))
+
 # Function to recursively freeze nested dictionaries
 def freeze_dict(d):
     if isinstance(d, dict):
@@ -47,11 +53,13 @@ class GlobalConfig:
         if not hasattr(self, 'config'):
             with open(config_location, encoding='utf8') as config_file:
                 self.config = freeze_dict(yaml.load(config_file, yaml.FullLoader))
+            self.config_location = config_location
 
     ## add an override function that will always set the config to a new value
     def override_config(self, config_location=f"{os.path.dirname(os.path.realpath(__file__))}/../config.yml"):
         with open(config_location, encoding='utf8') as config_file:
             self.config = freeze_dict(yaml.load(config_file, yaml.FullLoader))
+        self.config_location = config_location
 
 if __name__ == '__main__':
     print(GlobalConfig().config['measurement'])

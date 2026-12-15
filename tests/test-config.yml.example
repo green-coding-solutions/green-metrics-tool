@@ -48,13 +48,22 @@ cluster:
       filename: usage_scenario.yml
       branch: main
       comparison_window: 5
-      threshold: 0.01
-      phase: 004_[RUNTIME]
-      metrics:
-      - psu_energy_ac_mcp_machine
-      - psu_power_ac_mcp_machine
-      - cpu_power_rapl_msr_component
-      - cpu_energy_rapl_msr_component
+      significance_level: 0.01
+      phases:
+        004_[RUNTIME]:
+          psu_energy_ac_mcp_machine:
+            type: relative
+            max_stddev: 0.01
+            max_deviation: 0.01
+          cpu_energy_rapl_msr_component:
+            type: relative
+            max_stddev: 0.01
+            max_deviation: 0.01
+        000_[BASELINE]:
+          cpu_power_rapl_msr_component:
+            type: relative
+            max_stddev: 0.01
+            max_deviation: 0.01
 
 machine:
   id: 1
@@ -114,7 +123,11 @@ optimization:
   ignore:
     - example_optimization_test
 
-electricity_maps_token: 'testing'
+elephant_url: 'testing'
+elephant_preferred_providers: ['entsoe']
+elephant_max_wait_hours: 6
+elephant_fence_minutes: 60
+elephant_fence_bucket_minutes: 15
 #ee_token: 'testing'
 
 activate_scenario_runner: True

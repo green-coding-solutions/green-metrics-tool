@@ -1,37 +1,71 @@
+import time
 from datetime import date
+from typing import Any
 
 from fastapi import APIRouter
 from fastapi import Request, Response, Depends, HTTPException
 
-from api.api_helpers import authenticate, get_connecting_ip, CustomORJSONResponse, carbondb_add
+from api.api_helpers import authenticate, get_connecting_ip, FUTURE_TIMESTAMP_TOLERANCE_S
 from api.object_specifications import EnergyData
 
+from lib.global_config import GlobalConfig
 from lib.user import User
 from lib.db import DB
 
 router = APIRouter()
 
 @router.post('/v1/carbondb/add')
-async def add_carbondb_deprecated():
-    return Response("This endpoint is not supported anymore. Please migrate to /v2/carbondb/add !", status_code=410)
+async def add_carbondb_deprecated() -> Response:
+    return Response("This endpoint is not supported anymore. Please migrate to /v3/carbondb/add !", status_code=410)
 
 @router.post('/v2/carbondb/add')
+async def add_carbondb_v2_deprecated() -> Response:
+    return Response("This endpoint is not supported anymore. Carbon is now split into operational and embodied carbon, and embodied carbon is mandatory. Please migrate to /v3/carbondb/add !", status_code=410)
+
+@router.post('/v3/carbondb/add')
 async def add_carbondb(
     request: Request,
     energydata: EnergyData,
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> Response:
 
-    try:
-        carbondb_add(get_connecting_ip(request), energydata.dict(), 'CUSTOM', user._id)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    merge_window_max = GlobalConfig().config['cluster']['carbondb_merge_window_days']
+    current_time_us = int(time.time_ns()  / 1e3)
+    if energydata.time < current_time_us - merge_window_max * 24 * 60 * 60 * 1e6 : # microseconds
+        raise HTTPException(status_code=422, detail=f"CarbonDB is configured to not accept values older than {merge_window_max} days. Your timestamp was: {energydata.time}")
+    if energydata.time > current_time_us + FUTURE_TIMESTAMP_TOLERANCE_S * 1e6: # microseconds
+        raise HTTPException(status_code=422, detail=f"CarbonDB does not accept timestamps in the future. Your timestamp was: {energydata.time}. API timestamp was: {current_time_us}")
+
+    energy_kwh = energydata.energy_uj / 1e6 / (3_600*1_000)
+
+    # Operational carbon can be derived from energy and carbon intensity. If neither carbon nor intensity is given
+    # it stays NULL and cron/backfill_carbon_intensity.py fills it. Embodied carbon is mandatory and never backfilled
+    if energydata.operational_carbon_ug is not None:
+        operational_carbon_kg = energydata.operational_carbon_ug / 1e9
+    elif energydata.carbon_intensity_g is not None:
+        operational_carbon_kg = (energy_kwh * energydata.carbon_intensity_g) / 1_000
+    else:
+        operational_carbon_kg = None
+
+    used_client_ip = energydata.ip if energydata.ip is not None else get_connecting_ip(request) # An ip given with the data is prioritized
+
+    DB().query(
+        query='''
+            INSERT INTO carbondb_data_raw
+                ("type", "project", "machine", "source", "tags", "time", "energy_kwh", "operational_carbon_kg", "embodied_carbon_kg", "carbon_intensity_g", "ip_address", "user_id", "created_at")
+            VALUES
+                (%s, %s, %s, 'CUSTOM', %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+        ''',
+        params=(
+            energydata.type, energydata.project, energydata.machine, energydata.tags, energydata.time,
+            energy_kwh, operational_carbon_kg, energydata.embodied_carbon_ug / 1e9, energydata.carbon_intensity_g,
+            used_client_ip, user._id))
 
     return Response(status_code=202)
 
 
 @router.get('/v1/carbondb/')
-async def get_carbondb_deprecated():
+async def get_carbondb_deprecated() -> Response:
     return Response("This endpoint is not supported anymore. Please migrate to /v2/carbondb/ !", status_code=410)
 
 @router.get('/v2/carbondb')
@@ -44,7 +78,7 @@ async def carbondb_get(
     machines_include: str | None = None, machines_exclude: str | None = None,
     sources_include: str | None = None, sources_exclude: str | None = None,
     users_include: str | None = None, users_exclude: str | None = None,
-    ):
+    ) -> dict[str, Any]:
 
     params = []
 
@@ -143,7 +177,7 @@ async def carbondb_get(
 
     query = f"""
         SELECT
-            type, project, machine, source, tags, date, energy_kwh_sum, carbon_kg_sum, carbon_intensity_g_avg, record_count, user_id
+            type, project, machine, source, tags, date, energy_kwh_sum, operational_carbon_kg_sum, embodied_carbon_kg_sum, carbon_intensity_g_avg, record_count, user_id
         FROM
             carbondb_data as cedd
         WHERE
@@ -169,13 +203,13 @@ async def carbondb_get(
     """
     data = DB().fetch_all(query, params)
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @router.get('/v2/carbondb/filters')
 async def carbondb_get_filters(
     user: User = Depends(authenticate)
-    ):
+    ) -> dict[str, Any]:
 
     results = {}
     elements = ['type', 'tag', 'machine', 'project', 'source']
@@ -188,10 +222,10 @@ async def carbondb_get_filters(
     visible_users = DB().fetch_one(query, (user.is_super_user(), user.visible_users()))[0]
 
 
-    return CustomORJSONResponse({'success': True, 'data': {'types': results['types'], 'tags': results['tags'], 'machines': results['machines'], 'projects': results['projects'], 'sources': results['sources'], 'users': visible_users}})
+    return {'success': True, 'data': {'types': results['types'], 'tags': results['tags'], 'machines': results['machines'], 'projects': results['projects'], 'sources': results['sources'], 'users': visible_users}}
 
 @router.get('/v1/carbondb/insights')
-async def get_insights(user: User = Depends(authenticate)):
+async def get_insights(user: User = Depends(authenticate)) -> dict[str, Any]:
 
     query = '''
             SELECT COUNT(id), DATE(MIN(date))
@@ -205,4 +239,4 @@ async def get_insights(user: User = Depends(authenticate)):
     if data is None:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}

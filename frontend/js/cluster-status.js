@@ -18,9 +18,17 @@ async function cancelJob(e){
     const job_id = this.getAttribute('data-job-id');
     try {
         await makeAPICall('/v1/job', {job_id: job_id, action: 'cancel'}, null, true)
-        const row = this.closest('tr');
-        row.querySelector('.job-state').innerText = 'CANCELLED'
-        row.querySelector('.job-action').innerHTML = '<i class="ui large icon grey minus"></i>'
+        // update the DataTables data and not only the cells, so that the state filter and sorting see the new state.
+        // The renderers then also replace the cancel link
+        const dt_row = $('#jobs-table').DataTable().row(this.closest('tr'));
+        const row_data = dt_row.data();
+        row_data[8] = 'CANCELLED';
+        dt_row.data(row_data).draw(false);
+
+        const jobs_state_filter = document.getElementById('jobs-state-filter');
+        if (![...jobs_state_filter.options].some((option) => option.value === 'CANCELLED')) {
+            jobs_state_filter.appendChild(new Option('CANCELLED', 'CANCELLED'));
+        }
         showNotification('Job cancelled', 'Job has been cancelled successfully', 'success');
     } catch (err) {
         showNotification('Could not cancel job', err);
@@ -96,7 +104,7 @@ $(document).ready(function () {
                 { data: 6, title: 'GMT version', render: function(el, type, row) {
                     if (el == null) return '-';
 
-                    return `<a href="https://github.com/green-coding-solutions/green-metrics-tool/commit/${el}" title="${dateToYMD(new Date(row[7]))}">${`${escapeString(el.slice(0,3))}...${escapeString(el.slice(-3))}`}</a>`;
+                    return `<a href="https://github.com/green-coding-solutions/green-metrics-tool/commit/${el}" title="${dateToYMD(new Date(row[7]), false, true)}">${`${escapeString(el.slice(0,3))}...${escapeString(el.slice(-3))}`}</a>`;
 
                 }},
                 { data: 13, title: 'Details', render: function(el, type, row) {
@@ -128,7 +136,7 @@ $(document).ready(function () {
             ],
             deferRender: true,
             drawCallback: function(settings) {
-                $('.show-machine-configuration').on('click', function(el) {
+                $('.show-machine-configuration').off('click').on('click', function(el) { // off() as drawCallback runs on every sort / page change
                         el.preventDefault();
                         $("#machine-configuration-details pre").text($(this).find('.machine-configuration-details').text())
                         $("#machine-configuration-details").removeClass("loading")
@@ -195,7 +203,10 @@ $(document).ready(function () {
             columns: [
                 { data: 0, title: 'ID'},
                 { data: 1, title: 'Title', render: (el) => escapeString(el)},
-                { data: 2, title: 'Message', render: (el) => `<pre style="white-space:pre-wrap;max-height:500px; max-width:80vw;overflow:auto;margin:0">${escapeString(el)}</pre>`},
+                { data: 2, title: 'Message', render: (el, type, row) => {
+                    const clipped_info = row[5] === true ? '<div class="ui mini orange label" title="This message is too long to display. Only the first 1,000,000 characters are shown.">Clipped to 1,000,000 characters</div>' : '';
+                    return `${clipped_info}<pre class="system-log-message">${escapeString(el)}</pre>`;
+                }},
                 { data: 3, title: 'Level', render: (el) => escapeString(el)},
                 { data: 4, title: 'Created at', render: (el) => el == null ? '-' : dateToYMD(new Date(el))},
                 { data: 0, title: '-', class: 'log-action', render: (el) =>

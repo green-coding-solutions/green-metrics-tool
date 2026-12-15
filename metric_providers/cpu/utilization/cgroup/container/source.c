@@ -18,7 +18,6 @@
 static int user_id = -1;
 static long int user_hz;
 static unsigned int msleep_time=1000;
-static struct timespec offset;
 static unsigned int min_msleep_time_ms = 0;
 
 static long int read_cpu_proc(char* path, int mode) {
@@ -76,31 +75,31 @@ static long int read_cpu_cgroup(char* path, int mode, char* container_name) {
     return cpu_usage;
 }
 
-static void output_stats(container_t* containers, int length) {
+static void read_all(container_t* containers, int length, long int *cpu_readings, long int *main_cpu_reading) {
+    for(int i=0; i<length; i++) {
+        cpu_readings[i]=read_cpu_cgroup(containers[i].path, 1, containers[i].name);
+    }
+    *main_cpu_reading = read_cpu_proc("/proc/stat", 0);
+}
 
-    long int main_cpu_reading_before, main_cpu_reading_after, main_cpu_reading;
-    long int cpu_readings_before[length];
+// The before readings are the after readings of the previous interval, so no CPU time is lost between intervals
+static void output_stats(container_t* containers, int length,
+                         long int *cpu_readings_before, long int *main_cpu_reading_before_ptr) {
+
+    long int main_cpu_reading_before = *main_cpu_reading_before_ptr;
+    long int main_cpu_reading_after, main_cpu_reading;
     long int cpu_readings_after[length];
     long int container_reading;
 
     struct timeval now;
     int i;
 
-    // Get Energy Readings, set timestamp mark
-    get_adjusted_time(&now, &offset);
-
-    for(i=0; i<length; i++) {
-        //printf("Looking at %s ", containers[i].path);
-        cpu_readings_before[i]=read_cpu_cgroup(containers[i].path, 1, containers[i].name);
-    }
-    main_cpu_reading_before = read_cpu_proc("/proc/stat", 0);
-
     usleep(msleep_time*1000);
 
-    for(i=0; i<length; i++) {
-        cpu_readings_after[i]=read_cpu_cgroup(containers[i].path, 1, containers[i].name);
-    }
-    main_cpu_reading_after = read_cpu_proc("/proc/stat", 0);
+    read_all(containers, length, cpu_readings_after, &main_cpu_reading_after);
+
+    // The timestamp marks the end of the interval the deltas describe, as phase_stats expects
+    get_time(&now);
 
     // Display Energy Readings
     // This is in a seperate loop, so that all energy readings are done beforehand as close together as possible
@@ -130,6 +129,12 @@ static void output_stats(container_t* containers, int length) {
 
         printf("%ld%06ld %ld %s\n", now.tv_sec, now.tv_usec, reading, containers[i].id);
     }
+    fflush(stdout); // write the complete sample in one write() call
+
+    for(i=0; i<length; i++) {
+        cpu_readings_before[i] = cpu_readings_after[i];
+    }
+    *main_cpu_reading_before_ptr = main_cpu_reading_after;
 }
 
 int main(int argc, char **argv) {
@@ -140,7 +145,8 @@ int main(int argc, char **argv) {
     char *containers_string = NULL;  // Dynamic buffer to store optarg
     container_t *containers = NULL;
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
     user_hz = sysconf(_SC_CLK_TCK);
     user_id = getuid();
     min_msleep_time_ms = get_min_sleep_time_ms(); // must run before we validate -i
@@ -148,8 +154,8 @@ int main(int argc, char **argv) {
     static struct option long_options[] =
     {
         {"help", no_argument, NULL, 'h'},
-        {"interval", no_argument, NULL, 'i'},
-        {"containers", no_argument, NULL, 's'},
+        {"interval", required_argument, NULL, 'i'},
+        {"containers", required_argument, NULL, 's'},
         {"check", no_argument, NULL, 'c'},
         {NULL, 0, NULL, 0}
     };
@@ -205,12 +211,13 @@ int main(int argc, char **argv) {
 
     validate_min_sleep_time(msleep_time, min_msleep_time_ms);
 
-    get_time_offset(&offset);
-
     int length = parse_containers("cpu.stat", user_id, &containers, containers_string, false);
 
+    long int cpu_readings_previous[length];
+    long int main_cpu_reading_previous;
+    read_all(containers, length, cpu_readings_previous, &main_cpu_reading_previous);
     while(1) {
-        output_stats(containers, length);
+        output_stats(containers, length, cpu_readings_previous, &main_cpu_reading_previous);
     }
 
     free(containers); // since tools is only aborted by CTRL+C this is never called, but memory is freed on program end

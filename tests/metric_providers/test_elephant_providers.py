@@ -193,6 +193,37 @@ def test_empty_history_with_simulation_uses_simulation_fallback():
     assert df['provider'].iloc[0] == str(sim_id)
 
 
+# --- check_system ---
+
+def _make_get_for_check(current_json):
+    def side_effect(url, **_kwargs):
+        if url.endswith('/health'):
+            return make_response({'status': 'healthy'})
+        return make_response(current_json)
+    return side_effect
+
+
+def test_check_system_with_simulation_uuid():
+    sim_id = uuid.uuid4()
+    provider = make_provider(provider=None, simulation_uuid=sim_id)
+    current = {'simulationId': str(sim_id), 'carbon_intensity': 66}
+
+    with patch('requests.get', side_effect=_make_get_for_check(current)) as mock_get:
+        provider.check_system() # must not fail although stop_profiling has not set an end time yet
+
+    current_call = mock_get.call_args_list[1]
+    assert current_call[0][0].endswith('/carbon-intensity/current/primary')
+    assert current_call[1]['params']['simulationId'] == str(sim_id)
+
+
+def test_check_system_without_provider_filter_and_no_data_raises():
+    provider = make_provider(provider=None, simulation_uuid=uuid.uuid4())
+
+    with patch('requests.get', side_effect=_make_get_for_check([])):
+        with pytest.raises(RuntimeError, match='returned no current carbon intensity for region DE'):
+            provider.check_system()
+
+
 # --- _read_metrics: error paths ---
 
 def test_http_error_returns_none_and_logs():
@@ -367,7 +398,6 @@ def test_live_full_gmt_run_creates_metric_and_phase_stat():
             dev_no_phase_stats=False,
             dev_no_container_dependency_collection=True,
             skip_download_dependencies=True,
-            skip_optimizations=True,
         )
         run_id = runner.run()
 

@@ -14,7 +14,7 @@ Green Metrics Tool is itself a multi-service application with these main runtime
 - ScenarioRunner CLI entrypoint in `runner.py`
 - Cron / helper scripts
 
-The canonical local stack definition is `docker/compose.yml`.
+The canonical local stack definition is `docker/compose.yml` (if GMT is not installed yet look at `docker/compose.yml.example`).
 
 ## Read-Next Map
 
@@ -71,13 +71,37 @@ If a new field is visible to users, it often has to move through multiple layers
 5. `frontend/`
 6. `tests/`
 
+## Documentation
+
+User-facing changes (new/changed system checks, `config.yml` keys, CLI switches, usage scenario
+syntax, metric providers, API behavior) must also be reflected in the sibling docs repo
+`/home/node/documentation` (Hugo, pages under `content/en/docs/`). Update the matching page in
+the same change and mention it to the user.
+
+### Install process changes
+
+When changing `install_linux.sh`, `install_mac.sh`, `lib/install_shared.sh` or `uninstall.sh`, also check whether the
+non-interactive installs need an update:
+
+- GitHub pipelines: `.github/actions/gmt-pytest/action.yml` and the bare-metal test scenarios in `tests/data/bare-metal/`
+- GitHub Codespace: `.devcontainer/codespace-setup.sh`
+
+These run without a TTY, so every new interactive prompt must be answered by a switch there, otherwise `read` hits EOF and
+the install aborts under `set -e`. They should typically run with minimal switches, with as much as possible turned off.
+
+## Testing and verification
+
+- Verify changes with the real test suite (see `tests/AGENTS.md`). Never create a throwaway test setup on your own (e.g. an ad-hoc
+  postgres container, a scratch venv or stubbed routes to replace the test stack). Always ask the user first.
+- If the test environment is not present or not working (e.g. empty `tests/test-config.yml` / `docker/test-compose.yml`, test
+  containers not running, missing dependencies), tell the user that it should be set up and wait until they confirm it is ready,
+  instead of working around it.
+
 ## Quick Commands
 
 - Run a quick CLI measurement to check if the runner code is working:
   - first `cd docker && docker compose up -d`
-  - then `python3 runner.py --uri /home/node/green-metrics-tool --filename tests/data/usage_scenarios/basic_stress.yml --dev-no-sleeps --dev-cache-build --skip-download-dependencies --skip-optimizations`
-- Compile-check a Python file:
-  - `python3 -m py_compile path/to/file.py`
+  - then `python3 runner.py --uri /home/node/green-metrics-tool --filename tests/data/usage_scenarios/basic_stress.yml --dev-no-sleeps --dev-cache-build --skip-download-dependencies`
 
 ## Updating this file
 

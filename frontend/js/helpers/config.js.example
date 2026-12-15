@@ -33,7 +33,7 @@ const top_bar_chart_condition = (metric) => {
 // title and filter function for the top right radar chart in the Detailed Metrics / Compare view
 const RADAR_CHART_TITLE = 'General Metrics';
 const radar_chart_condition = (metric) => {
-    return metric.indexOf('cpu_frequency_msr_core') == -1 && metric.indexOf('temperature') == -1  && metric.indexOf('energy') == -1 && metric.indexOf('throttling') == -1 && metric.indexOf('power') == -1 && metric.indexOf('carbon') == -1;
+    return metric.indexOf('cpu_frequency_sysfs_core') == -1 && metric.indexOf('cpu_frequency_msr_component') == -1 && metric.indexOf('cpu_frequency_perf_msr_component') == -1 && metric.indexOf('temperature') == -1  && metric.indexOf('energy') == -1 && metric.indexOf('throttling') == -1 && metric.indexOf('power') == -1 && metric.indexOf('carbon') == -1;
 }
 
 // filter function for the CO₂ calculations in the Detailed Metrics
@@ -362,6 +362,16 @@ METRIC_MAPPINGS = {
         "source": "PowerSpy2",
         "explanation": "Full machine power (AC) as reported by PowerSpy2"
     },
+    "psu_energy_ac_gude_machine": {
+        "clean_name": "Machine Energy",
+        "source": "Gude",
+        "explanation": "Full machine energy (AC) as reported by Gude Expert Power Control"
+    },
+    "psu_power_ac_gude_machine": {
+        "clean_name": "Machine Power",
+        "source": "Gude",
+        "explanation": "Full machine power (AC) as reported by Gude Expert Power Control"
+    },
     "psu_energy_ac_xgboost_machine": {
         "clean_name": "Machine Energy",
         "source": "XGBoost",
@@ -392,10 +402,20 @@ METRIC_MAPPINGS = {
         "source": "Picolog",
         "explanation": "Full machine power (DC) as reported by PicoLog HRDL ADC-24"
     },
-    "cpu_frequency_msr_core": {
-        "clean_name": "CPU Frequency",
+    "cpu_frequency_sysfs_core": {
+        "clean_name": "CPU Frequency (Legacy)",
+        "source": "sysfs",
+        "explanation": "(Legacy, provider removed) CPU Frequency per core as reported by sysfs"
+    },
+    "cpu_frequency_msr_component": {
+        "clean_name": "CPU Frequency (Legacy)",
         "source": "msr",
-        "explanation": "CPU Frequency per core as measured via MSR APERF/MPERF counters"
+        "explanation": "(Legacy, provider removed) CPU Frequency per core (Core_*) via MSR APERF/MPERF counters, averaged over the sampling interval. Optionally uncore frequency per package (Uncore_*) as instantaneous snapshot from MSR_UNCORE_PERF_STATUS"
+    },
+    "cpu_frequency_perf_msr_component": {
+        "clean_name": "CPU Frequency",
+        "source": "perf_msr",
+        "explanation": "CPU Frequency per core (Core_*) via perf msr PMU APERF/MPERF, averaged over the sampling interval. Optionally uncore frequency per package (Uncore_*) as instantaneous snapshot from MSR_UNCORE_PERF_STATUS"
     },
     "cpu_throttling_thermal_msr_component": {
         "clean_name": "CPU Throttling (Thermal)",
@@ -572,10 +592,30 @@ METRIC_MAPPINGS = {
         "source": "RAPL (Scaphandre)",
         "explanation": "Derived RAPL based CPU power per domain, read on Windows via the ScaphandreDrv driver"
     },
+    "cpu_energy_rapl_emi_component": {
+        "clean_name": "CPU Energy",
+        "source": "RAPL (EMI)",
+        "explanation": "RAPL based CPU energy per domain, read on Windows via the Energy Meter Interface (EMI)"
+    },
+    "cpu_power_rapl_emi_component": {
+        "clean_name": "CPU Power",
+        "source": "RAPL (EMI)",
+        "explanation": "Derived RAPL based CPU power per domain, read on Windows via the Energy Meter Interface (EMI)"
+    },
+    "cpu_carbon_rapl_emi_component": {
+        "clean_name": "CPU CO₂ (operational)",
+        "source": "Formula (RAPL EMI)",
+        "explanation": "Derived RAPL based CPU operational CO₂ via formula per domain, read on Windows via the Energy Meter Interface (EMI)"
+    },
     "cpu_utilization_procfs_system": {
         "clean_name": "CPU %",
         "source": "procfs",
         "explanation": "CPU Utilization of total system"
+    },
+    "cpu_stats_procfs_system": {
+        "clean_name": "CPU time share",
+        "source": "procfs",
+        "explanation": "Share of the total CPU time per /proc/stat field (user, nice, system, idle, iowait, irq, softirq)"
     },
     "cpu_utilization_mach_system": {
         "clean_name": "CPU %",
@@ -586,6 +626,16 @@ METRIC_MAPPINGS = {
         "clean_name": "DRAM CO₂ (operational)",
         "source": "RAPL",
         "explanation": "RAPL based memory operational CO₂ of DRAM domain"
+    },
+    "cpu_utilization_win32_system": {
+        "clean_name": "CPU %",
+        "source": "win32",
+        "explanation": "CPU Utilization of total system"
+    },
+    "cpu_utilization_ntapi_core": {
+        "clean_name": "CPU % per core",
+        "source": "ntapi",
+        "explanation": "CPU Utilization per logical core"
     },
     "memory_energy_rapl_msr_component": {
         "clean_name": "DRAM Energy",

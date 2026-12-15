@@ -1,4 +1,5 @@
 import shlex
+import subprocess
 
 import pytest
 
@@ -80,3 +81,62 @@ def test_join_shell_arguments_keeps_argument_boundaries():
 
 def test_join_shell_arguments_leaves_simple_arguments_readable():
     assert host_platform.join_shell_arguments(['sleep', '5']) == 'sleep 5'
+
+
+# Images pulled by digest have no tag. They must be addressed as repo@digest, because `repo:<none>`
+# is an invalid reference that `docker rmi` rejects - which made --full-docker-prune silently keep them.
+def test_parse_docker_image_references():
+    output = (
+        'martizih/kaniko\tslim\tsha256:aaa\n'
+        'mariadb\t<none>\tsha256:dd9b303aed4f\n'
+        'postgres\t18\t<none>\n'
+        '<none>\t<none>\t<none>\n'
+        'ribalba/benchbase\t<none>\tsha256:85c175561d83\n'
+        'ribalba/benchbase\t<none>\tsha256:f7a0f21e8bfc\n'
+        '\n'
+    )
+
+    assert host_platform._parse_docker_image_references(output) == [ # pylint: disable=protected-access
+        'martizih/kaniko:slim',
+        'mariadb@sha256:dd9b303aed4f',
+        'postgres:18',
+        'ribalba/benchbase@sha256:85c175561d83',
+        'ribalba/benchbase@sha256:f7a0f21e8bfc',
+    ]
+
+
+def test_remove_docker_images_except_removes_digest_pulled_images(monkeypatch):
+    calls = []
+
+    def fake_run(args, **_kwargs):
+        calls.append(args)
+        stdout = 'martizih/kaniko\tslim\tsha256:aaa\nmariadb\t<none>\tsha256:dd9b\npostgres\t18\tsha256:bbb\n'
+        return subprocess.CompletedProcess(args, 0, stdout=stdout if args[:2] == ['docker', 'images'] else '', stderr='')
+
+    monkeypatch.setattr(host_platform.subprocess, 'run', fake_run)
+
+    host_platform.remove_docker_images_except(['martizih/kaniko:slim'])
+
+    assert calls[0][:3] == ['docker', 'images', '--digests']
+    assert calls[1] == ['docker', 'rmi', '-f', 'mariadb@sha256:dd9b', 'postgres:18']
+
+
+def _mock_cpuinfo(monkeypatch, tmp_path, content):
+    cpuinfo = tmp_path / 'cpuinfo'
+    cpuinfo.write_text(content, encoding='utf-8')
+    real_open = open
+    monkeypatch.setattr(host_platform, 'open', lambda path, *args, **kwargs: real_open(cpuinfo if path == "/proc/cpuinfo" else path, *args, **kwargs), raising=False) # pylint: disable=consider-using-with
+
+def test_get_cpu_vendor_id_intel(monkeypatch, tmp_path):
+    _mock_cpuinfo(monkeypatch, tmp_path, 'processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n')
+    assert host_platform.get_cpu_vendor_id() == 'GenuineIntel'
+    assert host_platform.is_amd_cpu() is False
+
+def test_get_cpu_vendor_id_amd(monkeypatch, tmp_path):
+    _mock_cpuinfo(monkeypatch, tmp_path, 'processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\n')
+    assert host_platform.get_cpu_vendor_id() == 'AuthenticAMD'
+    assert host_platform.is_amd_cpu() is True
+
+def test_get_cpu_vendor_id_missing(monkeypatch, tmp_path):
+    _mock_cpuinfo(monkeypatch, tmp_path, 'processor\t: 0\nCPU implementer\t: 0x41\n') # e.g. ARM
+    assert host_platform.get_cpu_vendor_id() is None

@@ -1,11 +1,25 @@
-FROM python:3.14.8-slim-bookworm
+FROM scratch AS host_pip_cache
+# The host pip cache (~/.cache/pip) is passed in as this named build context via additional_contexts in compose.yml.
+# Without it the build falls back to this empty stage and pip just downloads everything.
+# Compiled wheels are specific to the python version (e.g. cp315), so the install script checks that the host python
+# has the same major.minor version as the image below (see check_python_version_matches_docker in lib/install_shared.sh)
+# When changing the major.minor version also update the python feature in .devcontainer/devcontainer.json
+
+FROM python:3.15.2-slim-trixie
 ENV DEBIAN_FRONTEND=noninteractive
 
 WORKDIR /var/www/startup/
 COPY requirements.txt requirements.txt
 RUN python -m venv .venv
-RUN .venv/bin/pip install --timeout 100 --retries 10 --upgrade pip
-RUN --mount=type=cache,target=/root/.cache/pip .venv/bin/pip install --timeout 100 --retries 10 -r requirements.txt
+
+# The host pip cache is only read, never written: rw gives pip a throwaway writable layer on top of the bind mount, which
+# BuildKit discards after this step (pip disables or warns about a cache dir it cannot write to). Nothing is persisted
+# between builds and the host pip cache stays untouched.
+# Note: the contents of the bind mount are part of the cache key of this layer. So it is rebuilt whenever the host pip
+# cache changed, which is fast though, as the packages then come from the cache.
+RUN --mount=type=bind,from=host_pip_cache,target=/root/.cache/pip,rw \
+    .venv/bin/pip install --timeout 100 --retries 10 --upgrade pip \
+    && .venv/bin/pip install --timeout 100 --retries 10 -r requirements.txt
 
 # This sets the include path for python, so we can use a module like include syntax in our files
 RUN find .venv -type d -name "site-packages" -exec sh -c 'echo /var/www/green-metrics-tool > "$0/gmt-lib.pth"' {} \;

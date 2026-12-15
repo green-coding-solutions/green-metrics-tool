@@ -91,7 +91,10 @@
                         <div id="containers"></div>
                     </div>
                     <div class="ui tab segment" data-tab="seven">
-                        <div id="logs"></div>
+                        <div id="logs">
+                            <p>Logs can be very large and are thus only loaded on request.</p>
+                            <button id="load-logs" type="button" class="ui blue button"><i class="file alternate outline icon"></i> Load logs</button>
+                        </div>
                     </div>
                     <div class="ui tab segment" data-tab="eight">
                         <i class="info circle icon"></i>This is a list of all <b>external</b> network connections the system requested.
@@ -175,6 +178,11 @@
                             <h4>Re-Submit Run</h4>
                             <p>Re-Submit a run to run it again on the cluster</p>
                             <button class="blue ui button re-submit-run">Re-Submit Run</button>
+                        </div>
+                        <div class="ui segment">
+                            <h4>Run in CLI</h4>
+                            <p>Copy a <code>runner.py</code> command to re-run this measurement on your local GMT installation. Secret variables are not included and must be filled in manually.</p>
+                            <button id="copy-cli-command" class="blue ui button"><i class="copy icon"></i> Copy command</button>
                         </div>
                     </div>
                 </div>

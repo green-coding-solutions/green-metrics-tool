@@ -7,6 +7,7 @@ sys.path.append(CURRENT_DIR) # needed to import model which is in subfolder
 import model.xgb as mlmodel
 
 from metric_providers.base import BaseMetricProvider, MetricProviderConfigurationError
+from metric_providers.cpu.utilization.procfs.system.provider import calculate_cpu_utilization
 from lib.global_config import GlobalConfig
 from lib.utils import get_metric_providers
 
@@ -54,8 +55,8 @@ class PsuEnergyAcXgboostMachineProvider(BaseMetricProvider):
         if not configured_providers['psu_energy_ac_xgboost_machine']['TDP']:
             raise MetricProviderConfigurationError(f"{self._metric_name} provider could not be started.\nPlease set the TDP config option for PsuEnergyAcXgboostMachineProvider in the config.yml")
 
-        if 'cpu_utilization_mach_system' not in configured_providers and 'cpu_utilization_procfs_system' not in configured_providers:
-            raise MetricProviderConfigurationError(f"{self._metric_name} provider could not be started.\nPlease activate a CPU Utilization provider (cpu_utilization_mach_system / cpu_utilization_procfs_system) in the config.yml\n \
+        if 'cpu_utilization_mach_system' not in configured_providers and 'cpu_utilization_procfs_system' not in configured_providers and 'cpu_utilization_win32_system' not in configured_providers:
+            raise MetricProviderConfigurationError(f"{self._metric_name} provider could not be started.\nPlease activate a CPU Utilization provider (cpu_utilization_mach_system / cpu_utilization_procfs_system / cpu_utilization_win32_system) in the config.yml\n \
                 This is required to run PsuEnergyAcXgboostMachineProvider")
 
     def _read_metrics(self):
@@ -65,12 +66,25 @@ class PsuEnergyAcXgboostMachineProvider(BaseMetricProvider):
                 self._filename = self._folder.joinpath('cpu_utilization_procfs_system.log')
             elif self._folder.joinpath('cpu_utilization_mach_system.log').exists():
                 self._filename = self._folder.joinpath('cpu_utilization_mach_system.log')
+            elif self._folder.joinpath('cpu_utilization_win32_system.log').exists():
+                self._filename = self._folder.joinpath('cpu_utilization_win32_system.log')
             else:
-                raise RuntimeError(f"could not find the cpu_utilization_procfs_system.log or cpu_utilization_mach_system.log file in {self._folder}. \
-                    Did you activate the cpu_utilization_mach_system or cpu_utilization_procfs_system in the config.yml too? \
+                raise RuntimeError(f"could not find the cpu_utilization_procfs_system.log, cpu_utilization_mach_system.log or cpu_utilization_win32_system.log file in {self._folder}. \
+                    Did you activate the cpu_utilization_mach_system, cpu_utilization_procfs_system or cpu_utilization_win32_system in the config.yml too? \
                     This is required to run PsuEnergyAcXgboostMachineProvider")
 
-        return super()._read_metrics()
+        # cpu_utilization_procfs_system reports the raw /proc/stat fields with a detail_name column and the
+        # utilization must be derived from them. cpu_utilization_mach_system directly reports the utilization.
+        with open(self._filename, 'r', encoding='utf-8') as file:
+            has_detail_name = len(file.readline().split()) == 3
+        self._metrics = {'time': int, 'value': int, 'detail_name': str} if has_detail_name else {'time': int, 'value': int}
+
+        df = super()._read_metrics()
+
+        if has_detail_name:
+            df = calculate_cpu_utilization(df)
+
+        return df
 
     # Cloud-Energy does only use CPU utilization as an input metric and thus cannot actually suffer from an underflow
     def _check_resolution_underflow(self, df):
@@ -115,7 +129,7 @@ class PsuEnergyAcXgboostMachineProvider(BaseMetricProvider):
 
         # we checked at ingest if it contains NA values. So NA can only occur if group diff resulted in only one value.
         # Since one value is useless for us we drop the row
-        df.dropna(inplace=True)
+        df = df.dropna()
 
         df.value = df.value.astype('int64')
 

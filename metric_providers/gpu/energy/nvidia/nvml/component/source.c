@@ -17,14 +17,11 @@
 // between Threads.
 // in any case, none of these variables should change between threads
 static unsigned int msleep_time=1000;
-static struct timespec offset;
 
 static void output_stats() {
     struct timeval now;
     nvmlReturn_t result;
     unsigned int device_count;
-    nvmlDevice_t device;
-    char name[NVML_DEVICE_NAME_BUFFER_SIZE];
 //    nvmlUtilization_t utilization;
 //    nvmlMemory_t memory;
     unsigned int power_usage;
@@ -43,27 +40,53 @@ static void output_stats() {
         exit(1);
     }
 
+    if (device_count == 0) {
+        fprintf(stderr, "No NVIDIA cards found\n");
+        nvmlShutdown();
+        exit(1);
+    }
+
+    nvmlDevice_t devices[device_count];
+    char names[device_count][NVML_DEVICE_NAME_BUFFER_SIZE];
+
+    for (unsigned int i = 0; i < device_count; i++) {
+        result = nvmlDeviceGetHandleByIndex(i, &devices[i]);
+        if (result != NVML_SUCCESS) {
+            fprintf(stderr, "Failed to get handle for GPU %u: %s\n", i, nvmlErrorString(result));
+            nvmlShutdown();
+            exit(1);
+        }
+        result = nvmlDeviceGetName(devices[i], names[i], sizeof(names[i]));
+        if (result != NVML_SUCCESS) {
+            fprintf(stderr, "Failed to get name for GPU %u: %s\n", i, nvmlErrorString(result));
+            nvmlShutdown();
+            exit(1);
+        }
+    }
+
     while (1) {
-        get_adjusted_time(&now, &offset);
+        get_time(&now);
 
         for (unsigned int i = 0; i < device_count; i++) {
 
-            nvmlDeviceGetHandleByIndex(i, &device);
-            nvmlDeviceGetName(device, name, sizeof(name));
-//            printf("GPU %u: %s\n", i, name);
-
-//            nvmlDeviceGetUtilizationRates(device, &utilization);
+//            nvmlDeviceGetUtilizationRates(devices[i], &utilization);
 //            printf("  Utilization: %u%%\n", utilization.gpu);
 
-//            nvmlDeviceGetMemoryInfo(device, &memory);
+//            nvmlDeviceGetMemoryInfo(devices[i], &memory);
 //            printf("  Memory: %llu MiB / %llu MiB\n", memory.used / 1024 / 1024, memory.total / 1024 / 1024);
 
-//            nvmlDeviceGetEnforcedPowerLimit(device, &power_limit); // mW
+//            nvmlDeviceGetEnforcedPowerLimit(devices[i], &power_limit); // mW
 
-            nvmlDeviceGetPowerUsage(device, &power_usage);         // mW
-            printf("%ld%06ld %u \"%s-%u\"\n", now.tv_sec, now.tv_usec, power_usage, name, i);
+            result = nvmlDeviceGetPowerUsage(devices[i], &power_usage); // mW
+            if (result != NVML_SUCCESS) {
+                fprintf(stderr, "Failed to get power usage for GPU %u (%s): %s\n", i, names[i], nvmlErrorString(result));
+                nvmlShutdown();
+                exit(1);
+            }
+            printf("%ld%06ld %u \"%s-%u\"\n", now.tv_sec, now.tv_usec, power_usage, names[i], i);
 
         }
+        fflush(stdout); // write the complete sample in one write() call
         usleep(msleep_time*1000);
     }
 
@@ -97,8 +120,21 @@ static int check_system() {
 
     }
 
-    nvmlDeviceGetHandleByIndex(0, &device);
-    nvmlDeviceGetPowerUsage(device, &power_usage);
+    // All cards are read during the measurement, so all of them must support power readings
+    for (unsigned int i = 0; i < device_count; i++) {
+        result = nvmlDeviceGetHandleByIndex(i, &device);
+        if (result != NVML_SUCCESS) {
+            fprintf(stderr, "Failed to get handle for GPU %u: %s\n", i, nvmlErrorString(result));
+            nvmlShutdown();
+            exit(1);
+        }
+        result = nvmlDeviceGetPowerUsage(device, &power_usage);
+        if (result != NVML_SUCCESS) {
+            fprintf(stderr, "Failed to get power usage for GPU %u: %s\n", i, nvmlErrorString(result));
+            nvmlShutdown();
+            exit(1);
+        }
+    }
     nvmlShutdown();
 
     return 0;
@@ -112,7 +148,7 @@ int main(int argc, char **argv) {
     static struct option long_options[] =
     {
         {"help", no_argument, NULL, 'h'},
-        {"interval", no_argument, NULL, 'i'},
+        {"interval", required_argument, NULL, 'i'},
         {"check", no_argument, NULL, 'c'},
         {NULL, 0, NULL, 0}
     };
@@ -143,7 +179,8 @@ int main(int argc, char **argv) {
         exit(check_system());
     }
 
-    get_time_offset(&offset);
+    static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
+    setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
     output_stats();
 

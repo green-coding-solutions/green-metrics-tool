@@ -1,0 +1,13 @@
+---
+name: Include GMT helper (variable)
+author: Arne Tarara
+description: Loads the playwright helper through !include-gmt-helper
+
+compose-file: !include-gmt-helper __GMT_VAR_HELPER__
+
+flow:
+  - name: Stress
+    container: gmt-playwright-nodejs
+    commands:
+      - type: console
+        command: echo 1

@@ -45,6 +45,13 @@ class SchemaChecker():
             raise SchemaError(f"Regex {value} did not have two capture groups that capture TIMESTAMP_IN_MICRO_OR_NANOSECONDS and NUMERIC_VALUE")
         return value
 
+    def is_non_negative_integer(self, value):
+        # Custom metric values are parsed as int64 and stored as bigint, so a default must be one too.
+        # bool is a subclass of int in Python and must be rejected explicitly
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2**63 - 1:
+            raise SchemaError(f"Default value '{value}' for custom metric must be a non-negative integer that fits into a bigint (0 to {2**63 - 1})")
+        return value
+
 
     def contains_no_invalid_chars(self, value):
         bad_values = re.findall(r'(\.\.|\$|\'|"|`|!)', value)
@@ -109,6 +116,27 @@ class SchemaChecker():
 
         return value
 
+    def validate_volumes(self, value):
+        # Top-level volumes can be a single volume name or a dict of volume names.
+        # Volume names are used to create ephemeral docker volumes and thus must be strict
+        if isinstance(value, str):
+            self.is_valid_string(value)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise SchemaError(f"volume name '{key}' must be a string")
+                self.is_valid_string(key)
+                if item is None:
+                    continue
+                if not isinstance(item, dict):
+                    raise SchemaError(f"volume '{key}' must either have no value or a dictionary as value")
+                if 'external' in item and not isinstance(item['external'], bool):
+                    raise SchemaError(f"volumes modifier 'external' of volume '{key}' must be boolean")
+        else:
+            raise SchemaError("'volumes' should be a string or a dictionary")
+
+        return value
+
     def check_usage_scenario(self, usage_scenario):
         # Anything with Optional() is not needed, but if it exists must conform to the definition specified
         usage_scenario_schema = Schema({
@@ -123,6 +151,7 @@ class SchemaChecker():
                     'unit': And(str, Use(self.not_empty), Use(self.no_newlines)),
                     Optional('regex'): And(str, Use(self.not_empty), Use(self.regex_has_two_groups)),
                     Optional('sci'): bool,
+                    Optional('default'): Use(self.is_non_negative_integer),
                 },
             },
 
@@ -274,6 +303,9 @@ class SchemaChecker():
         # it will not know how to handle the value passed when it could be either a dict or list
         if 'networks' in usage_scenario:
             self.validate_networks_no_invalid_chars(usage_scenario['networks'])
+
+        if 'volumes' in usage_scenario:
+            self.validate_volumes(usage_scenario['volumes'])
 
         known_container_names = []
         for service_name, service in usage_scenario.get('services', {}).items():

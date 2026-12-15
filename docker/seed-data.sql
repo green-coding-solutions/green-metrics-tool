@@ -24,7 +24,7 @@ VALUES (
             "is_super_user": true,
             "updateable_settings": [
                 "measurement.dev_no_sleeps",
-                "measurement.skip_optimizations",
+                "measurement.optimizations",
                 "measurement.dev_no_container_dependency_collection",
                 "measurement.disabled_metric_providers",
                 "measurement.flow_process_duration",
@@ -63,6 +63,7 @@ VALUES (
                 "/v1/measurements/single/{run_id}",
                 "/v1/diff",
                 "/v2/run/{run_id}",
+                "/v1/logs/{run_id}",
                 "/v1/optimizations/{run_id}",
                 "/v1/watchlist",
                 "/v1/badge/single/{run_id}",
@@ -71,12 +72,14 @@ VALUES (
                 "/v2/timeline",
                 "/v1/ci/measurement/add",
                 "/v1/ci/measurements",
+                "/v2/ci/measurements",
                 "/v1/ci/badge/get",
                 "/v1/ci/runs",
                 "/v1/ci/repositories",
                 "/v1/ci/stats",
-                "/v2/ci/measurement/add",
+                "/v2/ci/stats",
                 "/v3/ci/measurement/add",
+                "/v4/ci/measurement/add",
                 "/v1/runs/add",
                 "/v1/user/settings",
                 "/v1/user/setting",
@@ -85,7 +88,7 @@ VALUES (
                 "/v1/cluster/status/history",
                 "/v1/carbondb/insights",
                 "/v1/hog/insights",
-                "/v2/carbondb/add",
+                "/v3/carbondb/add",
                 "/v2/carbondb",
                 "/v2/carbondb/filters",
                 "/v2/hog/add",
@@ -112,13 +115,14 @@ VALUES (
                 "commit-variance",
                 "tag-variance",
                 "statistical-significance"
-            ]
+            ],
+            "priority": 0
         },
         "machines": [1],
         "measurement": {
             "quotas": {},
             "dev_no_sleeps": false,
-            "skip_optimizations": false,
+            "optimizations": false,
             "dev_no_container_dependency_collection": false,
             "allowed_volume_mounts": [],
             "dev_no_system_checks": false,
@@ -178,7 +182,8 @@ VALUES (
             }
         },
         "jobs": {
-            "schedule_modes": []
+            "schedule_modes": [],
+            "priority": 0
         },
         "machines": [],
         "measurement": {
