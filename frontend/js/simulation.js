@@ -470,7 +470,7 @@ const buildMiniLineOptions = (seriesData, unit, lineColor) => ({
     },
     series: [{
         type: 'line',
-        // see stats.js displayTimelineCharts(): smoothing and drawing every point is too slow for long runs
+        // see stats.js renderTimelineChart(): smoothing and drawing every point is too slow for long runs
         smooth: false,
         sampling: 'lttb',
         symbol: 'none',
@@ -966,7 +966,7 @@ const renderSimulationChart = (
                 name: providerLabel,
                 type: 'line',
                 smooth: false,
-                sampling: 'lttb', // see stats.js displayTimelineCharts()
+                sampling: 'lttb', // see stats.js renderTimelineChart()
                 symbol: 'none',
                 lineStyle: { color: SIMULATION_CHART_COLORS.provider, width: 2 },
                 areaStyle: {
@@ -981,7 +981,7 @@ const renderSimulationChart = (
                 name: emissionLabel,
                 type: 'line',
                 smooth: false,
-                sampling: 'lttb', // see stats.js displayTimelineCharts()
+                sampling: 'lttb', // see stats.js renderTimelineChart()
                 symbol: 'none',
                 lineStyle: {
                     color: SIMULATION_CHART_COLORS.emission,

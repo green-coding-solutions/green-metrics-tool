@@ -8,7 +8,7 @@ import pprint
 
 from pydantic_core import from_json, to_json
 
-from fastapi import APIRouter, Response, Depends, HTTPException, Request
+from fastapi import APIRouter, Response, Depends, HTTPException, Request, Query
 from fastapi.responses import JSONResponse
 import anybadge
 
@@ -662,10 +662,31 @@ async def get_measurement_metrics(run_id: str, user: User = Depends(authenticate
 
 # This route gets the measurements to be displayed in a timeline chart
 # Without metric it returns all metrics of the run at once. This can be a very large response for long runs
+#
+# With buckets (and a metric) the time range is split into that many buckets and every series returns at most
+# the first, last, smallest and biggest value of each bucket (M4 downsampling). A line chart that is not wider than
+# the number of buckets in pixels looks the same as with all values. start_time and end_time (in us) restrict
+# the time range, so the frontend can fetch the details of a zoomed-in window.
+# If no series has more than 4 * buckets values in the range all values are returned.
+# The rows then carry a sixth column time_delta: the time in us since the previous value of the series in the whole run.
+# The frontend needs it to convert energy to power, as it cannot derive it from a downsampled selection
 @router.get('/v1/measurements/single/{run_id}')
-async def get_measurements_single(run_id: str, user: User = Depends(authenticate), metric: str | None = None) -> dict[str, Any]:
+async def get_measurements_single(
+    run_id: str,
+    user: User = Depends(authenticate),
+    metric: str | None = None,
+    buckets: Annotated[int | None, Query(ge=1, le=10_000)] = None,
+    start_time: int | None = None,
+    end_time: int | None = None,
+) -> dict[str, Any]:
     if run_id is None or not is_valid_uuid(run_id):
         raise HTTPException(status_code=422, detail='Run ID is not a valid UUID or empty')
+
+    if buckets is not None:
+        return get_measurements_downsampled(run_id, user, metric, buckets, start_time, end_time)
+
+    if start_time is not None or end_time is not None:
+        raise HTTPException(status_code=422, detail='start_time and end_time can only be used together with buckets')
 
     query = '''
             SELECT
@@ -694,6 +715,128 @@ async def get_measurements_single(run_id: str, user: User = Depends(authenticate
         return Response(status_code=204) # No-Content
 
     return {'success': True, 'data': data}
+
+def get_measurements_downsampled(run_id, user, metric, buckets, start_time, end_time):
+    if metric is None:
+        raise HTTPException(status_code=422, detail='buckets can only be used together with metric')
+    if (start_time is None) != (end_time is None):
+        raise HTTPException(status_code=422, detail='start_time and end_time must be given together')
+    if start_time is not None and start_time > end_time:
+        raise HTTPException(status_code=422, detail='start_time must not be after end_time')
+
+    has_window = start_time is not None
+    window_filter = 'AND mv.time BETWEEN %s AND %s' if has_window else ''
+    window_params = (start_time, end_time) if has_window else ()
+
+    # the series of the metric that the user may see. All following queries only touch these
+    series_cte = '''
+        series AS (
+            SELECT mm.id, mm.detail_name, mm.metric, mm.unit
+            FROM measurement_metrics AS mm
+            JOIN runs AS r ON mm.run_id = r.id
+            WHERE
+                (TRUE = %s OR r.user_id = ANY(%s::int[]) or r.public = TRUE)
+                AND mm.run_id = %s
+                AND mm.metric = %s
+        )
+    '''
+    series_params = (user.is_super_user(), user.visible_users(), run_id, metric)
+
+    # the previous value can lie outside the window or the selection. The primary key (measurement_metric_id, time)
+    # makes this a single index lookup per returned row
+    time_delta_column = '''
+        {time} - (
+            SELECT prev.time FROM measurement_values AS prev
+            WHERE prev.measurement_metric_id = {series_id} AND prev.time < {time}
+            ORDER BY prev.time DESC LIMIT 1
+        ) AS time_delta
+    '''
+
+    max_count = DB().fetch_one(f'''
+        WITH {series_cte}
+        SELECT COALESCE(MAX(cnt), 0) FROM (
+            SELECT COUNT(*) AS cnt
+            FROM series
+            JOIN measurement_values AS mv ON mv.measurement_metric_id = series.id
+            WHERE TRUE {window_filter}
+            GROUP BY series.id
+        ) AS counts
+    ''', params=series_params + window_params)[0]
+
+    if max_count == 0:
+        return Response(status_code=204) # No-Content
+
+    if max_count <= 4 * buckets:
+        downsampled = False
+        query = f'''
+            WITH {series_cte}
+            SELECT
+                series.detail_name, mv.time, series.metric, mv.value, series.unit,
+                {time_delta_column.format(time='mv.time', series_id='series.id')}
+            FROM series
+            JOIN measurement_values AS mv ON mv.measurement_metric_id = series.id
+            WHERE TRUE {window_filter}
+            ORDER BY series.metric ASC, series.detail_name ASC, mv.time ASC
+        '''
+        params = series_params + window_params
+    else:
+        downsampled = True
+        if has_window:
+            bounds_cte = 'bounds AS (SELECT %s::bigint AS t0, %s::bigint + 1 AS t1)'
+            bounds_params = (start_time, end_time)
+        else:
+            # first and last value of all series straight from the primary key index. The buckets are the same for all series
+            bounds_cte = '''
+                bounds AS (
+                    SELECT MIN(edge.time) AS t0, MAX(edge.time) + 1 AS t1
+                    FROM series, LATERAL (
+                        (SELECT time FROM measurement_values WHERE measurement_metric_id = series.id ORDER BY time ASC LIMIT 1)
+                        UNION ALL
+                        (SELECT time FROM measurement_values WHERE measurement_metric_id = series.id ORDER BY time DESC LIMIT 1)
+                    ) AS edge
+                )
+            '''
+            bounds_params = ()
+
+        # A single pass with a hash aggregate. Comparing arrays is lexicographic, so MIN(ARRAY[time, value]) is the
+        # first row of a bucket and MIN(ARRAY[value, time]) is the smallest value with its time
+        query = f'''
+            WITH {series_cte},
+            {bounds_cte},
+            bucketed AS (
+                SELECT
+                    mv.measurement_metric_id AS series_id,
+                    MIN(ARRAY[mv.time, mv.value]) AS p_first,
+                    MAX(ARRAY[mv.time, mv.value]) AS p_last,
+                    MIN(ARRAY[mv.value, mv.time]) AS p_min,
+                    MAX(ARRAY[mv.value, mv.time]) AS p_max
+                FROM measurement_values AS mv, bounds
+                WHERE mv.measurement_metric_id IN (SELECT id FROM series) {window_filter}
+                GROUP BY mv.measurement_metric_id, width_bucket(mv.time, bounds.t0, bounds.t1, %s)
+            ),
+            picked AS (
+                SELECT DISTINCT bucketed.series_id, point.time, point.value
+                FROM bucketed, LATERAL (VALUES
+                    (p_first[1], p_first[2]),
+                    (p_last[1], p_last[2]),
+                    (p_min[2], p_min[1]),
+                    (p_max[2], p_max[1])
+                ) AS point(time, value)
+            )
+            SELECT
+                series.detail_name, picked.time, series.metric, picked.value, series.unit,
+                {time_delta_column.format(time='picked.time', series_id='picked.series_id')}
+            FROM picked
+            JOIN series ON series.id = picked.series_id
+            ORDER BY series.metric ASC, series.detail_name ASC, picked.time ASC
+        '''
+        params = series_params + bounds_params + window_params + (buckets, )
+
+    data = DB().fetch_all(query, params=params)
+    if data is None or data == []:
+        return Response(status_code=204) # No-Content
+
+    return {'success': True, 'data': data, 'downsampled': downsampled}
 
 @router.get('/v1/timeline', deprecated=True)
 async def get_timeline_stats(
