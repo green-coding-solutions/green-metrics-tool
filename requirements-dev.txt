@@ -2,6 +2,6 @@
 pydantic==2.14.4
 pylint==4.2.0
 pytest-randomly==5.1.0
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 pytest-playwright==0.10.0
 pytest-rerunfailures==16.7
