@@ -20,6 +20,15 @@ def derive_sci_metrics(usage_scenario):
     return sci_metrics
 
 
+def derive_custom_metric_defaults(usage_scenario):
+    # Same as derive_sci_metrics(), but for the optional 'default' value of a custom metric
+    custom_metric_defaults = {}
+    for key, custom_metric in (usage_scenario or {}).get('custom_metrics', {}).items():
+        if custom_metric.get('default') is not None:
+            custom_metric_defaults[f"custom_{key}"] = {'value': custom_metric['default'], 'unit': custom_metric['unit']}
+    return custom_metric_defaults
+
+
 def rebuild_phase_stats(run_id):
     query = '''
         SELECT id, measurement_config, usage_scenario
@@ -37,7 +46,7 @@ def rebuild_phase_stats(run_id):
     # exist twice, the [RUNTIME] phase would be summed up over the duplicates and the API would mix both rows
     DB().query('DELETE FROM phase_stats WHERE run_id = %s', params=(run_id, ))
 
-    build_and_store_phase_stats(run_id, data['measurement_config']['sci'], derive_sci_metrics(data['usage_scenario']))
+    build_and_store_phase_stats(run_id, data['measurement_config']['sci'], derive_sci_metrics(data['usage_scenario']), derive_custom_metric_defaults(data['usage_scenario']))
 
 
 if __name__ == '__main__':

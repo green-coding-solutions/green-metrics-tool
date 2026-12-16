@@ -1,10 +1,11 @@
 import time
 from datetime import date
+from typing import Any
 
 from fastapi import APIRouter
 from fastapi import Request, Response, Depends, HTTPException
 
-from api.api_helpers import authenticate, get_connecting_ip, CustomORJSONResponse, FUTURE_TIMESTAMP_TOLERANCE_S
+from api.api_helpers import authenticate, get_connecting_ip, FUTURE_TIMESTAMP_TOLERANCE_S
 from api.object_specifications import EnergyData
 
 from lib.global_config import GlobalConfig
@@ -14,11 +15,11 @@ from lib.db import DB
 router = APIRouter()
 
 @router.post('/v1/carbondb/add')
-async def add_carbondb_deprecated():
+async def add_carbondb_deprecated() -> Response:
     return Response("This endpoint is not supported anymore. Please migrate to /v3/carbondb/add !", status_code=410)
 
 @router.post('/v2/carbondb/add')
-async def add_carbondb_v2_deprecated():
+async def add_carbondb_v2_deprecated() -> Response:
     return Response("This endpoint is not supported anymore. Carbon is now split into operational and embodied carbon, and embodied carbon is mandatory. Please migrate to /v3/carbondb/add !", status_code=410)
 
 @router.post('/v3/carbondb/add')
@@ -26,7 +27,7 @@ async def add_carbondb(
     request: Request,
     energydata: EnergyData,
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> Response:
 
     merge_window_max = GlobalConfig().config['cluster']['carbondb_merge_window_days']
     current_time_us = int(time.time_ns()  / 1e3)
@@ -64,7 +65,7 @@ async def add_carbondb(
 
 
 @router.get('/v1/carbondb/')
-async def get_carbondb_deprecated():
+async def get_carbondb_deprecated() -> Response:
     return Response("This endpoint is not supported anymore. Please migrate to /v2/carbondb/ !", status_code=410)
 
 @router.get('/v2/carbondb')
@@ -77,7 +78,7 @@ async def carbondb_get(
     machines_include: str | None = None, machines_exclude: str | None = None,
     sources_include: str | None = None, sources_exclude: str | None = None,
     users_include: str | None = None, users_exclude: str | None = None,
-    ):
+    ) -> dict[str, Any]:
 
     params = []
 
@@ -202,13 +203,13 @@ async def carbondb_get(
     """
     data = DB().fetch_all(query, params)
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @router.get('/v2/carbondb/filters')
 async def carbondb_get_filters(
     user: User = Depends(authenticate)
-    ):
+    ) -> dict[str, Any]:
 
     results = {}
     elements = ['type', 'tag', 'machine', 'project', 'source']
@@ -221,10 +222,10 @@ async def carbondb_get_filters(
     visible_users = DB().fetch_one(query, (user.is_super_user(), user.visible_users()))[0]
 
 
-    return CustomORJSONResponse({'success': True, 'data': {'types': results['types'], 'tags': results['tags'], 'machines': results['machines'], 'projects': results['projects'], 'sources': results['sources'], 'users': visible_users}})
+    return {'success': True, 'data': {'types': results['types'], 'tags': results['tags'], 'machines': results['machines'], 'projects': results['projects'], 'sources': results['sources'], 'users': visible_users}}
 
 @router.get('/v1/carbondb/insights')
-async def get_insights(user: User = Depends(authenticate)):
+async def get_insights(user: User = Depends(authenticate)) -> dict[str, Any]:
 
     query = '''
             SELECT COUNT(id), DATE(MIN(date))
@@ -238,4 +239,4 @@ async def get_insights(user: User = Depends(authenticate)):
     if data is None:
         return Response(status_code=204) # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}

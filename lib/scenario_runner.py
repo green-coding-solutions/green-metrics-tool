@@ -2866,7 +2866,7 @@ class ScenarioRunner:
                     continue
                 if not isinstance(matches[0], tuple) or len(matches[0]) != 2:
                     self._append_and_print_warning(f"Capturing regex for custom metric {key} did not result in two capture groups. Must be a timestamp and value pair. Resulting capture groups are: {matches}. Regex was: {custom_metric['regex']}")
-                    return
+                    continue # other custom metrics in the same stdout must still be parsed
 
                 try:
                     df = pandas.DataFrame(matches, columns=['time', 'value'])
@@ -2874,7 +2874,7 @@ class ScenarioRunner:
                     df['value'] = df['value'].astype('int64') # guards from regexes that try to match string or similar
                 except ValueError as exc:
                     self._append_and_print_warning(f"Parsing time / value for custom metric from stdout failed: {exc}")
-                    return
+                    continue # other custom metrics in the same stdout must still be parsed
 
                 df['metric'] = key
                 df['detail_name'] = container_name
@@ -2959,6 +2959,10 @@ class ScenarioRunner:
         for metric_name, custom_metric in self.__custom_metrics.items():
             if custom_metric.get('data', pandas.DataFrame()).empty:
                 metric_original_name = metric_name[7:]
+                if custom_metric.get('default') is not None:
+                    # no warning on purpose: phase_stats fills in the default value for every phase without data
+                    print(f"Custom metric '{metric_original_name}' yielded no results to import. Default value {custom_metric['default']} will be used in all phases")
+                    continue
                 self._append_and_print_warning(f"Custom metric '{metric_original_name}' yielded no results to import. Please check your regex and / or check if you turned of log_stdout in the usage_scenario.yml")
                 continue
 
@@ -3172,7 +3176,11 @@ class ScenarioRunner:
         # get all the metrics from the measurements table grouped by metric
         # loop over them issuing separate queries to the DB
         from tools.phase_stats import build_and_store_phase_stats # pylint: disable=import-outside-toplevel
-        build_and_store_phase_stats(self._run_id, self._sci, self.__sci_metrics.copy())
+        custom_metric_defaults = {
+            key: {'value': custom_metric['default'], 'unit': custom_metric['unit']}
+            for key, custom_metric in self.__custom_metrics.items() if custom_metric.get('default') is not None
+        }
+        build_and_store_phase_stats(self._run_id, self._sci, self.__sci_metrics.copy(), custom_metric_defaults)
 
     def _store_cumulative_run_logs(self):
         """
