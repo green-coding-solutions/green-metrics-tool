@@ -13,7 +13,6 @@ import shutil
 import subprocess
 
 from copy import deepcopy
-from pathlib import Path
 
 from lib import error_helpers
 from lib import host_platform
@@ -74,8 +73,8 @@ class ShellScenarioRunner(ScenarioRunner):
     def _checkout_repository(self):
         print('Skipping repository checkout in shell mode')
         # pylint: disable=no-member,attribute-defined-outside-init # pylint cannot resolve the name mangled attributes of the parent class
-        self._ScenarioRunner__clean_uri = self._uri
-        self._ScenarioRunner__working_folder = self._repo_folder = Path(self._uri).resolve(strict=True)
+        self._ScenarioRunner__working_folder = self._repo_folder = self._uri.resolve(strict=True)
+        self._ScenarioRunner__clean_uri = str(self._repo_folder)
         self._branch = '[SHELL]'
 
     def _load_yml_file(self):

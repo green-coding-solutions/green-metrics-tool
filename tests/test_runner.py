@@ -54,7 +54,8 @@ def test_uri_local_dir():
     filename_in_db = utils.get_run_data(run_name)['filename']
     assert filename_in_db == filename, Tests.assertion_info(f"filename: {filename}", filename_in_db)
     uri_in_db = utils.get_run_data(run_name)['uri']
-    assert uri_in_db == GMT_DIR, Tests.assertion_info(f"uri: {GMT_DIR}", uri_in_db)
+    expected_uri = str(Path(GMT_DIR).resolve(strict=True))
+    assert uri_in_db == expected_uri, Tests.assertion_info(f"uri: {expected_uri}", uri_in_db)
     assert ps.stderr == '', Tests.assertion_info('no errors', ps.stderr)
 
     # also check that the tmp folder was deleted locally
@@ -75,12 +76,14 @@ def test_uri_local_dir_is_stored_normalized(uri):
         context.run_until('initialize_run')
 
     uri_in_db = DB().fetch_one('SELECT uri FROM runs WHERE id = %s', params=(runner._run_id,))[0]
-    assert uri_in_db == GMT_DIR, Tests.assertion_info(f"uri: {GMT_DIR}", uri_in_db)
+    expected_uri = str(Path(GMT_DIR).resolve(strict=True))
+    assert uri_in_db == expected_uri, Tests.assertion_info(f"uri: {expected_uri}", uri_in_db)
 
 def test_uri_local_dir_missing():
-    # local folders are resolved when the ScenarioRunner is created, so a missing one fails right away
+    runner = ScenarioRunner(uri='/tmp/missing', uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_no_sleeps=True, dev_cache_build=True, dev_no_save=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+
     with pytest.raises(FileNotFoundError) as e:
-        ScenarioRunner(uri='/tmp/missing', uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_no_sleeps=True, dev_cache_build=True, dev_no_save=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+        runner.run()
 
 
     expected_exception = f"[Errno 2] No such file or directory: '{os.path.realpath('/tmp/missing')}'"
