@@ -1056,7 +1056,7 @@ class ScenarioRunner:
             UPDATE runs
             SET containers = %s
             WHERE id = %s
-            """, params=(json.dumps(containers), self._run_id))
+            """, params=(json.dumps(utils.filter_sensitive_data_structure(containers)), self._run_id))
 
     def _check_running_containers(self, step_description: str):
         for container_info in self.__containers.values():

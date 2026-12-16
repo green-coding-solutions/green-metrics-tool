@@ -730,6 +730,25 @@ def test_usage_scenario_secret_variable_replaced_but_never_stored_in_plaintext()
     assert secret_value not in json.dumps(usage_scenario)
     assert secret_value not in json.dumps(runner_arguments)
 
+def test_usage_scenario_secret_variable_is_redacted_from_stored_containers():
+
+    secret_value = 'my-super-secret-password'
+
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/volume_with_secret_variable.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True, usage_scenario_variables={'__GMT_VAR_SECRET_PASSWORD__': secret_value})
+
+    with Tests.RunUntilManager(runner) as context:
+        context.run_until('check_process_returncodes')
+
+        # docker must still get the real value
+        targets = [mount['target'] for mount in runner._ScenarioRunner__service_mounts['test-container']]
+        assert f"/tmp/{secret_value}" in targets, targets
+
+    containers = DB().fetch_one('SELECT containers FROM runs WHERE id = %s', params=(runner._run_id,))[0]
+
+    assert secret_value not in json.dumps(containers)
+    targets = [mount['target'] for container in containers.values() for mount in container['mounts']]
+    assert f"/tmp/{utils.REDACTED}" in targets, targets
+
 def test_usage_scenario_secret_variable_accepts_already_encrypted_value():
 
     secret_value = 'my-super-secret-password'
