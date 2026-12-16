@@ -13,6 +13,7 @@ import yaml
 
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
+from unittest.mock import MagicMock
 
 from lib.encryption import ENCRYPTED_VALUE_PREFIX, decrypt_data, encrypt_data
 from lib.log_types import LogType
@@ -71,6 +72,29 @@ def test_uri_local_dir_missing():
 
     assert expected_exception == str(e.value),\
         Tests.assertion_info(f"Exception: {expected_exception}", str(e.value))
+
+# Malformed data in one provider must not keep the other providers from being stopped and imported
+def test_stop_metric_providers_continues_on_malformed_data():
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+
+    broken_provider = MagicMock()
+    broken_provider.get_stderr.return_value = ''
+    broken_provider.stop_profiling.side_effect = RuntimeError('Killed the process')
+    broken_provider.read_metrics.side_effect = ValueError('contained NA values')
+
+    working_provider = MagicMock()
+    working_provider.get_stderr.return_value = ''
+    working_provider.read_metrics.return_value = [] # no sub metrics
+
+    runner._ScenarioRunner__metric_providers.extend([broken_provider, working_provider])
+
+    with pytest.raises(RuntimeError) as e:
+        runner._stop_metric_providers()
+
+    assert 'Killed the process' in str(e.value)
+    assert 'contained NA values' in str(e.value)
+    working_provider.stop_profiling.assert_called_once()
+    working_provider.read_metrics.assert_called_once()
 
 def test_git_environment_without_ssh_private_key():
     runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_save=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True, dev_no_system_checks=['check_steal_time'])

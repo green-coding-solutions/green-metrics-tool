@@ -415,6 +415,21 @@ def test_stop_profiling_waits_for_last_sample(tmp_path):
     assert Path(obj._filename).read_text(encoding='utf-8') == 'first\nlast\n'
     assert obj.has_started() is False
 
+# The log is read directly after a failed stop. So the provider must really be gone when stop_profiling raises
+def test_stop_profiling_waits_for_termination_after_sigkill(tmp_path):
+    script = _create_script(tmp_path / 'provider', 'trap "" TERM\necho first\nwhile true; do sleep 0.05; done')
+    obj = ScriptProvider(script, tmp_path)
+    obj.start_profiling()
+    _wait_for_content(obj._filename, 'first')
+
+    ps = obj._ps
+    original_wait = ps.wait
+    with patch.object(ps, 'wait', side_effect=lambda timeout: original_wait(timeout=min(timeout, 1))): # shorten the 10 s grace period
+        with pytest.raises(RuntimeError, match='with SIGKILL'):
+            obj.stop_profiling()
+
+    assert ps.returncode == -signal.SIGKILL # only set if the process was waited for. Do not use poll() here, as it would reap the process itself
+
 def test_start_profiling_passes_arguments_unaltered(tmp_path):
     script = _create_script(tmp_path / 'folder with spaces', 'printf "%s\\n" "$@" END\nsleep 60')
     obj = ScriptProvider(script, tmp_path, extra_switches=['-f', 'Package id 0', "$(id) > 'x'; *"])
