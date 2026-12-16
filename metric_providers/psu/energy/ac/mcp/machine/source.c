@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -7,6 +8,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/time.h>
 #include <time.h>
 #include <stdbool.h>
@@ -25,10 +27,6 @@
 
 // we read both channels in one frame here, so 8 byte
 const unsigned char f511_read_active_power[] = { 0x41, 0x0, 0x16, 0x4E, 8 };
-// read both import-active energy counters in one frame here, so 16 byte
-const unsigned char f511_read_import_active_energy[] = { 0x41, 0x00, 0x2E, 0x4E, 16 };
-// read system configuration register
-const unsigned char f511_read_system_configuration[] = { 0x41, 0x00, 0xA0, 0x4E, 4 };
 // read Range1 (0x00AE) and Range2 (0x00BE) in separate frames
 const unsigned char f511_read_range1[] = { 0x41, 0x00, 0xAE, 0x4E, 4 };
 const unsigned char f511_read_range2[] = { 0x41, 0x00, 0xBE, 0x4E, 4 };
@@ -41,17 +39,20 @@ const unsigned char f511_read_range2[] = { 0x41, 0x00, 0xBE, 0x4E, 4 };
 // the accumulation interval is 2^N*(1/f). f is typically 50 Hz. So N=1 would equal to 40ms max resolution
 // although 2^0 can be technically set we see that the powerfactor then gets calculated wrongly and
 // sometimes even a negative active power will be reported. This seems to be an undersampling issue.
-// setting N = 1 should be the smallest value
+// setting N = 1 should be the smallest value. We set N = 1 for -i 40 and N = 2 for -i 80
 // factory default is N = 4. It is unclear if this has any accuracy benefit since it was used in factory calibration.
 
-// 0x41 instructs to set address pointer for next command; 00A8 is regi register for Accumulation Interval
-const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x01, 0x00 };  // N = 1
-// const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x02, 0x00 };  // N = 2
-// const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x03, 0x00 };  // N = 3
-// const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x04, 0x00 };  // N = 4 (factory default)
+// The Active Power register only holds the average of the last accumulation interval. To not miss or double count one we
+// read in lock-step with the device: It cannot signal an update, so we poll until the register value changes.
+#define MCP_POLL_PAUSE_US 2000
+// No update within the interval + this margin is a hard error. Must stay well below one interval so no update can be skipped
+#define MCP_UPDATE_MARGIN_US 10000
+// Longest possible accumulation interval is 356 ms (N = 4 at 45 Hz). It might still be running when we set a new N
+#define MCP_SETTLE_US 400000
 
 /* This variable ist just global for consitency with our other metric_provider source files */
-static unsigned int msleep_time=1000;
+static unsigned int msleep_time=80;
+static bool verbose = false;
 
 enum mcp_states { init, wait_ack, get_len, get_data, validate_checksum };
 
@@ -65,18 +66,6 @@ static uint32_t parse_le32(const unsigned char *buf)
         | (uint32_t)buf[0];
 }
 
-static uint64_t parse_le64(const unsigned char *buf)
-{
-    return ((uint64_t)buf[7] << 56)
-        | ((uint64_t)buf[6] << 48)
-        | ((uint64_t)buf[5] << 40)
-        | ((uint64_t)buf[4] << 32)
-        | ((uint64_t)buf[3] << 24)
-        | ((uint64_t)buf[2] << 16)
-        | ((uint64_t)buf[1] << 8)
-        | (uint64_t)buf[0];
-}
-
 int init_serial(const char *port, int baud)
 {
     struct termios tty;
@@ -84,6 +73,14 @@ int init_serial(const char *port, int baud)
 
     fd = open(port, O_RDWR | O_NOCTTY | O_SYNC);
     if (fd < 0) {
+        return -1;
+    }
+
+    // A second process on the same port (e.g. the -c check of another GMT run) would garble our replies and could change N.
+    // flock instead of TIOCEXCL, as the latter does not stop root and this binary runs setuid root
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        fprintf(stderr, "Error. Could not lock %s (%s). Is another MCP provider running?\n", port, strerror(errno));
+        close(fd);
         return -1;
     }
 
@@ -237,67 +234,6 @@ int f511_get_power(uint32_t *ch1, uint32_t *ch2, int fd)
 }
 
 
-int f511_get_energy(uint64_t *ch1, uint64_t *ch2, int fd)
-{
-    int res;
-    unsigned char reply[40];
-
-    res = mcp_cmd((unsigned char *)&f511_read_import_active_energy,
-            sizeof(f511_read_import_active_energy), (unsigned char *)&reply, fd);
-    if (res > 0) {
-        // debug
-        //for (size_t i = 0; i < 16; i++) {
-        //    printf("%02x ", (unsigned char)reply[i]);
-        //}
-        // printf("\n");
-
-        // Important
-        // The reason WHY we need to divide by 2 here is unknown.
-        // When using the Windows tool to check the register the value on our test system is shown at 18-19 for one second interval
-        // However without the divison on our Linux systems we see outputs 36-38 which is pretty much exact twice the power
-        // As said, unknown why that is, but we assume the Windows testing tool from Microchip to be the gold standard.
-        *ch1 = parse_le64(reply) / 2;
-        *ch2 = parse_le64(reply + 8) / 2;
-        return 0;
-    } else {
-        return -1;
-    }
-}
-
-
-int f511_set_energy_counting(int fd, bool enable_energy)
-{
-    unsigned char reply[8];
-    unsigned char write_cmd[] = { 0x41, 0x00, 0xA0, 0x4D, 4, 0x00, 0x00, 0x00, 0x00 };
-    uint32_t system_configuration;
-    int res;
-
-    res = mcp_cmd((unsigned char *)&f511_read_system_configuration,
-            sizeof(f511_read_system_configuration), (unsigned char *)&reply, fd);
-    if (res != 4) {
-        return -1;
-    }
-
-    system_configuration = parse_le32(reply);
-    if (enable_energy) {
-        system_configuration |= (1u << 8) | (1u << 9);
-    } else {
-        system_configuration &= ~((1u << 8) | (1u << 9));
-    }
-
-    write_cmd[5] = system_configuration & 0xFF;
-    write_cmd[6] = (system_configuration >> 8) & 0xFF;
-    write_cmd[7] = (system_configuration >> 16) & 0xFF;
-    write_cmd[8] = (system_configuration >> 24) & 0xFF;
-
-    res = mcp_cmd(write_cmd, sizeof(write_cmd), (unsigned char *)&reply, fd);
-    if (res < 0) {
-        return -1;
-    }
-
-    return 0;
-}
-
 int f511_get_range_registers(uint32_t *range1, uint32_t *range2, int fd)
 {
     int res;
@@ -425,8 +361,45 @@ void f511_check_range_registers(int fd)
     }
 }
 
-int f511_init(const char *port, bool enable_energy)
+static int64_t monotonic_us(void)
 {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+// Polls until the power of channel 1 differs from the supplied one. Then updates power and last_update_us
+// extra_polls is the number of reads that still returned the old value
+static int f511_wait_for_power_update(uint32_t *power, int64_t *last_update_us, unsigned int *extra_polls, int fd)
+{
+    uint32_t power_data[2]; // The MCP has two outlets where you can measure.
+    int64_t now_us;
+
+    *extra_polls = 0;
+    while (1) {
+        if (f511_get_power(&power_data[0], &power_data[1], fd) != 0) {
+            fprintf(stderr, "Error. Could not read MCP power register\n");
+            return -1;
+        }
+        now_us = monotonic_us();
+        if (now_us - *last_update_us > (int64_t)msleep_time * 1000 + MCP_UPDATE_MARGIN_US) {
+            fprintf(stderr, "Error. No update of the MCP power register detected in time. Last update was %" PRId64 " us ago, but interval is %u ms\n", now_us - *last_update_us, msleep_time);
+            return -1;
+        }
+        if (power_data[0] != *power) {
+            *power = power_data[0];
+            *last_update_us = now_us;
+            return 0;
+        }
+        (*extra_polls)++;
+        usleep(MCP_POLL_PAUSE_US);
+    }
+}
+
+int f511_init(const char *port, uint8_t accumulation_interval_n)
+{
+    // 0x41 instructs to set address pointer for next command; 00A8 is regi register for Accumulation Interval
+    unsigned char set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, accumulation_interval_n, 0x00 };
     unsigned char reply[80];
     int res;
     int fd;
@@ -437,8 +410,8 @@ int f511_init(const char *port, bool enable_energy)
         fprintf(stderr, "Error. init_serial was not 0 but %d\n", fd);
         return -1;
     }
-    res = mcp_cmd((unsigned char *)f511_set_accumulation_interval,
-            sizeof(f511_set_accumulation_interval),
+    res = mcp_cmd(set_accumulation_interval,
+            sizeof(set_accumulation_interval),
             (unsigned char *)&reply, fd);
     if(res < 0) {
         fprintf(stderr, "Error. res was not 0 but %d\n", res);
@@ -451,12 +424,6 @@ int f511_init(const char *port, bool enable_energy)
         return -1;
     }
 
-    res = f511_set_energy_counting(fd, enable_energy);
-    if (res < 0) {
-        fprintf(stderr, "Error. Could not %s MCP energy counting\n", enable_energy ? "enable" : "disable");
-        return -1;
-    }
-
     return fd;
 }
 
@@ -466,24 +433,29 @@ int main(int argc, char **argv) {
     bool check_system_flag = false;
     bool dump_range_registers = false;
     bool oneshot = false;
-    bool energy_mode = false;
     struct timeval now;
     int fd;
     int result;
     uint32_t power_data[2]; // The MCP has two outlets where you can measure.
-    uint64_t energy_data[2];
+    int64_t last_update_us;
+    int64_t previous_update_us;
+    unsigned int extra_polls;
+    static const struct option long_options[] = {
+        { "verbose", no_argument, NULL, 'v' },
+        { NULL, 0, NULL, 0 }
+    };
 
 
-    while ((c = getopt (argc, argv, "hi:dceox")) != -1) {
+    while ((c = getopt_long(argc, argv, "hi:dcox", long_options, NULL)) != -1) {
         switch (c) {
         case 'h':
             printf("Usage: %s [-h] [-m]\n\n",argv[0]);
             printf("\t-h      : displays this help\n");
-            printf("\t-i      : specifies the milliseconds sleep time that will be slept between measurements\n");
+            printf("\t-i      : measurement interval in milliseconds. Only 40 and 80 (default) are allowed. Also sets the accumulation interval of the MCP\n");
             printf("\t-c      : check system and exit\n");
-            printf("\t-e      : enable energy counting and read the import-active energy counter\n");
             printf("\t-o      : Output only current value and exit (One-Shot)\n");
             printf("\t-x      : dump Range1 (0x00AE) and Range2 (0x00BE) register contents and exit\n");
+            printf("\t--verbose : print the number of extra polls per line to stderr. For manual runs only: GMT fails a run on any output to stderr\n");
             printf("\n");
             exit(0);
         case 'i':
@@ -492,14 +464,14 @@ int main(int argc, char **argv) {
         case 'c':
             check_system_flag = true;
             break;
-        case 'e':
-            energy_mode = true;
-            break;
         case 'o':
             oneshot = true;
             break;
         case 'x':
             dump_range_registers = true;
+            break;
+        case 'v':
+            verbose = true;
             break;
         default:
             fprintf(stderr,"Unknown option %c\n",c);
@@ -507,10 +479,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (msleep_time != 40 && msleep_time != 80) {
+        fprintf(stderr, "Error. -i must be 40 or 80 but was %u\n", msleep_time);
+        exit(-1);
+    }
+
     static char stdout_buffer[65536]; // fully buffered, as we fflush() once per sample. 64 KiB fit ~600-2000 lines
     setvbuf(stdout, stdout_buffer, _IOFBF, sizeof(stdout_buffer));
 
-    fd = f511_init("/dev/ttyACM0", energy_mode);
+    fd = f511_init("/dev/ttyACM0", msleep_time == 40 ? 1 : 2);
 
     if(fd < 0) {
         fprintf(stderr, "Error. Connection could not be opened\n");
@@ -528,35 +505,36 @@ int main(int argc, char **argv) {
 
     f511_check_range_registers(fd);
 
+    if (!oneshot) {
+        usleep(MCP_SETTLE_US);
+    }
+
+    last_update_us = monotonic_us();
+    result = f511_get_power(&power_data[0], &power_data[1], fd);
+    if(result != 0) {
+        fprintf(stderr, "Error. Result was not 0 but %d\n", result);
+        close(fd);
+        return 1;
+    }
+
     if (oneshot) {
-        if (energy_mode) {
-            result = f511_get_energy(&energy_data[0], &energy_data[1], fd);
-            printf("%" PRIu64 "\n", (uint64_t)(((__uint128_t)energy_data[0] * 1000000u + ((__uint128_t)1 << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
-        } else {
-            result = f511_get_power(&power_data[0], &power_data[1], fd);
-            printf("%" PRIu64 "\n", (uint64_t)(((uint64_t)power_data[0] * 10000u + (1ull << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
-        }
+        printf("%" PRIu64 "\n", (uint64_t)(((uint64_t)power_data[0] * 10000u + (1ull << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
     } else {
         while (1) {
-            if (energy_mode) {
-                result = f511_get_energy(&energy_data[0], &energy_data[1], fd);
-            } else {
-                result = f511_get_power(&power_data[0], &power_data[1], fd);
-            }
+            previous_update_us = last_update_us;
+            result = f511_wait_for_power_update(&power_data[0], &last_update_us, &extra_polls, fd);
             if(result != 0) {
-                fprintf(stderr, "Error. Result was not 0 but %d\n", result);
                 close(fd);
                 return 1;
             }
             get_time(&now);
 
-            if (energy_mode) {
-                printf("%ld%06ld %" PRIu64 "\n", now.tv_sec, now.tv_usec, (uint64_t)(((__uint128_t)energy_data[0] * 1000000u + ((__uint128_t)1 << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
-            } else {
-                printf("%ld%06ld %" PRIu64 "\n", now.tv_sec, now.tv_usec, (uint64_t)(((uint64_t)power_data[0] * 10000u + (1ull << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
-            }
+            printf("%ld%06ld %" PRIu64 "\n", now.tv_sec, now.tv_usec, (uint64_t)(((uint64_t)power_data[0] * 10000u + (1ull << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT));
             fflush(stdout); // write the complete sample in one write() call
-            usleep(msleep_time*1000);
+            if (verbose) {
+                fprintf(stderr, "verbose: %u extra polls, %" PRId64 " us since last update\n", extra_polls, last_update_us - previous_update_us);
+            }
+            usleep(msleep_time*750); // 3/4 of the interval. Then poll. Also early enough for 60 Hz grids (33.3 / 66.7 ms)
         }
     }
 
