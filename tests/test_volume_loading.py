@@ -317,7 +317,7 @@ def test_volume_loading_subdirectories_subdir2():
     assert expect_copied_testfile_4 in run_stdout, Tests.assertion_info(expect_copied_testfile_4, f"expected output not in {run_stdout}")
 
 
-def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_mounts=None, allow_unsafe=False, skip_mount_inspect=False):
+def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_mounts=None, allow_unsafe=False, skip_mount_inspect=False, dev_no_save=True):
     return ScenarioRunner(
         uri=GMT_DIR,
         uri_type='folder',
@@ -326,7 +326,7 @@ def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_m
         dev_no_metrics=True,
         dev_no_phase_stats=True,
         dev_no_sleeps=True,
-        dev_no_save=True,
+        dev_no_save=dev_no_save,
         dev_cache_build=dev_cache_build,
         allow_unsafe=allow_unsafe,
         dev_no_container_dependency_collection=True,
@@ -505,7 +505,7 @@ def _mounted_volume_names(container):
 def test_ephemeral_volume_shared_and_removed(allow_unsafe):
     assert not _ephemeral_volumes(), 'Lingering ephemeral volumes found on system. Cannot execute test safely'
 
-    runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral.yml', allow_unsafe=allow_unsafe)
+    runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral.yml', allow_unsafe=allow_unsafe, dev_no_save=False) # the containers are read from the DB
 
     out = io.StringIO()
     err = io.StringIO()
