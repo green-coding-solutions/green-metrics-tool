@@ -25,8 +25,8 @@ class ContainerMetricProvider(BaseMetricProvider):
         self._cgroup_string_tokens = containers if containers else {}
 
 
-    def _add_extra_switches(self, call_string):
-        return f"{call_string} -s {','.join(self._cgroup_string_tokens.keys())}"
+    def _add_extra_switches(self, cmd):
+        return [*cmd, '-s', ','.join(self._cgroup_string_tokens.keys())]
 
     def add_containers(self, containers):
         self._cgroup_string_tokens.update(containers)

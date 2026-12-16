@@ -73,8 +73,8 @@ class NetworkConnectionsProxyContainerProvider(BaseMetricProvider):
                 '--env', f"NO_PROXY={no_proxy_list}",
                 '--env', f"no_proxy={no_proxy_list}"]
 
-    def _add_extra_switches(self, call_string):
-        return f"{call_string} -d -c {self._conf_file}"
+    def _add_extra_switches(self, cmd):
+        return [*cmd, '-d', '-c', self._conf_file]
 
     def _read_metrics(self):
         with open(self._filename, 'r', encoding='utf-8') as file:

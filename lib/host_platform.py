@@ -155,6 +155,15 @@ def set_nonblocking(pipe):
     os.set_blocking(pipe.fileno(), False)
 
 
+def _wait_after_kill(ps, cmd):
+    # The kill is asynchronous. Without waiting the caller could read the output of the process while it is still being written.
+    # Must be bounded, as a process in uninterruptible sleep does not terminate
+    try:
+        ps.wait(timeout=5)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Process {cmd} with PID {ps.pid} is still running after it was killed. This could lead to corrupted data!") from exc
+
+
 def terminate_process_group(ps, cmd):
     if is_windows():
         print(f"Trying to terminate {cmd} with PID: {ps.pid}")
@@ -166,6 +175,7 @@ def terminate_process_group(ps, cmd):
             ps.wait(timeout=10)
         except subprocess.TimeoutExpired as exc:
             ps.kill()
+            _wait_after_kill(ps, cmd)
             raise RuntimeError(f"Killed the process {cmd}. This could lead to corrupted data!") from exc
         return
 
@@ -177,6 +187,7 @@ def terminate_process_group(ps, cmd):
         ps.wait(timeout=10)
     except subprocess.TimeoutExpired as exc:
         os.killpg(pgid, signal.SIGKILL)
+        _wait_after_kill(ps, cmd)
         raise RuntimeError(f"Killed the process {cmd} with SIGKILL. This could lead to corrupted data!") from exc
 
 

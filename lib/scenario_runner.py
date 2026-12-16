@@ -2920,7 +2920,7 @@ class ScenarioRunner:
 
             try:
                 df = metric_provider.read_metrics()
-            except RuntimeError as exc:
+            except (RuntimeError, ValueError) as exc: # ValueError is raised on malformed data. The other providers must still be stopped and imported
                 errors.append(f"{metric_provider.__class__.__name__} returned error message: {str(exc)}")
                 continue
 

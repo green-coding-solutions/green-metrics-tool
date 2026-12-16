@@ -1,7 +1,5 @@
 import os
-import subprocess
 
-from lib import host_platform
 from metric_providers.base import BaseMetricProvider, MetricProviderConfigurationError
 
 
@@ -10,7 +8,6 @@ class CpuEnergyRaplScaphandreComponentProvider(BaseMetricProvider):
     def __init__(self, sampling_rate, folder, skip_check=False, domains=None):
         allowed_domains = {"cpu_package", "cpu_cores", "cpu_gpu", "dram", "psys"}
         self._disabled_domains = []
-        self._stdout_file = None
 
         if domains:
             for domain, enabled in domains.items():
@@ -45,29 +42,10 @@ class CpuEnergyRaplScaphandreComponentProvider(BaseMetricProvider):
             check_parallel_provider=False,
         )
 
-    def start_profiling(self):
-        call_string = os.path.join(self._current_dir, self._metric_provider_executable)
-        cmd = [call_string, '-i', str(self._sampling_rate)]
+    def _add_extra_switches(self, cmd):
         if self._disabled_domains:
-            cmd.extend(['-x', ','.join(self._disabled_domains)])
-
-        print(' '.join(cmd))
-
-        self._stdout_file = open(self._filename, 'w', encoding='utf-8')  # pylint: disable=consider-using-with
-        self._ps = subprocess.Popen(  # pylint: disable=consider-using-with
-            cmd,
-            stdout=self._stdout_file,
-            stderr=subprocess.PIPE,
-            **host_platform.popen_process_group_kwargs(),
-        )
-        host_platform.set_nonblocking(self._ps.stderr)
-        self._has_started = True
-
-    def stop_profiling(self):
-        super().stop_profiling()
-        if self._stdout_file is not None:
-            self._stdout_file.close()
-            self._stdout_file = None
+            return [*cmd, '-x', ','.join(self._disabled_domains)]
+        return cmd
 
     def _parse_metrics(self, df):
         return df
