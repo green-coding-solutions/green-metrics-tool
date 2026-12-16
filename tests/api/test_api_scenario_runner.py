@@ -486,6 +486,93 @@ def test_measurements_single_filtered_by_metric():
     response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric=does_not_exist", timeout=15)
     assert response.status_code == 204, Tests.assertion_info('success', response.text)
 
+def _measurements_with_time_delta(run_id, metric):
+    # all rows of the metric plus the time since the previous row of the same series, as the buckets mode returns them
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric={metric}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    rows = []
+    previous_time = {}
+    for row in response.json()['data']:
+        previous = previous_time.get(row[0])
+        rows.append(row + [None if previous is None else row[1] - previous])
+        previous_time[row[0]] = row[1]
+    return rows
+
+def test_measurements_single_buckets_returns_all_rows_if_few():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_cpu_energy(run_id)
+    expected = _measurements_with_time_delta(run_id, 'cpu_energy_rapl_msr_component')
+
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric=cpu_energy_rapl_msr_component&buckets=10000", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert response.json()['downsampled'] is False
+    assert response.json()['data'] == expected
+
+def test_measurements_single_buckets_downsampled():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_cpu_energy(run_id)
+    expected = _measurements_with_time_delta(run_id, 'cpu_energy_rapl_msr_component')
+    buckets = 3
+    assert len(expected) > 4 * buckets, 'Test data too small to be downsampled'
+
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric=cpu_energy_rapl_msr_component&buckets={buckets}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert response.json()['downsampled'] is True
+    data = response.json()['data']
+
+    assert len(data) <= 4 * buckets * len({row[0] for row in expected})
+    assert data == sorted(data, key=lambda row: (row[0], row[1]))
+
+    # only real rows with the time delta to their real predecessor, not to the previous returned row
+    expected_by_time = {(row[0], row[1]): row for row in expected}
+    for row in data:
+        assert row == expected_by_time[(row[0], row[1])]
+
+    # the first, last, smallest and biggest value of every series are always part of the selection
+    for detail_name in {row[0] for row in expected}:
+        expected_series = [row for row in expected if row[0] == detail_name]
+        returned_series = [row for row in data if row[0] == detail_name]
+        assert returned_series[0] == expected_series[0]
+        assert returned_series[-1] == expected_series[-1]
+        assert min(row[3] for row in returned_series) == min(row[3] for row in expected_series)
+        assert max(row[3] for row in returned_series) == max(row[3] for row in expected_series)
+
+def test_measurements_single_buckets_time_window():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_cpu_energy(run_id)
+    expected = _measurements_with_time_delta(run_id, 'cpu_energy_rapl_msr_component')
+    times = sorted({row[1] for row in expected})
+    start_time = times[len(times) // 3]
+    end_time = times[2 * len(times) // 3]
+
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric=cpu_energy_rapl_msr_component&buckets=10000&start_time={start_time}&end_time={end_time}", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert response.json()['downsampled'] is False
+    data = response.json()['data']
+    assert data == [row for row in expected if start_time <= row[1] <= end_time]
+    assert data[0][5] is not None, 'The first row of a window must have the time delta to its predecessor outside of the window'
+
+@pytest.mark.parametrize('query', [
+    pytest.param('buckets=10', id='buckets-without-metric'),
+    pytest.param('metric=cpu_energy_rapl_msr_component&start_time=1&end_time=2', id='window-without-buckets'),
+    pytest.param('metric=cpu_energy_rapl_msr_component&buckets=10&start_time=1', id='start-without-end'),
+    pytest.param('metric=cpu_energy_rapl_msr_component&buckets=10&start_time=2&end_time=1', id='start-after-end'),
+    pytest.param('metric=cpu_energy_rapl_msr_component&buckets=0', id='zero-buckets'),
+])
+def test_measurements_single_buckets_invalid(query):
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_cpu_energy(run_id)
+
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?{query}", timeout=15)
+    assert response.status_code == 422, Tests.assertion_info('422', response.text)
+
+def test_measurements_single_buckets_unknown_metric():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_cpu_energy(run_id)
+
+    response = requests.get(f"{API_URL}/v1/measurements/single/{run_id}?metric=does_not_exist&buckets=10", timeout=15)
+    assert response.status_code == 204, Tests.assertion_info('success', response.text)
+
 @pytest.mark.parametrize('spelling', [
     pytest.param(str.upper, id='uppercase'),
     pytest.param(lambda run_id: run_id.replace('-', ''), id='no-hyphens'),
