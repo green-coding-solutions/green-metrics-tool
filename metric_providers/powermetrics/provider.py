@@ -76,11 +76,15 @@ class PowermetricsProvider(BaseMetricProvider):
             # There is really no better way of doing this as of now. Keeping the process id for instance in a hash and
             # killing only that would also fail du to root permissions missing. If we add an /etc/sudoers entry with a
             # wildcard for a PID we open up a security hole. Happy to take suggestions on this one!
+            #
+            # We count again directly before the killall, as other instances might have been started after our init
+            other_instances_running = self._pm_process_count > 0 or self.powermetrics_total_count() > 1
             subprocess.check_output('sudo /usr/bin/killall powermetrics', shell=True, encoding='UTF-8', errors='replace')
             print('Killed powermetrics process with killall!')
-            if self._pm_process_count > 0:
+            if other_instances_running:
                 print('-----------------------------------------------------------------------------------------------------------------')
-                print('This means we will have also killed any other already running powermetrics process. Please restart them if needed!')
+                print('This means we will have also killed any other running powermetrics process. Please restart them if needed!')
+                print('Data that these processes would have collected until they are restarted is lost.')
                 print('-----------------------------------------------------------------------------------------------------------------')
 
         # As killall returns right after sending the SIGKILL we need to wait and make sure that the process
@@ -92,7 +96,7 @@ class PowermetricsProvider(BaseMetricProvider):
             count += 1
             if count >= 60:
                 subprocess.check_output('sudo /usr/bin/killall -9 powermetrics', shell=True, encoding='UTF-8', errors='replace')
-                raise RuntimeError('powermetrics had to be killed with kill -9. Values can not be trusted!')
+                raise RuntimeError('powermetrics had to be killed with kill -9. Values can not be trusted! Any other running powermetrics process was also killed.')
 
         self._ps = None
         self._has_started = False # must be set here also, as the parent method does not complete when we land in the killall fallback
