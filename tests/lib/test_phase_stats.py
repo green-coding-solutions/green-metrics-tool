@@ -101,20 +101,20 @@ def test_phase_stats_single_container():
 
     build_and_store_phase_stats(run_id)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ', params=('004_[RUNTIME]', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ORDER BY metric, detail_name, type', params=('004_[RUNTIME]', ), fetch_mode='dict')
 
     assert len(data) == 3
-    assert data[0]['metric'] == 'phase_time_syscall_system'
-    assert data[0]['detail_name'] == '[SYSTEM]'
-    assert data[0]['unit'] == 'us'
-    assert data[0]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
-    assert data[0]['type'] == 'TOTAL'
+    assert data[2]['metric'] == 'phase_time_syscall_system'
+    assert data[2]['detail_name'] == '[SYSTEM]'
+    assert data[2]['unit'] == 'us'
+    assert data[2]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
+    assert data[2]['type'] == 'TOTAL'
 
-    assert data[1]['metric'] == 'cpu_utilization_cgroup_container'
-    assert data[1]['sampling_rate_avg'] == 99956
-    assert data[1]['sampling_rate_max'] == 101708
-    assert data[1]['sampling_rate_95p'] == 100602
-    assert isinstance(data[1]['sampling_rate_95p'], int)
+    assert data[0]['metric'] == 'cpu_utilization_cgroup_container'
+    assert data[0]['sampling_rate_avg'] == 99956
+    assert data[0]['sampling_rate_max'] == 101708
+    assert data[0]['sampling_rate_95p'] == 100602
+    assert isinstance(data[0]['sampling_rate_95p'], int)
 
 
 def test_phase_stats_sub_phase():
@@ -125,43 +125,30 @@ def test_phase_stats_sub_phase():
 
     build_and_store_phase_stats(run_id)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p, phase FROM phase_stats WHERE phase LIKE %s ', params=('%Stress', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p, phase FROM phase_stats WHERE phase LIKE %s ORDER BY phase, metric, detail_name, type', params=('%Stress', ), fetch_mode='dict')
 
     assert len(data) == 5
-    assert data[0]['metric'] == 'phase_time_syscall_system'
-    assert data[0]['phase'] == '007_Stress'
-    assert data[0]['value'] == Tests.TEST_MEASUREMENT_STRESS_SUBPHASE_DURATION
-    assert data[0]['type'] == 'TOTAL'
-    assert data[0]['unit'] == 'us'
-    assert data[0]['detail_name'] == '[SYSTEM]'
-    assert data[0]['sampling_rate_avg'] is None
-    assert data[0]['sampling_rate_max'] is None
-    assert data[0]['sampling_rate_95p'] is None
-
-
-    assert data[1]['metric'] == 'cpu_energy_rapl_msr_component'
-    assert data[1]['phase'] == '007_Stress'
-    assert data[1]['value'] == Tests.filter_df_runtime_subphase(df_cpu_energy, phase_name='Stress')['value'].sum()
-    assert data[1]['type'] == 'TOTAL'
-    assert data[1]['unit'] == 'uJ'
-    assert data[1]['detail_name'] == 'Package_0'
-    assert data[1]['sampling_rate_avg'] == 100105 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
-    assert data[1]['sampling_rate_max'] == 101764 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
-    assert data[1]['sampling_rate_95p'] == 101364 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
-
-
-    df = df_cpu_utilization.loc[df_cpu_utilization['detail_name'] == data[4]['detail_name']]
-    df = Tests.filter_df_runtime_subphase(df, phase_name='Stress')
-    df['weighted_value'] = df['value'] * df['time_diff']
-    assert data[4]['metric'] == 'cpu_utilization_cgroup_container'
+    assert data[4]['metric'] == 'phase_time_syscall_system'
     assert data[4]['phase'] == '007_Stress'
-    assert data[4]['value'] == round(df['weighted_value'].sum() / df['time_diff'].sum())
-    assert data[4]['type'] == 'MEAN'
-    assert data[4]['unit'] == 'Ratio'
-    assert data[4]['detail_name'] == df_cpu_utilization['detail_name'].iloc[1]
-    assert data[4]['sampling_rate_avg'] == 100413
-    assert data[4]['sampling_rate_max'] == 101708
-    assert data[4]['sampling_rate_95p'] == 101392
+    assert data[4]['value'] == Tests.TEST_MEASUREMENT_STRESS_SUBPHASE_DURATION
+    assert data[4]['type'] == 'TOTAL'
+    assert data[4]['unit'] == 'us'
+    assert data[4]['detail_name'] == '[SYSTEM]'
+    assert data[4]['sampling_rate_avg'] is None
+    assert data[4]['sampling_rate_max'] is None
+    assert data[4]['sampling_rate_95p'] is None
+
+
+    assert data[0]['metric'] == 'cpu_energy_rapl_msr_component'
+    assert data[0]['phase'] == '007_Stress'
+    assert data[0]['value'] == Tests.filter_df_runtime_subphase(df_cpu_energy, phase_name='Stress')['value'].sum()
+    assert data[0]['type'] == 'TOTAL'
+    assert data[0]['unit'] == 'uJ'
+    assert data[0]['detail_name'] == 'Package_0'
+    assert data[0]['sampling_rate_avg'] == 100105 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
+    assert data[0]['sampling_rate_max'] == 101764 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
+    assert data[0]['sampling_rate_95p'] == 101364 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
+
 
     df = df_cpu_utilization.loc[df_cpu_utilization['detail_name'] == data[3]['detail_name']]
     df = Tests.filter_df_runtime_subphase(df, phase_name='Stress')
@@ -171,10 +158,23 @@ def test_phase_stats_sub_phase():
     assert data[3]['value'] == round(df['weighted_value'].sum() / df['time_diff'].sum())
     assert data[3]['type'] == 'MEAN'
     assert data[3]['unit'] == 'Ratio'
-    assert data[3]['detail_name'] == df_cpu_utilization['detail_name'].iloc[0]
+    assert data[3]['detail_name'] == df_cpu_utilization['detail_name'].iloc[1]
     assert data[3]['sampling_rate_avg'] == 100413
     assert data[3]['sampling_rate_max'] == 101708
     assert data[3]['sampling_rate_95p'] == 101392
+
+    df = df_cpu_utilization.loc[df_cpu_utilization['detail_name'] == data[2]['detail_name']]
+    df = Tests.filter_df_runtime_subphase(df, phase_name='Stress')
+    df['weighted_value'] = df['value'] * df['time_diff']
+    assert data[2]['metric'] == 'cpu_utilization_cgroup_container'
+    assert data[2]['phase'] == '007_Stress'
+    assert data[2]['value'] == round(df['weighted_value'].sum() / df['time_diff'].sum())
+    assert data[2]['type'] == 'MEAN'
+    assert data[2]['unit'] == 'Ratio'
+    assert data[2]['detail_name'] == df_cpu_utilization['detail_name'].iloc[0]
+    assert data[2]['sampling_rate_avg'] == 100413
+    assert data[2]['sampling_rate_max'] == 101708
+    assert data[2]['sampling_rate_95p'] == 101392
 
 def test_phase_stats_multi():
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
@@ -183,39 +183,39 @@ def test_phase_stats_multi():
 
     build_and_store_phase_stats(run_id)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p, phase FROM phase_stats WHERE phase = %s ', params=('004_[RUNTIME]', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p, phase FROM phase_stats WHERE phase = %s ORDER BY metric, detail_name, type', params=('004_[RUNTIME]', ), fetch_mode='dict')
 
     assert len(data) == 5
-    assert data[1]['metric'] == 'cpu_energy_rapl_msr_component'
+    assert data[0]['metric'] == 'cpu_energy_rapl_msr_component'
+    assert data[0]['phase'] == '004_[RUNTIME]'
+    assert data[0]['value'] == Tests.filter_df_runtime_subphase(df_cpu_energy, hidden=False)['value'].sum()
+    assert data[0]['type'] == 'TOTAL'
+    assert data[0]['unit'] == 'uJ'
+    assert data[0]['detail_name'] == 'Package_0'
+    assert data[0]['sampling_rate_avg'] == 99524
+    assert data[0]['sampling_rate_max'] == 101764
+    assert data[0]['sampling_rate_95p'] ==  100111
+
+    assert data[1]['metric'] == 'cpu_power_rapl_msr_component'
     assert data[1]['phase'] == '004_[RUNTIME]'
-    assert data[1]['value'] == Tests.filter_df_runtime_subphase(df_cpu_energy, hidden=False)['value'].sum()
-    assert data[1]['type'] == 'TOTAL'
-    assert data[1]['unit'] == 'uJ'
+    assert data[1]['value'] == 4728 # hardcoded bc it is not energy / divided by total_runtime but rather by the samples seen
+    assert data[1]['type'] == 'MEAN'
+    assert data[1]['unit'] == 'mW'
     assert data[1]['detail_name'] == 'Package_0'
-    assert data[1]['sampling_rate_avg'] == 99524
-    assert data[1]['sampling_rate_max'] == 101764
-    assert data[1]['sampling_rate_95p'] ==  100111
+    assert data[1]['sampling_rate_avg'] == 99524 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
+    assert data[1]['sampling_rate_max'] == 101764 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
+    assert data[1]['sampling_rate_95p'] ==  100111 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
 
-    assert data[3]['metric'] == 'cpu_power_rapl_msr_component'
+
+    assert data[3]['metric'] == 'psu_energy_ac_mcp_machine'
     assert data[3]['phase'] == '004_[RUNTIME]'
-    assert data[3]['value'] == 4728 # hardcoded bc it is not energy / divided by total_runtime but rather by the samples seen
-    assert data[3]['type'] == 'MEAN'
-    assert data[3]['unit'] == 'mW'
-    assert data[3]['detail_name'] == 'Package_0'
-    assert data[3]['sampling_rate_avg'] == 99524 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
-    assert data[3]['sampling_rate_max'] == 101764 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
-    assert data[3]['sampling_rate_95p'] ==  100111 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
-
-
-    assert data[2]['metric'] == 'psu_energy_ac_mcp_machine'
-    assert data[2]['phase'] == '004_[RUNTIME]'
-    assert data[2]['value'] == Tests.filter_df_runtime_subphase(df_machine_energy, hidden=False)['value'].sum()
-    assert data[2]['type'] == 'TOTAL'
-    assert data[2]['unit'] == 'uJ'
-    assert data[2]['detail_name'] == '[MACHINE]'
-    assert data[2]['sampling_rate_avg'] == 99502 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
-    assert data[2]['sampling_rate_max'] == 101999 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
-    assert data[2]['sampling_rate_95p'] ==  100183 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
+    assert data[3]['value'] == Tests.filter_df_runtime_subphase(df_machine_energy, hidden=False)['value'].sum()
+    assert data[3]['type'] == 'TOTAL'
+    assert data[3]['unit'] == 'uJ'
+    assert data[3]['detail_name'] == '[MACHINE]'
+    assert data[3]['sampling_rate_avg'] == 99502 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
+    assert data[3]['sampling_rate_max'] == 101999 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
+    assert data[3]['sampling_rate_95p'] ==  100183 # hardcoded for now ... try Tests.filter_df_runtime_subphase(df_cpu_energy)['time_diff'].mean() when refactoring
 
     assert data[4]['metric'] == 'psu_power_ac_mcp_machine'
     assert data[4]['phase'] == '004_[RUNTIME]'
@@ -240,32 +240,32 @@ def test_cpu_utilization_weighted_average_multi():
 
     build_and_store_phase_stats(run_id)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p, phase FROM phase_stats WHERE phase = %s ', params=('004_[RUNTIME]', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p, phase FROM phase_stats WHERE phase = %s ORDER BY metric, detail_name, type', params=('004_[RUNTIME]', ), fetch_mode='dict')
     assert len(data) == 3
 
 
-    df = df_cpu_utilization.loc[df_cpu_utilization['detail_name'] == data[2]['detail_name']]
+    df = df_cpu_utilization.loc[df_cpu_utilization['detail_name'] == data[1]['detail_name']]
     df = Tests.filter_df_runtime_subphase(df)
-
-    assert data[2]['metric'] == 'cpu_utilization_cgroup_container'
-    assert data[2]['phase'] == '004_[RUNTIME]'
-    assert data[2]['value'] == 8
-    assert data[2]['type'] == 'MEAN'
-    assert data[2]['unit'] == 'Ratio'
-    assert data[2]['detail_name'] == '939f410a21730a2275e91b8a949884f7f426b89e50e8b2ffceca271b6a4573b6'
-    assert data[2]['sampling_rate_avg'] == 99956
-    assert data[2]['sampling_rate_max'] == 101708
-    assert data[2]['sampling_rate_95p'] ==  100602
 
     assert data[1]['metric'] == 'cpu_utilization_cgroup_container'
     assert data[1]['phase'] == '004_[RUNTIME]'
-    assert data[1]['value'] == 1285
+    assert data[1]['value'] == 8
     assert data[1]['type'] == 'MEAN'
     assert data[1]['unit'] == 'Ratio'
-    assert data[1]['detail_name'] == '38d1e484f336c40a6e60e4518915a4e385f62fdddd47994d6adcb4fb294b2ec8'
-    assert data[2]['sampling_rate_avg'] == 99956
-    assert data[2]['sampling_rate_max'] == 101708
-    assert data[2]['sampling_rate_95p'] ==  100602
+    assert data[1]['detail_name'] == '939f410a21730a2275e91b8a949884f7f426b89e50e8b2ffceca271b6a4573b6'
+    assert data[1]['sampling_rate_avg'] == 99956
+    assert data[1]['sampling_rate_max'] == 101708
+    assert data[1]['sampling_rate_95p'] ==  100602
+
+    assert data[0]['metric'] == 'cpu_utilization_cgroup_container'
+    assert data[0]['phase'] == '004_[RUNTIME]'
+    assert data[0]['value'] == 1285
+    assert data[0]['type'] == 'MEAN'
+    assert data[0]['unit'] == 'Ratio'
+    assert data[0]['detail_name'] == '38d1e484f336c40a6e60e4518915a4e385f62fdddd47994d6adcb4fb294b2ec8'
+    assert data[1]['sampling_rate_avg'] == 99956
+    assert data[1]['sampling_rate_max'] == 101708
+    assert data[1]['sampling_rate_95p'] ==  100602
 
 
 def test_phase_embodied_and_operational_carbon():
@@ -371,13 +371,13 @@ def test_phase_stats_energy_one_measurement():
 
     build_and_store_phase_stats(run_id)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ', params=('004_[RUNTIME]', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ORDER BY metric, detail_name, type', params=('004_[RUNTIME]', ), fetch_mode='dict')
 
     assert len(data) == 3
-    assert data[1]['metric'] == 'phase_time_syscall_system'
-    assert data[1]['detail_name'] == '[SYSTEM]'
-    assert data[1]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
-    assert data[1]['sampling_rate_95p'] is None
+    assert data[2]['metric'] == 'phase_time_syscall_system'
+    assert data[2]['detail_name'] == '[SYSTEM]'
+    assert data[2]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
+    assert data[2]['sampling_rate_95p'] is None
 
     assert data[0]['metric'] == 'cpu_energy_rapl_msr_component'
     assert data[0]['detail_name'] == 'Package_0'
@@ -390,18 +390,18 @@ def test_phase_stats_hidden_energy():
 
     build_and_store_phase_stats(run_id)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase LIKE %s ', params=('%_Hidden warmup', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase LIKE %s ORDER BY phase, metric, detail_name, type', params=('%_Hidden warmup', ), fetch_mode='dict')
 
     assert len(data) == 3
-    assert data[0]['metric'] == 'phase_time_syscall_system'
-    assert data[0]['detail_name'] == '[SYSTEM]'
-    assert data[0]['value'] == Tests.TEST_MEASUREMENT_HIDDEN_WARMUP_SUBPHASE_DURATION
-    assert data[0]['sampling_rate_95p'] is None
+    assert data[2]['metric'] == 'phase_time_syscall_system'
+    assert data[2]['detail_name'] == '[SYSTEM]'
+    assert data[2]['value'] == Tests.TEST_MEASUREMENT_HIDDEN_WARMUP_SUBPHASE_DURATION
+    assert data[2]['sampling_rate_95p'] is None
 
-    assert data[1]['metric'] == 'cpu_energy_rapl_msr_component'
-    assert data[1]['detail_name'] == 'Package_0'
-    assert data[1]['value'] == Tests.filter_df_runtime_subphase(df, phase_name='Hidden warmup')['value'].sum()
-    assert data[1]['sampling_rate_95p'] == 99361
+    assert data[0]['metric'] == 'cpu_energy_rapl_msr_component'
+    assert data[0]['detail_name'] == 'Package_0'
+    assert data[0]['value'] == Tests.filter_df_runtime_subphase(df, phase_name='Hidden warmup')['value'].sum()
+    assert data[0]['sampling_rate_95p'] == 99361
 
 
 def test_phase_stats_network_io_one_measurement():
@@ -420,28 +420,28 @@ def test_phase_stats_network_io_phase_border_in():
 
     build_and_store_phase_stats(run_id)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ', params=('004_[RUNTIME]', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ORDER BY metric, detail_name, type', params=('004_[RUNTIME]', ), fetch_mode='dict')
 
     assert len(data) == 5
-    assert data[2]['metric'] == 'phase_time_syscall_system'
-    assert data[2]['detail_name'] == '[SYSTEM]'
-    assert data[2]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
-    assert data[2]['sampling_rate_95p'] is None
+    assert data[4]['metric'] == 'phase_time_syscall_system'
+    assert data[4]['detail_name'] == '[SYSTEM]'
+    assert data[4]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
+    assert data[4]['sampling_rate_95p'] is None
 
-    assert data[0]['metric'] == 'network_total_procfs_system'
+    assert data[2]['metric'] == 'network_total_procfs_system'
+    assert data[2]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
+    assert data[2]['value'] == 100 # as seen in file network_io_procfs_system_two_measurements_at_phase_border.log
+    assert data[2]['sampling_rate_95p'] is None
+    assert data[2]['sampling_rate_avg'] is None
+    assert data[2]['sampling_rate_max'] is None
+
+    df = df_network_io.loc[df_network_io['detail_name'] == data[0]['detail_name']]
+    assert data[0]['metric'] == 'network_io_procfs_system'
     assert data[0]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
-    assert data[0]['value'] == 100 # as seen in file network_io_procfs_system_two_measurements_at_phase_border.log
+    assert data[0]['value'] == round(Tests.filter_df_runtime_subphase(df, hidden=False)['value'].sum()/Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN * 1e6)
     assert data[0]['sampling_rate_95p'] is None
     assert data[0]['sampling_rate_avg'] is None
     assert data[0]['sampling_rate_max'] is None
-
-    df = df_network_io.loc[df_network_io['detail_name'] == data[3]['detail_name']]
-    assert data[3]['metric'] == 'network_io_procfs_system'
-    assert data[3]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
-    assert data[3]['value'] == round(Tests.filter_df_runtime_subphase(df, hidden=False)['value'].sum()/Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN * 1e6)
-    assert data[3]['sampling_rate_95p'] is None
-    assert data[3]['sampling_rate_avg'] is None
-    assert data[3]['sampling_rate_max'] is None
 
 def test_phase_stats_network_io_phase_border_out():
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
@@ -471,13 +471,13 @@ def test_phase_stats_network_io_in_hidden_phase():
     assert data[0]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
     assert data[0]['sampling_rate_95p'] is None
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase LIKE %s ', params=('%_Hidden warmup', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase LIKE %s ORDER BY phase, metric, detail_name, type', params=('%_Hidden warmup', ), fetch_mode='dict')
 
     assert len(data) == 5
-    assert data[0]['metric'] == 'phase_time_syscall_system'
-    assert data[0]['detail_name'] == '[SYSTEM]'
-    assert data[0]['value'] == Tests.TEST_MEASUREMENT_HIDDEN_WARMUP_SUBPHASE_DURATION
-    assert data[0]['sampling_rate_95p'] is None
+    assert data[4]['metric'] == 'phase_time_syscall_system'
+    assert data[4]['detail_name'] == '[SYSTEM]'
+    assert data[4]['value'] == Tests.TEST_MEASUREMENT_HIDDEN_WARMUP_SUBPHASE_DURATION
+    assert data[4]['sampling_rate_95p'] is None
 
     assert data[2]['metric'] == 'network_total_procfs_system'
     assert data[2]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
@@ -491,18 +491,18 @@ def test_phase_stats_network_procfs_manually_verifyable():
 
     build_and_store_phase_stats(run_id)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ', params=('008_Download', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ORDER BY metric, detail_name, type', params=('008_Download', ), fetch_mode='dict')
 
     assert len(data) == 5
 
-    assert data[0]['metric'] == 'phase_time_syscall_system'
-    assert data[0]['detail_name'] == '[SYSTEM]'
-    assert data[0]['unit'] == 'us'
-    assert data[0]['value'] == Tests.TEST_MEASUREMENT_DOWNLOAD_SUBPHASE_DURATION
-    assert data[0]['type'] == 'TOTAL'
-    assert data[0]['sampling_rate_avg'] is None
-    assert data[0]['sampling_rate_max'] is None
-    assert data[0]['sampling_rate_95p'] is None
+    assert data[4]['metric'] == 'phase_time_syscall_system'
+    assert data[4]['detail_name'] == '[SYSTEM]'
+    assert data[4]['unit'] == 'us'
+    assert data[4]['value'] == Tests.TEST_MEASUREMENT_DOWNLOAD_SUBPHASE_DURATION
+    assert data[4]['type'] == 'TOTAL'
+    assert data[4]['sampling_rate_avg'] is None
+    assert data[4]['sampling_rate_max'] is None
+    assert data[4]['sampling_rate_95p'] is None
 
     df = df_network_io.loc[df_network_io['detail_name'] == data[2]['detail_name']]
     assert data[2]['metric'] == 'network_total_procfs_system'
@@ -513,46 +513,46 @@ def test_phase_stats_network_procfs_manually_verifyable():
     assert data[2]['sampling_rate_95p'] == 100000
     assert isinstance(data[2]['sampling_rate_95p'], int)
 
-    df = df_network_io.loc[df_network_io['detail_name'] == data[1]['detail_name']]
-    assert data[1]['metric'] == 'network_io_procfs_system'
-    assert data[1]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
-    assert data[1]['value'] == 10010
-    assert data[1]['sampling_rate_avg'] == 100000 # we fixed it manually to 100000
-    assert data[1]['sampling_rate_max'] == 100000
-    assert data[1]['sampling_rate_95p'] == 100000
-    assert isinstance(data[1]['sampling_rate_95p'], int)
+    df = df_network_io.loc[df_network_io['detail_name'] == data[0]['detail_name']]
+    assert data[0]['metric'] == 'network_io_procfs_system'
+    assert data[0]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
+    assert data[0]['value'] == 10010
+    assert data[0]['sampling_rate_avg'] == 100000 # we fixed it manually to 100000
+    assert data[0]['sampling_rate_max'] == 100000
+    assert data[0]['sampling_rate_95p'] == 100000
+    assert isinstance(data[0]['sampling_rate_95p'], int)
 
-    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ', params=('004_[RUNTIME]', ), fetch_mode='dict')
+    data = DB().fetch_all('SELECT metric, detail_name, unit, value, type, sampling_rate_avg, sampling_rate_max, sampling_rate_95p FROM phase_stats WHERE phase = %s ORDER BY metric, detail_name, type', params=('004_[RUNTIME]', ), fetch_mode='dict')
 
     assert len(data) == 5
 
-    assert data[0]['metric'] == 'phase_time_syscall_system'
-    assert data[0]['detail_name'] == '[SYSTEM]'
-    assert data[0]['unit'] == 'us'
-    assert data[0]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
-    assert data[0]['type'] == 'TOTAL'
-    assert data[0]['sampling_rate_avg'] is None
-    assert data[0]['sampling_rate_max'] is None
-    assert data[0]['sampling_rate_95p'] is None
+    assert data[4]['metric'] == 'phase_time_syscall_system'
+    assert data[4]['detail_name'] == '[SYSTEM]'
+    assert data[4]['unit'] == 'us'
+    assert data[4]['value'] == Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN
+    assert data[4]['type'] == 'TOTAL'
+    assert data[4]['sampling_rate_avg'] is None
+    assert data[4]['sampling_rate_max'] is None
+    assert data[4]['sampling_rate_95p'] is None
 
 
-    df = df_network_io.loc[df_network_io['detail_name'] == data[1]['detail_name']]
-    assert data[1]['metric'] == 'network_total_procfs_system'
-    assert data[1]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
-    assert data[1]['value'] == Tests.filter_df_runtime_subphase(df, hidden=False)['value'].sum()
-    assert data[1]['sampling_rate_avg'] == 100000 # we fixed it manually to 100000
-    assert data[1]['sampling_rate_max'] == 100000
-    assert data[1]['sampling_rate_95p'] == 100000
-    assert isinstance(data[1]['sampling_rate_95p'], int)
+    df = df_network_io.loc[df_network_io['detail_name'] == data[2]['detail_name']]
+    assert data[2]['metric'] == 'network_total_procfs_system'
+    assert data[2]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
+    assert data[2]['value'] == Tests.filter_df_runtime_subphase(df, hidden=False)['value'].sum()
+    assert data[2]['sampling_rate_avg'] == 100000 # we fixed it manually to 100000
+    assert data[2]['sampling_rate_max'] == 100000
+    assert data[2]['sampling_rate_95p'] == 100000
+    assert isinstance(data[2]['sampling_rate_95p'], int)
 
-    df = df_network_io.loc[df_network_io['detail_name'] == data[3]['detail_name']]
-    assert data[3]['metric'] == 'network_io_procfs_system'
-    assert data[3]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
-    assert data[3]['value'] == 878
-    assert data[3]['sampling_rate_avg'] == 100000 # we fixed it manually to 100000
-    assert data[3]['sampling_rate_max'] == 100000
-    assert data[3]['sampling_rate_95p'] == 100000
-    assert isinstance(data[3]['sampling_rate_95p'], int)
+    df = df_network_io.loc[df_network_io['detail_name'] == data[0]['detail_name']]
+    assert data[0]['metric'] == 'network_io_procfs_system'
+    assert data[0]['detail_name'] == 'CURRENT_ACTUAL_NETWORK_INTERFACE'
+    assert data[0]['value'] == 878
+    assert data[0]['sampling_rate_avg'] == 100000 # we fixed it manually to 100000
+    assert data[0]['sampling_rate_max'] == 100000
+    assert data[0]['sampling_rate_95p'] == 100000
+    assert isinstance(data[0]['sampling_rate_95p'], int)
 
 
 
@@ -676,6 +676,24 @@ def test_phase_stats_network_carbon_uses_dynamic_intensity_without_sci_i():
 
     assert len(network_carbon_data) == 1
     assert network_carbon_data[0]['value'] > 0
+
+def test_network_power_formula_is_energy_over_duration():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_network_io_cgroup_container(run_id)
+
+    build_and_store_phase_stats(run_id, sci={'N': 0.001})
+
+    data = DB().fetch_all(
+        'SELECT metric, unit, value FROM phase_stats WHERE phase = %s AND metric IN (%s, %s)',
+        params=('004_[RUNTIME]', 'network_energy_formula_global', 'network_power_formula_global'), fetch_mode='dict'
+    )
+    energy = next(d for d in data if d['metric'] == 'network_energy_formula_global')
+    power = next(d for d in data if d['metric'] == 'network_power_formula_global')
+
+    assert energy['unit'] == 'uJ'
+    assert power['unit'] == 'mW'
+    assert energy['value'] > 0
+    assert power['value'] == pytest.approx(energy['value'] / Tests.TEST_MEASUREMENT_RUNTIME_DURATION_NON_HIDDEN_S / 1_000, abs=1)
 
 def test_sci_calculation_for_custom_metric():
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
