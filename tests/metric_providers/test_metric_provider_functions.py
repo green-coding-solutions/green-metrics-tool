@@ -428,6 +428,7 @@ def test_powermetrics_falls_back_to_killall_when_signal_is_denied():
     with patch.object(PowermetricsProvider, 'powermetrics_total_count', return_value=0):
         obj = PowermetricsProvider(100, folder=GMT_METRICS_DIR, skip_check=True)
         obj._ps = MagicMock(pid=12345)
+        obj._has_started = True
         with patch('metric_providers.powermetrics.provider.os.kill', side_effect=PermissionError), \
             patch('metric_providers.powermetrics.provider.subprocess.check_output') as check_output:
             obj.stop_profiling()
@@ -435,3 +436,4 @@ def test_powermetrics_falls_back_to_killall_when_signal_is_denied():
     check_output.assert_called_once()
     assert check_output.call_args.args[0] == 'sudo /usr/bin/killall powermetrics'
     assert obj._ps is None
+    assert obj.has_started() is False

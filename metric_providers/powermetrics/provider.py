@@ -95,6 +95,7 @@ class PowermetricsProvider(BaseMetricProvider):
                 raise RuntimeError('powermetrics had to be killed with kill -9. Values can not be trusted!')
 
         self._ps = None
+        self._has_started = False # must be set here also, as the parent method does not complete when we land in the killall fallback
 
     def _add_extra_switches(self, cmd):
         # We can't use --show-all here as this sometimes triggers output on stderr
