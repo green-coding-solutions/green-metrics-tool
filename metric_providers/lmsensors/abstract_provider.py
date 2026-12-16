@@ -20,8 +20,7 @@ class LmsensorsProvider(BaseMetricProvider):
             raise RuntimeError(
                 f"Please set the 'features' config option for {self._provider_config_path} in the config.yml")
 
-        return ['-c'] + [f"'{i}'" for i in provider_config['chips']] \
-            + ['-f'] + [f"'{i}'" for i in provider_config['features']]
+        return ['-c', *provider_config['chips'], '-f', *provider_config['features']]
 
     def __init__(self, *, metric_name, sampling_rate, unit, folder, skip_check=False):
         if __name__ == '__main__':
@@ -62,8 +61,8 @@ class LmsensorsProvider(BaseMetricProvider):
                     if feature not in chip_section:
                         raise MetricProviderConfigurationError(f"{self._metric_name} provider could not be started.\nCannot find feature '{feature}' in the output section for chip starting with '{config_chip}' of the 'sensors' command.\n\nAre you running in a VM / cloud / shared hosting?\nIf so please disable the {self._metric_name} provider in the config.yml")
 
-    def _add_extra_switches(self, call_string):
-        return f"{call_string} {' '.join(self._create_options())}"
+    def _add_extra_switches(self, cmd):
+        return [*cmd, *self._create_options()]
 
     def _parse_metrics(self, df):
 

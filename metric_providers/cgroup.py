@@ -24,8 +24,8 @@ class CgroupMetricProvider(BaseMetricProvider):
         self._cgroup_string_tokens = cgroups.copy() if cgroups else {} # because it can be a frozen dict, we need to copy
         self._cgroup_string_tokens[utils.find_own_cgroup_name()] = {'name': 'GMT Overhead'} # we also find the cgroup that the GMT process belongs to. It will be a user session
 
-    def _add_extra_switches(self, call_string):
-        return f"{call_string} -s {','.join(self._cgroup_string_tokens.keys())}"
+    def _add_extra_switches(self, cmd):
+        return [*cmd, '-s', ','.join(self._cgroup_string_tokens.keys())]
 
     def _parse_metrics(self, df):
         df['detail_name'] = df.cgroup_str

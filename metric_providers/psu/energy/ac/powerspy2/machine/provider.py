@@ -26,5 +26,5 @@ class PsuEnergyAcPowerspy2MachineProvider(BaseMetricProvider):
         else:
             raise MetricProviderConfigurationError(f"{self._metric_name} provider could not be started.\nCould not find device at {file_path}.\n\nAre you running in a VM / cloud / shared hosting? \nIf so please disable the {self._metric_name} provider in the config.yml")
 
-    def _add_extra_switches(self, call_string):
-        return f"{call_string} -u uJ"
+    def _add_extra_switches(self, cmd):
+        return [*cmd, '-u', 'uJ']

@@ -57,11 +57,12 @@ class PowermetricsProvider(BaseMetricProvider):
         if self._ps is None:
             return
 
-        # Sending SIGIO shall tell the process to flush. Although the process does not seem
-        # to react we keep it in, as it is common practice and don't expect it to have negative effects
-        os.kill(self._ps.pid, signal.SIGIO)
-
         try:
+            # Sending SIGIO shall tell the process to flush. Although the process does not seem
+            # to react we keep it in, as it is common practice and don't expect it to have negative effects
+            # Must be inside the try, as the process is sudo itself and sending signals to it can fail with a PermissionError
+            os.kill(self._ps.pid, signal.SIGIO)
+
             # We try calling the parent method which should work see
             # https://github.com/green-coding-solutions/green-metrics-tool/pull/566#discussion_r1429891190
             # but we keep the try to make sure that if we ever change the sudo call it still works
@@ -95,9 +96,9 @@ class PowermetricsProvider(BaseMetricProvider):
 
         self._ps = None
 
-    def _add_extra_switches(self, call_string):
+    def _add_extra_switches(self, cmd):
         # We can't use --show-all here as this sometimes triggers output on stderr
-        return f"{call_string} --show-process-io --show-process-gpu --show-process-netstats --show-process-energy --show-process-coalition -f plist -b 0"
+        return [*cmd, '--show-process-io', '--show-process-gpu', '--show-process-netstats', '--show-process-energy', '--show-process-coalition', '-f', 'plist', '-b', '0']
 
     def _parse_metrics(self, df):
         return df # noop, as we have already set detail_name individually in _read_metrics

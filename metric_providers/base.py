@@ -1,13 +1,12 @@
 import os
 from pathlib import Path
-import platform
 import subprocess
 from io import StringIO
 import pandas
 from typing import final
 
 from lib.system_checks import ConfigurationCheckError, Status
-from lib import process_helpers
+from lib import host_platform, process_helpers
 
 class MetricProviderConfigurationError(ConfigurationCheckError):
     def __init__(self, message, status=Status.ERROR, error_key=None):
@@ -183,48 +182,46 @@ class BaseMetricProvider:
 
         return process_df(df) if not isinstance(df, list) else [process_df(dfi) for dfi in df]
 
-    def _add_extra_switches(self, call_string): # will be adapted in child if needed
-        return call_string
+    # Receives and must return the command as list. Every switch and every value must be its own element.
+    # No quoting is needed (or allowed), as the command is not run through a shell
+    def _add_extra_switches(self, cmd): # will be adapted in child if needed
+        return cmd
 
     def start_profiling(self):
+        cmd = [os.path.join(self._current_dir, self._metric_provider_executable)] # absolute executables are kept as is
 
-        if self._sampling_rate is None:
-            call_string = self._metric_provider_executable
-        else:
-            call_string = f"{self._metric_provider_executable} -i {self._sampling_rate}"
-
-
-        if self._metric_provider_executable[0] != '/':
-            call_string = f"{self._current_dir}/{call_string}"
+        if self._sampling_rate is not None:
+            cmd += ['-i', str(self._sampling_rate)]
 
         if self._sudo:
-            call_string = f"sudo {call_string} "
+            cmd = ['sudo', *cmd]
 
-        call_string = self._add_extra_switches(call_string)
+        cmd = self._add_extra_switches(cmd)
 
-        call_string += f" > {self._filename}"
+        if host_platform.is_linux():
+            cmd = ['taskset', '-c', '0', *cmd]
 
-        if platform.system() == "Linux":
-            call_string = f"taskset -c 0 {call_string}"
+        print(f"{host_platform.join_shell_arguments(cmd)} > {self._filename}")
 
-        print(call_string)
+        # We deliberately do not use a shell to redirect the output. The shell would stay alive as parent of the provider and
+        # stop_profiling() would then only wait for the shell to terminate, but not for the provider, which might still be writing.
+        #
+        # The provider gets its own copy of the file descriptor. So we can close ours directly after the start
+        with open(self._filename, 'wb') as stdout_file:
+            #pylint: disable=consider-using-with,subprocess-popen-preexec-fn
+            self._ps = subprocess.Popen(
+                cmd,
+                stdout=stdout_file,
+                stderr=subprocess.PIPE,
+                #encoding='UTF-8' # we cannot set this option here as reading later will then flake with "can't concat NoneType to bytes"
+                                  # see get_stderr() for additional details
+                # Providers can be scripts or run through sudo and thus have child processes. Therefore we start them in their own
+                # process group, which stop_profiling() then sends the signal to
+                **host_platform.popen_process_group_kwargs(),
+            )
 
-        #pylint: disable=consider-using-with,subprocess-popen-preexec-fn
-        self._ps = subprocess.Popen(
-            [call_string],
-            shell=True,
-            preexec_fn=os.setsid,
-            stderr=subprocess.PIPE,
-            #encoding='UTF-8' # we cannot set this option here as reading later will then flake with "can't concat NoneType to bytes"
-                              # see get_stderr() for additional details
-            # since we are launching the command with shell=True we cannot use ps.terminate() / ps.kill().
-            # This would just kill the executing shell, but not it's child and make the process an orphan.
-            # therefore we use os.setsid here and later call os.getpgid(pid) to get process group that the shell
-            # and the process are running in. These we then can send the signal to and kill them
-        )
-
-        # set_block False enables non-blocking reads on stderr.read(). Otherwise it would wait forever on empty
-        os.set_blocking(self._ps.stderr.fileno(), False)
+        # enables non-blocking reads on stderr.read(). Otherwise it would wait forever on empty
+        host_platform.set_nonblocking(self._ps.stderr)
         self._has_started = True
 
     def stop_profiling(self):
