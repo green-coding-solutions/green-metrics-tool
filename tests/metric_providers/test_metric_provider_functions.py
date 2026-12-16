@@ -3,6 +3,7 @@ import math
 import pandas
 import pytest
 import shutil
+import signal
 import tempfile
 import time
 import xml.parsers.expat
@@ -13,7 +14,7 @@ GMT_ROOT_DIR = Path(__file__).parent.parent.parent.as_posix()
 
 from tests import test_functions as Tests
 
-from metric_providers.base import BaseMetricProvider
+from metric_providers.base import BaseMetricProvider, MetricProviderConfigurationError
 from metric_providers.network.io.procfs.system.provider import NetworkIoProcfsSystemProvider
 from metric_providers.cpu.energy.rapl.msr.component.provider import CpuEnergyRaplMsrComponentProvider
 from metric_providers.network.connections.tcpdump.system.provider import NetworkConnectionsTcpdumpSystemProvider, generate_stats_string
@@ -422,6 +423,26 @@ def test_start_profiling_passes_arguments_unaltered(tmp_path):
     obj.stop_profiling()
 
     assert Path(obj._filename).read_text(encoding='utf-8').splitlines() == ['-i', '100', '-f', 'Package id 0', "$(id) > 'x'; *", 'END']
+
+# tcpdump.sh replaces itself with tcpdump, so a running capture cannot be found through the name of the script
+def test_tcpdump_detects_already_running_capture(tmp_path, monkeypatch):
+    fake_tcpdump = tmp_path / 'tcpdump'
+    fake_tcpdump.write_text('#!/bin/bash\necho started\nsleep 60\n', encoding='utf-8')
+    fake_tcpdump.chmod(0o755)
+    monkeypatch.setenv('PATH', f"{tmp_path}:{os.environ['PATH']}")
+
+    obj = NetworkConnectionsTcpdumpSystemProvider(folder=tmp_path, skip_check=True)
+    assert obj.check_system(check_command=None) is True
+
+    obj.start_profiling()
+    try:
+        _wait_for_content(obj._filename, 'started')
+        with pytest.raises(MetricProviderConfigurationError, match='Another instance of the network_connections_tcpdump_system'):
+            obj.check_system(check_command=None)
+    finally:
+        obj.stop_profiling()
+
+    assert obj.check_system(check_command=None) is True
 
 # sudo belongs to root, so already the first signal we send to it can be denied. This must still lead to the killall fallback
 def test_powermetrics_falls_back_to_killall_when_signal_is_denied():

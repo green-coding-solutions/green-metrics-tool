@@ -28,6 +28,8 @@ Representative shared files:
   `_add_extra_switches(cmd)` receives and returns a list: one element per switch and per value, no quoting. Do not override
   `start_profiling` just to add switches.
 - Wrapper scripts that end in one long running command should `exec` it, otherwise GMT only waits for the shell (see `tcpdump.sh`).
+  The script name is then gone from the process list, so also pass `parallel_provider_pattern` matching the exec'd command to
+  `BaseMetricProvider`. Otherwise the check for an already running instance never finds it.
 - Output contract for C providers: fully buffer stdout (`setvbuf(stdout, buf, _IOFBF, 64 KiB)`) and `fflush(stdout)` once at the
   end of each sample, so a sample is written in one `write()`. Do not use `_IONBF` or `stdbuf -o0` (one syscall per line,
   and `stdbuf` has no effect under sudo / on setuid binaries).

@@ -27,6 +27,7 @@ class BaseMetricProvider:
         metric_provider_executable='metric-provider-binary',
         sudo=False,
         skip_check=False,
+        parallel_provider_pattern=None,
     ):
         self._metric_name = metric_name
         self._metrics = metrics
@@ -34,6 +35,9 @@ class BaseMetricProvider:
         self._unit = unit
         self._current_dir = current_dir
         self._metric_provider_executable = metric_provider_executable
+        # Pattern for pgrep -f to find an already running instance. Must be set if the executable replaces itself (exec),
+        # as its name is then not part of the command line of the running process anymore
+        self._parallel_provider_pattern = parallel_provider_pattern or metric_provider_executable
         self._sudo = sudo
         self._has_started = False
         self._skip_check = skip_check
@@ -63,7 +67,7 @@ class BaseMetricProvider:
 
         ## Check if another instance of the same metric provider is already running
         if check_parallel_provider:
-            cmd = ['pgrep', '-f', self._metric_provider_executable]
+            cmd = ['pgrep', '-f', self._parallel_provider_pattern]
             result = subprocess.run(cmd,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
