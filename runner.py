@@ -55,7 +55,7 @@ if __name__ == '__main__':
     # These switches do not alter proper measurements, but might result in data not being generated
     parser.add_argument('--skip-unsafe', action='store_true', help='Skip unsafe volume bindings, ports and complex environment vars')
     parser.add_argument('--skip-download-dependencies', action='store_true', help='Skip downloading GMT dependencies like Kaniko etc. Useful to speed up runs if your dependencies are up to date')
-    parser.add_argument('--skip-volume-inspect', action='store_true', help='Disable docker volume inspection. Can help if you encounter permission issues.')
+    parser.add_argument('--skip-mount-inspect', action='store_true', help='Do not determine the sizes of mounts (repository, relations, volumes and bind mounts). The mounts are still logged.')
     parser.add_argument('--optimizations', action='store_true', help='Run analysis after run to find possible optimizations.')
 
     # These switches may break or skew proper measurements or make them uncomparable due to missing info
@@ -222,7 +222,7 @@ if __name__ == '__main__':
 
                         # These switches do not alter proper measurements, but might result in data not being generated
                         skip_download_dependencies=args.skip_download_dependencies, optimizations=args.optimizations,
-                        skip_unsafe=args.skip_unsafe, skip_volume_inspect=args.skip_volume_inspect,
+                        skip_unsafe=args.skip_unsafe, skip_mount_inspect=args.skip_mount_inspect,
 
                         # These switches may break or skew proper measurements if set
                         dev_no_sleeps=args.dev_no_sleeps, dev_stream_outputs=args.dev_stream_outputs, dev_cache_repos=args.dev_cache_repos,

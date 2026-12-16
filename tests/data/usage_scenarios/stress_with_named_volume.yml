@@ -7,6 +7,9 @@ services:
   test-container:
     image: gcb_stress
     entrypoint: sleep infinity
+    volumes:
+      - 2g89huiwecjuShjg_Sdnufewiuasd:/data
+      - ./:/tmp/bind-in-repo:ro
     build:
       context: ../stress-application
 

@@ -22,7 +22,7 @@ QUICK_OPTIONS= {
     'dev_no_phase_stats': True,
     'dev_no_container_dependency_collection': True,
 
-    'skip_volume_inspect': False,
+    'skip_mount_inspect': False,
     'skip_download_dependencies': False,
     'skip_unsafe': False,
     'optimizations': False,

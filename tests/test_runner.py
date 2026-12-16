@@ -749,6 +749,25 @@ def test_usage_scenario_secret_variable_replaced_but_never_stored_in_plaintext()
     assert secret_value not in json.dumps(usage_scenario)
     assert secret_value not in json.dumps(runner_arguments)
 
+def test_usage_scenario_secret_variable_is_redacted_from_stored_containers():
+
+    secret_value = 'my-super-secret-password'
+
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/volume_with_secret_variable.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True, usage_scenario_variables={'__GMT_VAR_SECRET_PASSWORD__': secret_value})
+
+    with Tests.RunUntilManager(runner) as context:
+        context.run_until('check_process_returncodes')
+
+        # docker must still get the real value
+        targets = [mount['target'] for mount in runner._ScenarioRunner__service_mounts['test-container']]
+        assert f"/tmp/{secret_value}" in targets, targets
+
+    containers = DB().fetch_one('SELECT containers FROM runs WHERE id = %s', params=(runner._run_id,))[0]
+
+    assert secret_value not in json.dumps(containers)
+    targets = [mount['target'] for container in containers.values() for mount in container['mounts']]
+    assert f"/tmp/{utils.REDACTED}" in targets, targets
+
 def test_usage_scenario_secret_variable_accepts_already_encrypted_value():
 
     secret_value = 'my-super-secret-password'
@@ -1027,10 +1046,10 @@ def test_docker_pull_private_image_with_credentials_succeeds():
     err = io.StringIO()
 
     with redirect_stdout(out), redirect_stderr(err), Tests.RunUntilManager(runner) as context:
-        context.run_until('save_image_and_volume_sizes')
+        context.run_until('collect_image_sizes')
 
     assert 'Pulling greencoding/simple-test' in out.getvalue() # step in question
-    assert 'Saving image and volume sizes' in out.getvalue() # step after
+    assert 'Collecting image sizes' in out.getvalue() # step after
 
 
 
@@ -1556,7 +1575,7 @@ def test_database_reconnection_during_run():
     This test simulates a database outage scenario:
     1. A first succesful database query occurs at step 'initialize_run'
     2. After this step, a database restart is triggered to simulate an outage
-    3. The next database query occurs at step 'save_image_and_volume_sizes':
+    3. The next database query occurs at step 'check_process_returncodes' (storing the containers after [BOOT]):
        Initially it fails due to the outage, but the retry mechanism should recover it
     """
 
@@ -1566,7 +1585,7 @@ def test_database_reconnection_during_run():
 
     with redirect_stdout(out), redirect_stderr(err):
         with Tests.RunUntilManager(runner) as context:
-            for pause_point in context.run_steps(stop_at='save_image_and_volume_sizes'):
+            for pause_point in context.run_steps(stop_at='check_process_returncodes'):
                 if pause_point == 'initialize_run':
                     # Simulate short db outage
                     result = subprocess.run(['docker', 'restart', '-t', '0', 'test-green-coding-postgres-container'],

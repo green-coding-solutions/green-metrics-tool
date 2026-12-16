@@ -36,7 +36,7 @@ VALUES (
                 "measurement.post_test_sleep",
                 "measurement.phase_transition_time",
                 "measurement.wait_time_dependencies",
-                "measurement.skip_volume_inspect",
+                "measurement.skip_mount_inspect",
                 "ssh_private_key",
                 "docker_credentials"
             ]
@@ -127,7 +127,7 @@ VALUES (
             "dev_no_container_dependency_collection": false,
             "allowed_volume_mounts": [],
             "dev_no_system_checks": false,
-            "skip_volume_inspect": false,
+            "skip_mount_inspect": false,
             "total_duration": 86400,
             "flow_process_duration": 86400,
             "system_check_threshold": 3,

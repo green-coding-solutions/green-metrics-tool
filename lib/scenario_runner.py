@@ -118,7 +118,7 @@ class ScenarioRunner:
         dev_no_container_dependency_collection=False, dev_no_resource_limits=False,
 
         # These switches do not alter proper measurements, but might result in data not being generated
-        skip_volume_inspect=False, skip_download_dependencies=False, skip_unsafe=False,
+        skip_mount_inspect=False, skip_download_dependencies=False, skip_unsafe=False,
         optimizations=False,
         ):
 
@@ -152,7 +152,7 @@ class ScenarioRunner:
         self._docker_prune = docker_prune
 
         self._skip_unsafe = skip_unsafe
-        self._skip_volume_inspect = skip_volume_inspect
+        self._skip_mount_inspect = skip_mount_inspect
         self._skip_download_dependencies = skip_download_dependencies
         self._optimizations = optimizations
         self._dev_no_container_dependency_collection = dev_no_container_dependency_collection
@@ -322,8 +322,9 @@ class ScenarioRunner:
         self.__docker_params = []
         self.__working_folder = self._repo_folder
         self.__working_folder_rel = Path('')
-        self.__image_sizes = {}
-        self.__volume_sizes = {}
+        self.__service_image_sizes = {} # service name -> image size in bytes. Attached to the container data in [BOOT]
+        self.__service_mounts = {} # service name -> list of mounts incl. sizes. Attached to the container data in [BOOT]
+        self.__service_mount_args = {} # service name -> docker run arguments of the volumes / bind mounts. Used in [BOOT]
         self.__warnings = []
         self.__container_dependencies = None
         self.__usage_scenario = OrderedDict()
@@ -1052,13 +1053,13 @@ class ScenarioRunner:
                     raise RuntimeError(f"Container '{container_name}' failed during {step_description} (exit code: {exit_code}). This indicates startup issues such as missing dependencies, invalid entrypoints, or configuration problems.\nContainer logs:\n\n========== Stdout ==========\n{logs_ps.stdout}\n\n========== Stderr ==========\n{logs_ps.stderr}")
 
     def _store_active_containers(self):
-        containers = { ctr['name'] : {'id': cid, 'mem_limit': ctr['mem_limit'], 'cpus': ctr['cpus'], 'cpuset': ctr['cpuset'], 'memory_swap': ctr['memory_swap'], 'oom_score_adj': ctr['oom_score_adj']} for cid, ctr in self.__containers.items()}
+        containers = { ctr['name'] : {'id': cid, 'mem_limit': ctr['mem_limit'], 'cpus': ctr['cpus'], 'cpuset': ctr['cpuset'], 'memory_swap': ctr['memory_swap'], 'oom_score_adj': ctr['oom_score_adj'], 'image': ctr['image'], 'image_size': ctr['image_size'], 'mounts': ctr['mounts']} for cid, ctr in self.__containers.items()}
 
         DB().query("""
             UPDATE runs
             SET containers = %s
             WHERE id = %s
-            """, params=(json.dumps(containers), self._run_id))
+            """, params=(json.dumps(utils.filter_sensitive_data_structure(containers)), self._run_id))
 
     def _check_running_containers(self, step_description: str):
         for container_info in self.__containers.values():
@@ -1563,11 +1564,13 @@ class ScenarioRunner:
         # into kaniko as /output, and Docker Desktop's virtiofs caches inode<->path mappings.
         self._initialize_folder(self._build_dir)
 
-    def _save_image_and_volume_sizes(self):
+    def _collect_image_sizes(self):
+        # Attached to the container data in [BOOT] and stored with the containers.
+        # Determined here already, as inspecting them in [BOOT] would distort the measurement of that phase.
+        # docker image inspect only queries the daemon metadata and does not touch the file system caches of repository or mounts
+        print(TerminalColors.HEADER, '\nCollecting image sizes', TerminalColors.ENDC)
 
-        print(TerminalColors.HEADER, '\nSaving image and volume sizes', TerminalColors.ENDC)
-
-        for _, service in self.__usage_scenario.get('services', {}).items():
+        for service_name, service in self.__usage_scenario.get('services', {}).items():
             tmp_img_name = self._clean_image_name(service['image'])
 
             # This will report bogus values on macOS sadly that do not align with "docker images" size info ...
@@ -1576,46 +1579,115 @@ class ScenarioRunner:
                 encoding='UTF-8',
                 errors='replace',
             )
-            self.__image_sizes[service['image']] = int(output.strip())
+            self.__service_image_sizes[service_name] = int(output.strip())
 
-        # du -s -b does not work on macOS and also the docker image is in a VM and not accessible with du for us
-        # This call is guarded with --allow-unsafe bc volume information reveals host filesystem paths
-        # and potentially also volumes from other users can be probed through this
-        if not self._skip_volume_inspect and self._allow_unsafe and platform.system() not in ('Darwin', 'Windows'):
-            ephemeral_volumes = self._get_ephemeral_volume_names()
-            for volume in self._get_declared_volumes():
-                # Ephemeral volumes are only created in [BOOT] and are thus empty / not yet existing at this point
-                if volume in ephemeral_volumes:
-                    continue
-                # A missing volume is not an inspection problem. If it is mounted, setting up the service fails with a clear error
-                ps = subprocess.run(
-                    ['docker', 'volume', 'inspect', self._resolve_volume_name(volume), '--format={{.Mountpoint}}'],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='UTF-8', errors='replace', check=False
-                )
-                if ps.returncode != 0:
-                    continue
-                # This will report bogus values on macOS sadly that do not align with "docker images" size info ...
+    def _collect_mounts(self):
+        # Must run before _clear_caches(): walking repository and host folders fills the dentry / inode caches.
+        # Running it afterwards would let these caches influence [BASELINE] and all following phases.
+        # The mounts are attached to the container data in [BOOT] and stored with the containers.
+        # This is also the only place where services.*.volumes are parsed. _setup_services reuses the docker arguments
+        print(TerminalColors.HEADER, '\nCollecting mounts', TerminalColors.ENDC)
+
+        # Only mounts that are used in the run are looked at. Which other volumes or folders exist on the host is never logged.
+        #
+        # size is None if not determined:
+        # - ephemeral and anonymous volumes: created empty by GMT / docker in [BOOT]. Written data is in the container disk I/O
+        # - bind mounts inside the repository: already part of the repository size
+        # - --skip-mount-inspect: no mount is inspected (repository, relations, volumes and bind mounts). The mounts are still logged
+
+        host_sizes = {} # host path -> size. Repository and relations are mounted into every container, so walk them only once
+
+        def host_size(path):
+            if self._skip_mount_inspect:
+                return None
+            if path not in host_sizes:
                 try:
-                    output = subprocess.check_output(
-                        ['du', '-s', '-b', ps.stdout.strip()],
-                        encoding='UTF-8', errors='replace'
-                    )
+                    host_sizes[path] = self._get_folder_size(path)
+                except OSError as exc:
+                    raise RuntimeError(f"Size of mount {path} could not be determined. Consider running with --skip-mount-inspect.") from exc
+            return host_sizes[path]
 
-                    self.__volume_sizes[volume] = int(output.strip().split('\t', maxsplit=1)[0])
-                except Exception as exc:
-                    raise RuntimeError('Docker volumes could not be inspected. This can happen if you are storing images in a root only accessible location. Consider switching to docker rootless, running with --skip-volume-inspect or running GMT with sudo.') from exc
+        self._name_ephemeral_volumes() # the docker arguments need the final volume names. The volumes are created in [BOOT]
 
-        if self._dev_no_save:
-            print('Skipping saving of image and volume sizes due to --dev-no-save')
-            return
+        for service_name, service in self.__usage_scenario.get('services', {}).items():
+            mounts = [{
+                'type': 'repository',
+                'source': self._repo_folder.as_posix(),
+                'target': service.get('folder-destination', '/tmp/repo'),
+                'readonly': True,
+                'size': host_size(self._repo_folder.as_posix()),
+            }]
+            for relation_key, relation in self.__relations.items():
+                mounts.append({
+                    'type': 'relation',
+                    'name': relation_key,
+                    'source': relation['mount_path'],
+                    'target': f"/tmp/relations/{relation_key}",
+                    'readonly': True,
+                    'size': host_size(relation['mount_path']),
+                })
 
-        DB().query("""
-            UPDATE runs
-            SET machine_specs = machine_specs || %s
-            WHERE id = %s
-            """, params=(json.dumps({'Container Image Sizes': self.__image_sizes, 'Container Volume Sizes': self.__volume_sizes}), self._run_id))
+            self.__service_mount_args[service_name] = []
+            for docker_args, mount in self._get_service_volume_mounts(service_name, service):
+                if mount['type'] == 'bind' and not mount['in_repository']:
+                    mount['size'] = host_size(mount['source'])
+                mounts.append(mount)
+                self.__service_mount_args[service_name].extend(docker_args)
 
+            self.__service_mounts[service_name] = mounts
 
+        external_volumes = [
+            mount for mounts in self.__service_mounts.values() for mount in mounts
+            if mount['type'] == 'volume' and not mount['ephemeral']
+        ]
+        if external_volumes and not self._skip_mount_inspect:
+            volume_sizes = self._get_docker_volume_sizes({mount['source'] for mount in external_volumes})
+            for mount in external_volumes:
+                mount['size'] = volume_sizes.get(mount['source'])
+
+    @staticmethod
+    def _get_docker_volume_sizes(volume_names):
+        # The docker daemon determines the sizes. du on the volume mountpoints would need root on non-rootless hosts.
+        # docker system df lists all volumes of the host. Only the requested ones are returned and thus logged.
+        # The CLI only reports human readable sizes with 4 significant digits (e.g. 1.235GB), so we parse them back to bytes
+        output = subprocess.check_output(['docker', 'system', 'df', '-v', '--format', '{{json .Volumes}}'], encoding='UTF-8', errors='replace')
+        units = {'B': 1, 'kB': 1e3, 'MB': 1e6, 'GB': 1e9, 'TB': 1e12, 'PB': 1e15}
+        sizes = {}
+        for volume in json.loads(output) or []:
+            if volume['Name'] not in volume_names:
+                continue
+            match = re.fullmatch(r"([0-9.]+)\s*([kMGTP]?B)", volume['Size'])
+            if not match:
+                raise RuntimeError(f"Could not parse size {volume['Size']} of volume {volume['Name']} from docker system df")
+            sizes[volume['Name']] = round(float(match[1]) * units[match[2]])
+        return sizes
+
+    @staticmethod
+    def _get_folder_size(path):
+        # Apparent size in bytes of all files and symlinks below path. Same unit as docker image inspect .Size.
+        # Identical to GNU du -s -b (coreutils >= 9), but works the same on Linux, macOS and Windows.
+        # Directories count 0, as their own size is file system specific (e.g. 4096 on ext4, 0 on NTFS).
+        # Symlinks are not followed, except for path itself, as docker also mounts its target. Hard links are counted once
+        top = os.stat(path)
+        if not stat.S_ISDIR(top.st_mode):
+            return top.st_size
+
+        seen_inodes = set()
+        total = 0
+        folders = [path]
+        while folders:
+            with os.scandir(folders.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append(entry.path)
+                        continue
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    if entry_stat.st_nlink > 1:
+                        if (entry_stat.st_dev, entry_stat.st_ino) in seen_inodes:
+                            continue
+                        seen_inodes.add((entry_stat.st_dev, entry_stat.st_ino))
+                    total += entry_stat.st_size
+        return total
 
     def _setup_networks(self):
         # for some rare containers there is no network, like machine learning for example
@@ -1695,19 +1767,22 @@ class ScenarioRunner:
         if ps.returncode != 0:
             raise RuntimeError(f"Could not find volume '{volume}' locally from service: {service_name}. The volume must be created manually before it can be loaded. GMT does not create named volumes. - Error from Docker: {ps.stderr}")
 
+    def _name_ephemeral_volumes(self):
+        # Docker volumes can neither be renamed nor aliased. Containers only see the mount target though,
+        # so we create the volume under a unique name per run to never collide with volumes already present
+        # on the machine or with volumes of concurrent runs. Same approach as docker compose (<project>_<volume>).
+        # Only the names are determined here, so the mounts can be parsed once before [BASELINE]. _setup_volumes creates them in [BOOT]
+        run_marker = uuid.uuid4().hex[:12]
+        for volume in self._get_ephemeral_volume_names():
+            self.__volume_name_map[volume] = utils.container_name(f"gmt_{run_marker}_{volume}")
+
     def _setup_volumes(self):
-        ephemeral_volumes = self._get_ephemeral_volume_names()
-        if not ephemeral_volumes:
+        if not self.__volume_name_map:
             return
 
         print(TerminalColors.HEADER, '\nSetting up ephemeral volumes', TerminalColors.ENDC)
 
-        # Docker volumes can neither be renamed nor aliased. Containers only see the mount target though,
-        # so we create the volume under a unique name per run to never collide with volumes already present
-        # on the machine or with volumes of concurrent runs. Same approach as docker compose (<project>_<volume>).
-        run_marker = uuid.uuid4().hex[:12]
-        for volume in ephemeral_volumes:
-            resolved_volume = utils.container_name(f"gmt_{run_marker}_{volume}")
+        for volume, resolved_volume in self.__volume_name_map.items():
             print('Creating volume: ', resolved_volume)
             # remove first if present to not get error, but do not make check=True
             subprocess.run(['docker', 'volume', 'rm', '-f', resolved_volume], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -1720,7 +1795,6 @@ class ScenarioRunner:
                 encoding='UTF-8', errors='replace'
             )
             self.__volumes.append(resolved_volume)
-            self.__volume_name_map[volume] = resolved_volume
 
     def _order_services(self, services):
         names_ordered = []
@@ -1749,6 +1823,109 @@ class ScenarioRunner:
         print("Startup order: ", names_ordered)
         return OrderedDict((key, services[key]) for key in names_ordered)
 
+    def _get_service_volume_mounts(self, service_name, service):
+        # Translates services.*.volumes into docker arguments and a description of the mount for logging.
+        # Called once in _collect_mounts. Needs the ephemeral volume names from _name_ephemeral_volumes.
+        # Returns a list of (docker_args, mount)
+        ephemeral_volumes = self._get_ephemeral_volume_names()
+        mounts = []
+
+        if self._allow_unsafe:
+            for volume in service.get('volumes', []):
+                vol = host_platform.split_volume_spec(volume, 1) # there might be an :ro etc at the end, so only split once
+                # -v options are comma separated after the target, e.g. /data:/data:ro,z
+                options = vol[1].split(':', maxsplit=1)[1].split(',') if len(vol) > 1 and ':' in vol[1] else []
+                readonly = 'ro' in options or 'readonly' in options
+                # since the volume can be bind or anonymous we use the more flexible -v syntax here
+                if vol[0] in self._get_declared_volumes(): # named volume declared in the top-level volumes key
+                    if vol[0] not in ephemeral_volumes: # external volume. Ephemeral ones are created by GMT
+                        self._check_named_volume_exists(vol[0], service_name)
+                    mounts.append((['-v', f"{self._resolve_volume_name(vol[0])}:{vol[1]}"], {
+                        'type': 'volume', 'name': vol[0], 'source': vol[0], 'target': vol[1].split(':')[0], 'readonly': readonly,
+                        'ephemeral': vol[0] in ephemeral_volumes, 'size': None,
+                    }))
+                elif not Path(vol[0]).is_absolute(): # we have a bind-mount with relative path
+                    path = Path(self.__working_folder, vol[0]).resolve()
+                    if not path.exists():
+                        raise RuntimeError(f"Service '{service_name}' volume path does not exist: {path}")
+                    mounts.append((['-v', f"{path.as_posix()}:{vol[1]}"], {
+                        'type': 'bind', 'source': path.as_posix(), 'target': vol[1].split(':')[0], 'readonly': readonly,
+                        'in_repository': path.is_relative_to(self._repo_folder), 'size': None,
+                    }))
+                elif len(vol) == 1: # anonymous volume. Created empty by docker
+                    mounts.append((['-v', f"{volume}"], {
+                        'type': 'volume', 'name': None, 'source': None, 'target': vol[0], 'readonly': False,
+                        'ephemeral': True, 'size': None,
+                    }))
+                else: # absolute host path
+                    mounts.append((['-v', f"{volume}"], {
+                        'type': 'bind', 'source': vol[0], 'target': vol[1].split(':')[0], 'readonly': readonly,
+                        'in_repository': Path(vol[0]).resolve().is_relative_to(self._repo_folder), 'size': None,
+                    }))
+            return mounts
+
+        for volume in service.get('volumes', []):
+            vol = host_platform.split_volume_spec(volume)
+
+            vol_len = len(vol)
+            # We always assume the format to be ./dir:dir:[flag] as when we would
+            # allow None bind mounts then people
+            # could create volumes that would linger on our system.
+
+            if vol_len < 2 or vol_len > 3:
+                raise ValueError(f"Volume mount path '{volume}' is malformed should be source:target:MOUNT_OPTION")
+
+            mount_src = vol[0]
+            mount_target = vol[1]
+            mount_option = '' # read-write by default. But will work only with allow list
+
+            if vol_len == 3:
+                if vol[2] == 'ro' or vol[2] == 'readonly':
+                    mount_option = ',readonly'
+                else:
+                    raise ValueError(f"Service '{service_name}': We only allow readonly (ro) or no parameter (writeable) for volume mounts. Volume: {volume}")
+
+            mount = {'source': mount_src, 'target': mount_target, 'readonly': mount_option == ',readonly', 'size': None}
+            try: # Path.resolve and _join_paths can error
+
+                mount_string = f"{mount_src}{mount_option}"
+                if mount_string in self._allowed_volume_mounts:
+                    if not Path(mount_src).is_absolute() and not mount_src.startswith(('.', '..')): # volume case. should exist
+                        mount_type = 'volume'
+                        self._check_named_volume_exists(mount_src, service_name)
+                        mount.update({'type': 'volume', 'name': mount_src, 'ephemeral': False})
+
+                    else: # path case. Check path if on machine as -v will create folder otherwise
+                        mount_type = 'bind'
+                        if not Path(mount_src).is_absolute():
+                            raise ValueError(f"Mount path in allow listed volume mounts must be absolute. Value was: {mount_src}")
+                        mount_src = Path(mount_src).resolve(strict=True).as_posix()
+                        mount.update({'type': 'bind', 'source': mount_src, 'in_repository': Path(mount_src).is_relative_to(self._repo_folder)})
+
+                elif mount_src in ephemeral_volumes: # ephemeral named volume created by GMT for this run. read-write is allowed
+                    mount_type = 'volume'
+                    mount.update({'type': 'volume', 'name': mount_src, 'ephemeral': True})
+                    mount_src = self._resolve_volume_name(mount_src)
+
+                else:
+                    mount_type = 'bind'
+                    if mount_option != ',readonly':
+                        raise RuntimeError(f"Service '{service_name}': We only allow readonly (ro) as parameter in volume mounts in safe mode. Volume: {volume} - Try --allow-unsafe if you are running locally")
+                    mount_src = self._join_paths(self.__working_folder, mount_src).as_posix()
+                    mount.update({'type': 'bind', 'source': mount_src, 'in_repository': True}) # _join_paths does not allow leaving the repository
+            except FileNotFoundError as exc:
+                raise RuntimeError(f"The mount path {mount_src} could not be loaded or found at the specified path.") from exc
+
+
+            if ',' in mount_src: # when supplying a comma a user can repeat the ,src= directive effectively altering the source to be mounted
+                raise ValueError(f"Mount source path may not contain commas (,) in the name: {mount_src}")
+            if ',' in mount_target: # when supplying a comma a user can repeat the ,src= directive effectively altering the source to be mounted
+                raise ValueError(f"Mount target path may not contain commas (,) in the name: {mount_target}")
+
+            mounts.append((['--mount', f"type={mount_type},source={mount_src},target={mount_target}{mount_option}"], mount))
+
+        return mounts
+
     def _setup_services(self):
         print(TerminalColors.HEADER, '\nSetting up services', TerminalColors.ENDC)
         # technically the usage_scenario needs no services and can also operate on an empty list
@@ -1766,7 +1943,10 @@ class ScenarioRunner:
                 'name': container_name,
                 'log-stdout': service.get('log-stdout', True),
                 'log-stderr': service.get('log-stderr', True),
-                'read-notes-stdout': service.get('read-notes-stdout', False)
+                'read-notes-stdout': service.get('read-notes-stdout', False),
+                'image': service['image'],
+                'image_size': self.__service_image_sizes.get(service_name), # collected after [INSTALLATION] in _collect_image_sizes
+                'mounts': self.__service_mounts.get(service_name, []), # collected before the cache clearing in _collect_mounts
             }
 
             print(TerminalColors.HEADER, '\nSetting up container for service:', service_name, TerminalColors.ENDC)
@@ -1809,78 +1989,7 @@ class ScenarioRunner:
                 docker_run_string[2:2] = self.__docker_params
 
 
-            if 'volumes' in service:
-                if self._allow_unsafe:
-                    for volume in service['volumes']:
-                        docker_run_string.append('-v') # since the volume can be bind or anonymous we use the more flexible -v syntax here
-                        vol = host_platform.split_volume_spec(volume, 1) # there might be an :ro etc at the end, so only split once
-                        if vol[0] in self._get_declared_volumes(): # named volume declared in the top-level volumes key
-                            if vol[0] not in self.__volume_name_map: # external volume. Ephemeral ones were already created by GMT
-                                self._check_named_volume_exists(vol[0], service_name)
-                            docker_run_string.append(f"{self._resolve_volume_name(vol[0])}:{vol[1]}")
-                        elif not Path(vol[0]).is_absolute(): # we have a bind-mount with relative path
-                            path = Path(self.__working_folder, vol[0]).resolve()
-                            if not path.exists():
-                                raise RuntimeError(f"Service '{service_name}' volume path does not exist: {path}")
-                            docker_run_string.append(f"{path.as_posix()}:{vol[1]}")
-                        else:
-                            docker_run_string.append(f"{volume}")
-                else:
-                    for volume in service['volumes']:
-                        vol = host_platform.split_volume_spec(volume)
-
-                        vol_len = len(vol)
-                        # We always assume the format to be ./dir:dir:[flag] as when we would
-                        # allow None bind mounts then people
-                        # could create volumes that would linger on our system.
-
-                        if vol_len < 2 or vol_len > 3:
-                            raise ValueError(f"Volume mount path '{volume}' is malformed should be source:target:MOUNT_OPTION")
-
-                        mount_src = vol[0]
-                        mount_target = vol[1]
-                        mount_option = '' # read-write by default. But will work only with allow list
-
-                        if vol_len == 3:
-                            if vol[2] == 'ro' or vol[2] == 'readonly':
-                                mount_option = ',readonly'
-                            else:
-                                raise ValueError(f"Service '{service_name}': We only allow readonly (ro) or no parameter (writeable) for volume mounts. Volume: {volume}")
-
-                        try: # Path.resolve and _join_paths can error
-
-                            mount_string = f"{mount_src}{mount_option}"
-                            if mount_string in self._allowed_volume_mounts:
-                                if not Path(mount_src).is_absolute() and not mount_src.startswith(('.', '..')): # volume case. should exist
-                                    mount_type = 'volume'
-                                    self._check_named_volume_exists(mount_src, service_name)
-
-                                else: # path case. Check path if on machine as -v will create folder otherwise
-                                    mount_type = 'bind'
-                                    if not Path(mount_src).is_absolute():
-                                        raise ValueError(f"Mount path in allow listed volume mounts must be absolute. Value was: {mount_src}")
-                                    mount_src = Path(mount_src).resolve(strict=True).as_posix()
-
-                            elif mount_src in self.__volume_name_map: # ephemeral named volume created by GMT for this run. read-write is allowed
-                                mount_type = 'volume'
-                                mount_src = self._resolve_volume_name(mount_src)
-
-                            else:
-                                mount_type = 'bind'
-                                if mount_option != ',readonly':
-                                    raise RuntimeError(f"Service '{service_name}': We only allow readonly (ro) as parameter in volume mounts in safe mode. Volume: {volume} - Try --allow-unsafe if you are running locally")
-                                mount_src = self._join_paths(self.__working_folder, mount_src).as_posix()
-                        except FileNotFoundError as exc:
-                            raise RuntimeError(f"The mount path {mount_src} could not be loaded or found at the specified path.") from exc
-
-
-                        if ',' in mount_src: # when supplying a comma a user can repeat the ,src= directive effectively altering the source to be mounted
-                            raise ValueError(f"Mount source path may not contain commas (,) in the name: {mount_src}")
-                        if ',' in mount_target: # when supplying a comma a user can repeat the ,src= directive effectively altering the source to be mounted
-                            raise ValueError(f"Mount target path may not contain commas (,) in the name: {mount_target}")
-
-                        docker_run_string.append('--mount')
-                        docker_run_string.append(f"type={mount_type},source={mount_src},target={mount_target}{mount_option}")
+            docker_run_string.extend(self.__service_mount_args[service_name]) # parsed once in _collect_mounts
 
             if service.get('init', False):
                 docker_run_string.append('--init')
@@ -3317,8 +3426,9 @@ class ScenarioRunner:
         self.__docker_params.clear()
         self.__working_folder = self._repo_folder
         self.__working_folder_rel = Path('')
-        self.__image_sizes.clear()
-        self.__volume_sizes.clear()
+        self.__service_image_sizes.clear()
+        self.__service_mounts.clear()
+        self.__service_mount_args.clear()
         self.__warnings.clear()
         self.__usage_scenario.clear()
         self.__usage_scenario_variables_used_buffer.clear()
@@ -3412,11 +3522,13 @@ class ScenarioRunner:
             self._remove_docker_images()
             self._prepare_docker_credentials()
             self._download_dependencies()
+            self._collect_mounts() # before clearing the caches, so the file system walk does not influence any phase
+            self._clear_caches() # so the machine specs (e.g. Available Memory) are logged without caches
             self._initialize_run() # have this as close to the start of measurement
             if self._debugger.active:
                 self._debugger.pause('Initial load complete. Waiting to start metric providers')
 
-            self._clear_caches()
+            self._clear_caches() # _initialize_run reads many files (hardware info, pip freeze, git). They must not be cached in [BASELINE]
 
             self._start_metric_providers(allow_other=True, allow_container=False)
             if self._debugger.active:
@@ -3435,7 +3547,7 @@ class ScenarioRunner:
             self._build_docker_images()
             self._end_phase('[INSTALLATION]')
 
-            self._save_image_and_volume_sizes()
+            self._collect_image_sizes()
 
             if self._debugger.active:
                 self._debugger.pause('Container build complete. Waiting to start container boot')
