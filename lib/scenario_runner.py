@@ -1567,19 +1567,23 @@ class ScenarioRunner:
     def _collect_image_sizes(self):
         # Attached to the container data in [BOOT] and stored with the containers.
         # Determined here already, as inspecting them in [BOOT] would distort the measurement of that phase.
-        # docker image inspect only queries the daemon metadata and does not touch the file system caches of repository or mounts
+        # docker history only queries the daemon metadata and does not touch the file system caches of repository or mounts
         print(TerminalColors.HEADER, '\nCollecting image sizes', TerminalColors.ENDC)
 
         for service_name, service in self.__usage_scenario.get('services', {}).items():
             tmp_img_name = self._clean_image_name(service['image'])
 
-            # This will report bogus values on macOS sadly that do not align with "docker images" size info ...
+            # Sum of all uncompressed layers. Do not use .Size of docker image inspect: Depending on docker version and image store
+            # (classic / containerd) it is the uncompressed size, the compressed size or the sum of both.
             output = subprocess.check_output(
-                ['docker', 'image', 'inspect', tmp_img_name, '--format={{.Size}}'],
+                ['docker', 'history', '--human=false', '--format={{.Size}}', tmp_img_name],
                 encoding='UTF-8',
                 errors='replace',
             )
-            self.__service_image_sizes[service_name] = int(output.strip())
+            image_size = sum(int(size) for size in output.split())
+            if image_size == 0: # docker reports 0 for layers that are not unpacked in the containerd image store
+                raise RuntimeError(f"Size of image {tmp_img_name} could not be determined. docker history reported no layer sizes.")
+            self.__service_image_sizes[service_name] = image_size
 
     def _collect_mounts(self):
         # Must run before _clear_caches(): walking repository and host folders fills the dentry / inode caches.
@@ -1664,7 +1668,7 @@ class ScenarioRunner:
 
     @staticmethod
     def _get_folder_size(path):
-        # Apparent size in bytes of all files and symlinks below path. Same unit as docker image inspect .Size.
+        # Apparent size in bytes of all files and symlinks below path. Same unit as the image sizes from docker history.
         # Identical to GNU du -s -b (coreutils >= 9), but works the same on Linux, macOS and Windows.
         # Directories count 0, as their own size is file system specific (e.g. 4096 on ext4, 0 on NTFS).
         # Symlinks are not followed, except for path itself, as docker also mounts its target. Hard links are counted once

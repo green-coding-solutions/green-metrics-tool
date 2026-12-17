@@ -1,7 +1,6 @@
 import os
 import subprocess
 import io
-import platform
 
 GMT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../')
 
@@ -409,11 +408,9 @@ def test_volume_dot_path_unsafe(scenario_filename):
             os.remove(created_file)
 
 def _assert_gcb_stress_image_size(image_size):
-    # Fixed ranges per architecture as a guard if the size calculation of docker changes
-    if platform.machine() in ('arm64', 'aarch64'):
-        assert 19000000 < image_size < 20000000, image_size
-    else:
-        assert 9000000 < image_size < 10000000, image_size
+    # Uncompressed size. Similar for amd64 and arm64. The range leaves room for block rounding in the containerd image store.
+    # Must fail if the compressed size (~9 MB) or compressed + uncompressed (~28 MB) is reported
+    assert 18000000 < image_size < 22000000, image_size
 
 @pytest.mark.xdist_group(name="volume-loading")
 def test_volume_inspect():
