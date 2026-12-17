@@ -920,6 +920,181 @@ def test_phase_stats_custom_metric_default_sci():
     warnings = DB().fetch_all('SELECT message FROM warnings WHERE run_id = %s', params=(run_id, ))
     assert not [w for w in warnings if 'custom_' in w[0]], warnings
 
+def test_phase_stats_custom_metric_type_mean():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    stress_start = Tests.TEST_MEASUREMENT_PHASES[7]['start']
+    import_custom_metric(
+        run_id,
+        'custom_open_fds',
+        'count',
+        [
+            (stress_start + 100_000, 40),
+            (stress_start + 300_000, 2),
+            (stress_start + 500_000, 30),
+        ],
+        detail_name='gcb-alpine-stress',
+    )
+
+    build_and_store_phase_stats(run_id, custom_metric_types={'custom_open_fds': 'MEAN'})
+
+    stress_phase_data = DB().fetch_one(
+        'SELECT detail_name, unit, value, type, max_value, min_value FROM phase_stats WHERE phase = %s AND metric = %s',
+        params=('007_Stress', 'custom_open_fds'),
+        fetch_mode='dict',
+    )
+
+    # Every captured value counts the same: (40 + 2 + 30) / 3 = 24
+    # A TOTAL would have given 72, which is meaningless for a gauge like open file descriptors.
+    assert stress_phase_data['detail_name'] == 'gcb-alpine-stress'
+    assert stress_phase_data['unit'] == 'count'
+    assert stress_phase_data['value'] == 24
+    assert stress_phase_data['type'] == 'MEAN'
+    assert stress_phase_data['max_value'] == 40
+    assert stress_phase_data['min_value'] == 2
+
+    runtime_data = DB().fetch_one(
+        'SELECT value, type, max_value, min_value FROM phase_stats WHERE phase = %s AND metric = %s',
+        params=('004_[RUNTIME]', 'custom_open_fds'),
+        fetch_mode='dict',
+    )
+
+    # The metric only has samples in the Stress sub phase. Its MEAN over the runtime must therefore be the
+    # MEAN of the Stress phase and not be diluted by the sub phases in which the metric did not exist.
+    assert runtime_data['value'] == 24
+    assert runtime_data['type'] == 'MEAN'
+    assert runtime_data['max_value'] == 40
+    assert runtime_data['min_value'] == 2
+
+def test_phase_stats_custom_metric_type_mean_over_multiple_sub_phases():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    stress_phase = Tests.TEST_MEASUREMENT_PHASES[7]
+    download_phase = Tests.TEST_MEASUREMENT_PHASES[8]
+    import_custom_metric(
+        run_id,
+        'custom_login_latency',
+        'ms',
+        [
+            (stress_phase['start'] + 100_000, 100),
+            (stress_phase['start'] + 200_000, 100),
+            (stress_phase['start'] + 900_000, 700), # long gap to the previous value must not give it more weight
+            (download_phase['start'] + 100_000, 1500),
+        ],
+        detail_name='k6',
+    )
+
+    build_and_store_phase_stats(run_id, custom_metric_types={'custom_login_latency': 'MEAN'})
+
+    data = DB().fetch_all(
+        'SELECT phase, value, type, max_value, min_value FROM phase_stats WHERE metric = %s ORDER BY phase ASC',
+        params=('custom_login_latency', ),
+        fetch_mode='dict',
+    )
+
+    # Phases without a value have no row (N/A) and do not count as 0
+    assert [(row['phase'], row['value'], row['type'], row['max_value'], row['min_value']) for row in data] == [
+        ('004_[RUNTIME]', 600, 'MEAN', 1500, 100), # mean of all four values. Not the mean of the two phases
+        ('007_Stress', 300, 'MEAN', 700, 100),
+        ('008_Download', 1500, 'MEAN', 1500, 1500),
+    ]
+
+@pytest.mark.parametrize('custom_metric_type, expected_stress, expected_download, expected_runtime', [
+    ('LAST', 30, 5, 5), # RUNTIME is the value of the last sub phase
+    ('TOTAL', 72, 105, 177), # unchanged default for comparison
+])
+def test_phase_stats_custom_metric_type_last(custom_metric_type, expected_stress, expected_download, expected_runtime):
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    stress_start = Tests.TEST_MEASUREMENT_PHASES[7]['start']
+    download_start = Tests.TEST_MEASUREMENT_PHASES[8]['start']
+    import_custom_metric(
+        run_id,
+        'custom_queue_length',
+        'count',
+        [
+            (stress_start + 100_000, 40),
+            (stress_start + 300_000, 2),
+            (stress_start + 500_000, 30),
+            (download_start + 100_000, 100),
+            (download_start + 200_000, 5),
+        ],
+        detail_name='gcb-alpine-stress',
+    )
+
+    build_and_store_phase_stats(run_id, custom_metric_types={'custom_queue_length': custom_metric_type})
+
+    data = DB().fetch_all(
+        'SELECT phase, value, type, max_value, min_value FROM phase_stats WHERE metric = %s ORDER BY phase ASC',
+        params=('custom_queue_length', ),
+        fetch_mode='dict',
+    )
+
+    assert [(row['phase'], row['value'], row['type'], row['max_value'], row['min_value']) for row in data] == [
+        ('004_[RUNTIME]', expected_runtime, custom_metric_type, 100, 2),
+        ('007_Stress', expected_stress, custom_metric_type, 40, 2),
+        ('008_Download', expected_download, custom_metric_type, 100, 5),
+    ]
+
+@pytest.mark.parametrize('custom_metric_type, expected_stress, expected_runtime', [
+    ('MEAN', 24, 24),
+    ('LAST', 30, 30), # the default of the later Download phase is not the last captured value
+])
+def test_phase_stats_custom_metric_type_with_default(custom_metric_type, expected_stress, expected_runtime):
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    stress_start = Tests.TEST_MEASUREMENT_PHASES[7]['start']
+    import_custom_metric(
+        run_id,
+        'custom_queue_length',
+        'count',
+        [(stress_start + 100_000, 40), (stress_start + 300_000, 2), (stress_start + 500_000, 30)],
+        detail_name='gcb-alpine-stress',
+    )
+
+    build_and_store_phase_stats(
+        run_id,
+        custom_metric_defaults={
+            'custom_queue_length': {'value': 5, 'unit': 'count'},
+            'custom_never_captured': {'value': 7, 'unit': 'count'},
+        },
+        custom_metric_types={'custom_queue_length': custom_metric_type, 'custom_never_captured': custom_metric_type},
+    )
+
+    data = DB().fetch_all('SELECT phase, metric, value, type FROM phase_stats WHERE metric LIKE %s', params=('custom_%%', ), fetch_mode='dict')
+    values = {(row['metric'], row['phase']): row['value'] for row in data}
+
+    assert len(data) == 2 * len(Tests.TEST_MEASUREMENT_PHASES) # exactly one row per phase. Also for [RUNTIME]
+    assert all(row['type'] == custom_metric_type for row in data)
+
+    assert values[('custom_queue_length', '007_Stress')] == expected_stress
+    assert values[('custom_queue_length', '008_Download')] == 5
+    assert values[('custom_queue_length', '004_[RUNTIME]')] == expected_runtime
+
+    assert values[('custom_never_captured', '007_Stress')] == 7
+    assert values[('custom_never_captured', '004_[RUNTIME]')] == 7 # not summed up over the sub phases
+
+@pytest.mark.parametrize('metric, unit', [
+    ('custom_energy_remaining', 'uJ'),
+    ('custom_carbon_budget', 'ugCO2e'),
+])
+def test_phase_stats_custom_metric_type_wins_over_name_patterns(metric, unit):
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    stress_start = Tests.TEST_MEASUREMENT_PHASES[7]['start']
+    import_custom_metric(
+        run_id,
+        metric,
+        unit,
+        [(stress_start + 100_000, 40), (stress_start + 300_000, 2), (stress_start + 500_000, 30)],
+        detail_name='gcb-alpine-stress',
+    )
+
+    build_and_store_phase_stats(run_id, custom_metric_types={metric: 'LAST'})
+
+    data = DB().fetch_all('SELECT phase, metric, value, type FROM phase_stats WHERE metric LIKE %s ORDER BY phase ASC', params=('custom_%%', ), fetch_mode='dict')
+
+    # no additional power metric is derived either
+    assert [(row['phase'], row['metric'], row['value'], row['type']) for row in data] == [
+        ('004_[RUNTIME]', metric, 30, 'LAST'),
+        ('007_Stress', metric, 30, 'LAST'),
+    ]
+
 # Starts the full default set of real metric providers from test-config.yml (dev_no_metrics=False)
 # for real and asserts a narrow numeric range on the resulting real energy/SCI measurements
 # (custom_api_hits_sci_global etc.) - same class of flakiness as test_metric_providers.py's
@@ -1002,6 +1177,28 @@ def test_custom_metric_sci_run():
     row = get_row('006_Stress 2', 'custom_my_coolness', tc2)
     assert row['unit'] == 'gigacools'
     assert 10 < row['value'] < 250
+
+# Phase stats are only built with real metric providers (dev_no_metrics=False). See test_custom_metric_sci_run for the markers
+@pytest.mark.serial
+@pytest.mark.skipif(bool(os.environ.get('PYTEST_XDIST_WORKER')), reason="starts the real metric providers - run this outside of -n/xdist, on its own")
+def test_custom_metric_types_run():
+    runner = ScenarioRunner(uri=GMT_ROOT_DIR.as_posix(), uri_type='folder', filename='tests/data/usage_scenarios/stress_custom_metrics_types.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=False, dev_no_phase_stats=False, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        run_id = runner.run()
+
+    data = DB().fetch_all("SELECT phase, metric, value, type, max_value, min_value, unit FROM phase_stats WHERE run_id = %s AND metric LIKE 'custom_%%' ORDER BY phase ASC, metric ASC", params=(run_id, ), fetch_mode='dict')
+
+    assert [(d['phase'], d['metric'], d['value'], d['type'], d['max_value'], d['min_value'], d['unit']) for d in data] == [
+        ('004_[RUNTIME]', 'custom_api_hits', 77, 'TOTAL', 44, 33, 'API Hits'),
+        ('004_[RUNTIME]', 'custom_files_stored', 30, 'LAST', 30, 10, 'count'),
+        ('004_[RUNTIME]', 'custom_open_fds', 20, 'MEAN', 30, 10, 'count'),
+        ('005_Stress', 'custom_api_hits', 77, 'TOTAL', 44, 33, 'API Hits'),
+        ('005_Stress', 'custom_files_stored', 30, 'LAST', 30, 10, 'count'),
+        ('005_Stress', 'custom_open_fds', 20, 'MEAN', 30, 10, 'count'),
+    ]
 
 
 def test_calculate_co2_intensity_uses_microgram_scale():
