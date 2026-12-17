@@ -14,6 +14,10 @@ class PsuEnergyAcMcpMachineProvider(BaseMetricProvider):
             folder=folder,
         )
 
+    def _add_extra_switches(self, call_string):
+        # The binary outputs the cumulative energy counter by default. -p gives the average power of every interval instead
+        return f"{call_string} -p"
+
     def _parse_metrics(self, df):
         df = super()._parse_metrics(df) # sets detail_name
 
