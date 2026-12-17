@@ -1581,8 +1581,11 @@ class ScenarioRunner:
                 errors='replace',
             )
             image_size = sum(int(size) for size in output.split())
-            if image_size == 0: # docker reports 0 for layers that are not unpacked in the containerd image store
-                raise RuntimeError(f"Size of image {tmp_img_name} could not be determined. docker history reported no layer sizes.")
+            if image_size == 0:
+                # docker reports 0 for layers that are not unpacked in the containerd image store
+                # or for images where the history array was not added (OCI container images without docker client)
+                # Since the value is non critical we do not fail but warn
+                self._append_and_print_warning(f"Size of image {tmp_img_name} could not be determined. docker history reported no layer sizes.")
             self.__service_image_sizes[service_name] = image_size
 
     def _collect_mounts(self):
