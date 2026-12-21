@@ -212,3 +212,70 @@ def test_cluster_status_filter_machine_and_service():
 
     response = requests.get(f"{API_URL}/v1/cluster/status?service=Unknown", timeout=15)
     assert response.status_code == 422
+
+
+def test_user_settings_does_not_expose_route_allowlist():
+    response = requests.get(f"{API_URL}/v1/user/settings", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+
+    capabilities = response.json()['data']['_capabilities']
+    assert 'routes' not in capabilities['api'], Tests.assertion_info('no routes', capabilities['api'])
+    assert '{run_id}' not in response.text
+
+def test_client_errors_are_logged_as_warnings():
+    # literal route template as crawlers request it => 422 validation error
+    response = requests.get(f"{API_URL}/v1/notes/{{run_id}}", timeout=15)
+    assert response.status_code == 422, Tests.assertion_info('422', response.text)
+
+    # GET on a POST-only route => 405 through http_exception_handler
+    response = requests.get(f"{API_URL}/v1/runs/add", timeout=15)
+    assert response.status_code == 405, Tests.assertion_info('405', response.text)
+
+    # HTTPException raised in a route
+    response = requests.put(f"{API_URL}/v1/system-log", json={'log_id': 999999, 'action': 'delete'}, timeout=15)
+    assert response.status_code == 404, Tests.assertion_info('404', response.text)
+
+    levels = DB().fetch_all('SELECT level FROM system_logs')
+    assert levels == [('warning', ), ('warning', ), ('warning', )], Tests.assertion_info('3 warnings', levels)
+
+def test_get_system_logs_filters_by_level():
+    DB().query("INSERT INTO system_logs (id, title, message, level) VALUES (1, 'e', 'e', 'error'), (2, 'w', 'w', 'warning')")
+
+    response = requests.get(f"{API_URL}/v1/system-logs", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert sorted(row[0] for row in response.json()['data']) == [1, 2]
+
+    response = requests.get(f"{API_URL}/v1/system-logs?level=error", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert [row[0] for row in response.json()['data']] == [1]
+
+    response = requests.get(f"{API_URL}/v1/system-logs?level=warning", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert [row[0] for row in response.json()['data']] == [2]
+
+    response = requests.get(f"{API_URL}/v1/system-logs?level=info", timeout=15)
+    assert response.status_code == 422, Tests.assertion_info('422 for unknown level', response.text)
+
+def test_get_system_logs_stats_counts_per_day():
+    DB().query('''
+        INSERT INTO system_logs (title, message, level, created_at) VALUES
+            ('e', 'e', 'error', current_date + interval '1 hour'),
+            ('w', 'w', 'warning', current_date + interval '1 hour'),
+            ('w', 'w', 'warning', current_date + interval '2 hours'),
+            ('w', 'w', 'warning', current_date - interval '1 day' + interval '1 hour'),
+            ('e', 'e', 'error', current_date - interval '30 days')
+    ''')
+
+    response = requests.get(f"{API_URL}/v1/system-logs/stats", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    data = response.json()['data']
+
+    days = GlobalConfig().config['admin']['system_logs_warning_retention_days']
+    assert len(data) == days, Tests.assertion_info(f"{days} days", data)
+    assert [row[1:] for row in data[-2:]] == [[0, 1], [1, 2]], Tests.assertion_info('yesterday and today counts', data)
+    assert sum(row[1] for row in data) == 1, Tests.assertion_info('30 days old error outside of window', data)
+
+def test_get_system_logs_stats_empty_days_are_zero():
+    response = requests.get(f"{API_URL}/v1/system-logs/stats", timeout=15)
+    assert response.status_code == 200, Tests.assertion_info('success', response.text)
+    assert all(row[1:] == [0, 0] for row in response.json()['data'])

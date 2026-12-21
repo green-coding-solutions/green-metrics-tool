@@ -4,7 +4,7 @@ import sys
 import faulthandler
 faulthandler.enable(file=sys.__stderr__)  # will catch segfaults and write to stderr
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, Request, Response, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
@@ -30,7 +30,8 @@ app = FastAPI()
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    error_helpers.log_error(
+    # Client-caused (often crawlers following route templates) => warning, not error
+    error_helpers.log_warning(
         'Error in API call - validation_exception_handler',
         url=request.url,
         query_params=request.query_params,
@@ -49,7 +50,9 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request, exc):
     body = await request.body()
-    error_helpers.log_error(
+    # 4xx are client-caused (crawlers, wrong methods, missing auth) and only relevant as a trend => warning
+    log_function = error_helpers.log_warning if exc.status_code < 500 else error_helpers.log_error
+    log_function(
         'Error in API call - http_exception_handler',
         url=request.url,
         query_params=request.query_params,
@@ -278,16 +281,43 @@ async def get_cluster_changelog(
 
 @app.get('/v1/system-logs')
 async def get_system_logs(
+    level: Literal['error', 'warning'] | None = None, # None returns all levels
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
     ) -> dict[str, Any]:
 
-    data = DB().fetch_all(
-        'SELECT id, title, LEFT(message, %s), level, created_at, LENGTH(message) > %s FROM system_logs',
-        [MAX_LOG_CHARS, MAX_LOG_CHARS]
-    )
+    query = 'SELECT id, title, LEFT(message, %s), level, created_at, LENGTH(message) > %s FROM system_logs'
+    params = [MAX_LOG_CHARS, MAX_LOG_CHARS]
+    if level is not None:
+        query = f"{query} WHERE level = %s"
+        params.append(level)
+
+    data = DB().fetch_all(query, params)
     if data is None or data == []:
         return Response(status_code=204)
+    return {'success': True, 'data': data}
+
+# Per-day counts of errors and warnings. Only spans the warning retention window, as older warnings are deleted
+# by cron/delete_expired_system_logs.py and would make the chart look like warnings dropped to zero
+@app.get('/v1/system-logs/stats')
+async def get_system_logs_stats(
+    # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
+    user: User = Depends(authenticate) # pylint: disable=unused-argument
+    ) -> dict[str, Any]:
+
+    days = error_helpers.get_system_logs_warning_retention_days()
+
+    data = DB().fetch_all('''
+        SELECT
+            day::date,
+            COUNT(l.id) FILTER (WHERE l.level = 'error'),
+            COUNT(l.id) FILTER (WHERE l.level = 'warning')
+        FROM generate_series(current_date - (%s::int - 1), current_date, interval '1 day') AS day
+        LEFT JOIN system_logs AS l ON l.created_at >= day AND l.created_at < day + interval '1 day'
+        GROUP BY day
+        ORDER BY day ASC
+    ''', [days])
+
     return {'success': True, 'data': data}
 
 @app.put('/v1/system-log')

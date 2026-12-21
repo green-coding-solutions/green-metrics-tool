@@ -75,6 +75,19 @@ def test_user_to_dict_does_not_expose_ssh_private_key():
     finally:
         user.update_ssh_private_key('')
 
+def test_user_to_dict_does_not_expose_route_allowlist():
+    user = User(1)
+    assert user._capabilities['api']['routes'], Tests.assertion_info('seeded route allowlist', user._capabilities['api'])
+
+    user_dict = user.to_dict()
+
+    assert 'routes' not in user_dict['_capabilities']['api']
+    assert 'quotas' in user_dict['_capabilities']['api']
+    assert 'measurement' in user_dict['_capabilities']
+    # must not mutate the live user object, as authentication checks the routes on it
+    assert user._capabilities['api']['routes'], Tests.assertion_info('routes still on user object', user._capabilities['api'])
+    assert user.can_use_route('/v1/user/settings')
+
 def test_user_can_clear_ssh_private_key():
     user = User(1)
     try:

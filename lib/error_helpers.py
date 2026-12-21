@@ -61,3 +61,22 @@ def log_error(*messages, **kwargs):
         "INSERT INTO system_logs (title, message, level) VALUES (%s, %s, 'error')",
         params=('Green Metrics Tool Error', err_traceback_last)
     )
+
+def get_system_logs_warning_retention_days():
+    days = GlobalConfig().config['admin'].get('system_logs_warning_retention_days', 7) # optional key for older installs
+    if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+        raise ValueError(f"admin.system_logs_warning_retention_days must be an integer >= 1, but is: {days}")
+    return days
+
+# Warnings are for expected, client-caused failures (e.g. 4xx API requests from crawlers) that are only interesting
+# as a trend. They are not written to the error_file and are deleted from system_logs after
+# admin.system_logs_warning_retention_days by cron/delete_expired_system_logs.py. Errors are kept indefinitely
+def log_warning(*messages, **kwargs):
+    warning = format_error(*messages, **kwargs, traceback_first=False)
+
+    print(TerminalColors.WARNING, warning, TerminalColors.ENDC, file=sys.stderr)
+
+    DB().query(
+        "INSERT INTO system_logs (title, message, level) VALUES (%s, %s, 'warning')",
+        params=('Green Metrics Tool Warning', warning)
+    )

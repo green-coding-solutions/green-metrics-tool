@@ -25,6 +25,7 @@ admin:
   error_file: False
   error_email: False
   email_bcc: False
+  system_logs_warning_retention_days: 7
 
 cluster:
   api_url: http://api.green-coding.internal:9143
