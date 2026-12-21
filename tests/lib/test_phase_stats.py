@@ -1059,6 +1059,28 @@ def test_calculate_co2_intensity_uses_microgram_scale():
 
     assert derived_values == [(100,), (400,)]
 
+def test_calculate_co2_intensity_ignores_custom_metrics():
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_machine_energy(run_id)
+    import_static_carbon_intensity(run_id, 500)
+    # the name is chosen by the user and looks like an energy provider
+    import_custom_metric(
+        run_id,
+        'custom_saved_energy_machine',
+        'uJ',
+        [(Tests.TEST_MEASUREMENT_PHASES[7]['start'] + 100_000, 3_600_000)],
+        detail_name='gcb-alpine-stress',
+    )
+
+    calculate_co2_intensity(run_id)
+
+    carbon_metrics = DB().fetch_all(
+        "SELECT metric FROM measurement_metrics WHERE run_id = %s AND unit = 'ugCO2e' ORDER BY metric ASC",
+        params=(run_id,)
+    )
+
+    assert carbon_metrics == [('psu_carbon_ac_mcp_machine',)]
+
 def test_phase_stats_runtime_max_min_reconstruction():
     # reconstruct_runtime_phase() must take MAX(max_value)/MIN(min_value) across sub-phases
     # (the true sample extremes recorded per sub-phase), not MAX(value)/MIN(value) (the
