@@ -469,12 +469,16 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
                     phase_warnings.add(f"Very few samples (< 50% of observed duration or < 2) encountered in phase '{phase['name']}' and metric '{metric}', MEAN values might be inaccurate")
 
             # Must come first, as the name of a custom metric is chosen by the user and may match one of the patterns below (e.g. '_energy_')
-            if custom_metric_type != 'TOTAL':
-                # Never part of sci_phase_data_custom. The schema checker only allows `sci: true` for TOTAL custom metrics.
-                value, max_value, min_value = _aggregate_custom_metric(custom_metric_type, [metric_stats])
-                csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", value, custom_metric_type, max_value, min_value, None, None, None, unit))
-                if is_runtime_sub_phase:
-                    runtime_custom_stats.setdefault((metric, detail_name, unit), []).append(metric_stats)
+            if metric.startswith('custom_'):
+                if custom_metric_type == 'TOTAL':
+                    sci_phase_data_custom.setdefault(metric, {})[detail_name] = {'value': metric_stats['value_sum'], 'unit': unit}
+                    csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", metric_stats['value_sum'], 'TOTAL', metric_stats['max_value'], metric_stats['min_value'], metric_stats['sampling_rate_avg'], metric_stats['sampling_rate_max'], metric_stats['sampling_rate_95p'], unit))
+                else:
+                    # Never part of sci_phase_data_custom. The schema checker only allows `sci: true` for TOTAL custom metrics.
+                    value, max_value, min_value = _aggregate_custom_metric(custom_metric_type, [metric_stats])
+                    csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", value, custom_metric_type, max_value, min_value, None, None, None, unit))
+                    if is_runtime_sub_phase:
+                        runtime_custom_stats.setdefault((metric, detail_name, unit), []).append(metric_stats)
 
             elif metric in (
                 'lmsensors_temperature_component',
@@ -561,11 +565,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
                     sci_phase_data['machine_carbon_ug'] = sci_phase_data.get('machine_carbon_ug', 0) + Decimal(metric_stats['value_sum'])
 
             else: # Default
-                if metric.startswith('custom_'):
-                    sci_phase_data_custom.setdefault(metric, {})[detail_name] = {'value': metric_stats['value_sum'], 'unit': unit}
-                else:
-                    error_helpers.log_error('Unmapped phase_stat found, using default', metric=metric, detail_name=detail_name, run_id=run_id)
-
+                error_helpers.log_error('Unmapped phase_stat found, using default', metric=metric, detail_name=detail_name, run_id=run_id)
                 csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", metric_stats['value_sum'], 'TOTAL', metric_stats['max_value'], metric_stats['min_value'], metric_stats['sampling_rate_avg'], metric_stats['sampling_rate_max'], metric_stats['sampling_rate_95p'], unit))
 
 

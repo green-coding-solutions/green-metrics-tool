@@ -1052,11 +1052,15 @@ def test_phase_stats_custom_metric_type_with_default(custom_metric_type, expecte
     assert values[('custom_never_captured', '007_Stress')] == 7
     assert values[('custom_never_captured', '004_[RUNTIME]')] == 7 # not summed up over the sub phases
 
+@pytest.mark.parametrize('custom_metric_type, expected_value', [
+    ('TOTAL', 72),
+    ('LAST', 30),
+])
 @pytest.mark.parametrize('metric, unit', [
     ('custom_energy_remaining', 'uJ'),
     ('custom_carbon_budget', 'ugCO2e'),
 ])
-def test_phase_stats_custom_metric_type_wins_over_name_patterns(metric, unit):
+def test_phase_stats_custom_metric_type_wins_over_name_patterns(metric, unit, custom_metric_type, expected_value):
     run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
     stress_start = Tests.TEST_MEASUREMENT_PHASES[7]['start']
     import_custom_metric(
@@ -1067,15 +1071,44 @@ def test_phase_stats_custom_metric_type_wins_over_name_patterns(metric, unit):
         detail_name='gcb-alpine-stress',
     )
 
-    build_and_store_phase_stats(run_id, custom_metric_types={metric: 'LAST'})
+    build_and_store_phase_stats(run_id, custom_metric_types={metric: custom_metric_type})
 
     data = DB().fetch_all('SELECT phase, metric, value, type FROM phase_stats WHERE metric LIKE %s ORDER BY phase ASC', params=('custom_%%', ), fetch_mode='dict')
 
     # no additional power metric is derived either
     assert [(row['phase'], row['metric'], row['value'], row['type']) for row in data] == [
-        ('004_[RUNTIME]', metric, 30, 'LAST'),
-        ('007_Stress', metric, 30, 'LAST'),
+        ('004_[RUNTIME]', metric, expected_value, custom_metric_type),
+        ('007_Stress', metric, expected_value, custom_metric_type),
     ]
+
+@pytest.mark.parametrize('metric, unit', [
+    ('custom_energy_delivered', 'uJ'),
+    ('custom_carbon_saved', 'ugCO2e'),
+])
+def test_phase_stats_custom_metric_sci_wins_over_name_patterns(metric, unit):
+    run_id = Tests.insert_run(Tests.TEST_MEASUREMENT_PHASES)
+    Tests.import_machine_energy(run_id)
+    import_static_carbon_intensity(run_id, 500)
+    calculate_co2_intensity(run_id)
+    # imported last, so that no carbon metric is derived from it
+    import_custom_metric(
+        run_id,
+        metric,
+        unit,
+        [(Tests.TEST_MEASUREMENT_PHASES[7]['start'] + 100_000, 250)],
+        detail_name='gcb-alpine-stress',
+    )
+
+    build_and_store_phase_stats(run_id, sci={'EL': 4, 'TE': 300000, 'RS': 1}, sci_metrics=[metric])
+
+    data = DB().fetch_all('SELECT metric, value, unit FROM phase_stats WHERE phase = %s', params=('007_Stress', ), fetch_mode='dict')
+    values = {row['metric']: row['value'] for row in data}
+    units = {row['metric']: row['unit'] for row in data}
+
+    assert values[metric] == 250
+    assert units[f"{metric}_sci_global"] == f"ugCO2e/{unit}"
+    expected_sci_value = (values['psu_carbon_ac_mcp_machine'] + values['embodied_carbon_share_machine']) / Decimal(250)
+    assert math.isclose(values[f"{metric}_sci_global"], expected_sci_value, abs_tol=1)
 
 # Starts the full default set of real metric providers from test-config.yml (dev_no_metrics=False)
 # for real and asserts a narrow numeric range on the resulting real energy/SCI measurements
