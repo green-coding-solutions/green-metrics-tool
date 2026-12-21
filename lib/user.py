@@ -1,3 +1,4 @@
+import copy
 import json
 import hashlib
 
@@ -36,7 +37,7 @@ class User():
         self.__decrypted_docker_credentials = None
 
     def to_dict(self):
-        values = self.__dict__.copy()
+        values = copy.deepcopy(self.__dict__) # deep, so that callers / removals below cannot mutate the live user object
         del values['_id']
         values.pop('_User__encrypted_ssh_private_key', None)
         values.pop('_User__decrypted_ssh_private_key', None)
