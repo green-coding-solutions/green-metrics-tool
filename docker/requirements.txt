@@ -2,7 +2,7 @@ gunicorn==27.0.1
 psycopg_pool==3.3.4
 psycopg[binary]==3.3.10
 uvicorn[standard]==0.57.0
-fastapi[standard]==0.163.1
+fastapi[standard]==0.168.3
 starlette>=1.10.0
 pandas==3.1.2
 PyYAML==6.0.5
