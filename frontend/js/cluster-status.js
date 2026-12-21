@@ -265,14 +265,19 @@ $(document).ready(function () {
             },
         });
 
+        let system_logs_request_id = 0; // only the latest selection may fill the table, as responses can arrive out of order
         system_logs_level_filter.addEventListener('change', async function() {
+            const request_id = ++system_logs_request_id;
             try {
                 const data = await fetchSystemLogs(this.value);
+                if (request_id !== system_logs_request_id) return;
                 system_logs_table.clear().rows.add(data).draw();
             } catch (err) {
+                if (request_id !== system_logs_request_id) return;
                 showNotification('Could not get system logs from API', err);
             }
         });
+        system_logs_level_filter.disabled = false;
 
     })();
 });
