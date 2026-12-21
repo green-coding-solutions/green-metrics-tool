@@ -1,14 +1,11 @@
 import os
-import subprocess
 
-from lib import host_platform
 from metric_providers.base import BaseMetricProvider
 
 
 class CpuEnergyRaplEmiComponentProvider(BaseMetricProvider):
 
     def __init__(self, sampling_rate, folder, skip_check=False):
-        self._stdout_file = None
         super().__init__(
             metric_name='cpu_energy_rapl_emi_component',
             metrics={'time': int, 'value': int, 'detail_name': str},
@@ -33,26 +30,6 @@ class CpuEnergyRaplEmiComponentProvider(BaseMetricProvider):
             ),
             check_parallel_provider=False,
         )
-
-    def start_profiling(self):
-        call_string = os.path.join(self._current_dir, self._metric_provider_executable)
-        cmd = [call_string, '-i', str(self._sampling_rate)]
-
-        self._stdout_file = open(self._filename, 'w', encoding='utf-8')  # pylint: disable=consider-using-with
-        self._ps = subprocess.Popen(  # pylint: disable=consider-using-with
-            cmd,
-            stdout=self._stdout_file,
-            stderr=subprocess.PIPE,
-            **host_platform.popen_process_group_kwargs(),
-        )
-        host_platform.set_nonblocking(self._ps.stderr)
-        self._has_started = True
-
-    def stop_profiling(self):
-        super().stop_profiling()
-        if self._stdout_file is not None:
-            self._stdout_file.close()
-            self._stdout_file = None
 
     def _parse_metrics(self, df):
         return df

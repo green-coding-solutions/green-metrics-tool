@@ -23,4 +23,7 @@ if $check_system; then
     exit 0
 fi
 
-tcpdump -l -tt --micro -n -v # -l: line buffered, as stdout is a file and we get killed via SIGTERM
+# -l: line buffered, as stdout is a file and we get killed via SIGTERM
+# exec: replaces the shell, so that GMT waits for tcpdump itself to terminate and not only for the shell
+# The command must be kept in sync with parallel_provider_pattern in provider.py
+exec tcpdump -l -tt --micro -n -v

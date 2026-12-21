@@ -21,8 +21,8 @@ class PsuEnergyDcRaplMsrMachineProvider(BaseMetricProvider):
 
         check_rapl_energy_filtering_deactivated()
 
-    def _add_extra_switches(self, call_string):
-        return f"{call_string} -p"
+    def _add_extra_switches(self, cmd):
+        return [*cmd, '-p']
 
     def _parse_metrics(self, df):
 

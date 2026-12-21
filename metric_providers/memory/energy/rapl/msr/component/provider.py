@@ -21,8 +21,8 @@ class MemoryEnergyRaplMsrComponentProvider(BaseMetricProvider):
 
         check_rapl_energy_filtering_deactivated()
 
-    def _add_extra_switches(self, call_string):
-        return f"{call_string} -d"
+    def _add_extra_switches(self, cmd):
+        return [*cmd, '-d']
 
     def _parse_metrics(self, df):
 

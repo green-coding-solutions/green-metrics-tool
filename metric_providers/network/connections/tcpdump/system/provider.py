@@ -19,6 +19,7 @@ class NetworkConnectionsTcpdumpSystemProvider(BaseMetricProvider):
             unit=None,
             current_dir=os.path.dirname(os.path.abspath(__file__)),
             metric_provider_executable='tcpdump.sh',
+            parallel_provider_pattern='tcpdump -l -tt --micro -n -v', # tcpdump.sh replaces itself with this command. Keep in sync!
             skip_check=skip_check,
             folder=folder,
         )
