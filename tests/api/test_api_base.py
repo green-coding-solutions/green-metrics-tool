@@ -239,19 +239,21 @@ def test_client_errors_are_logged_as_warnings():
     assert levels == [('warning', ), ('warning', ), ('warning', )], Tests.assertion_info('3 warnings', levels)
 
 def test_get_system_logs_filters_by_level():
-    DB().query("INSERT INTO system_logs (id, title, message, level) VALUES (1, 'e', 'e', 'error'), (2, 'w', 'w', 'warning')")
+    # No explicit ids: the 422 below logs a warning through the identity sequence, which would collide with them
+    error_id = DB().fetch_one("INSERT INTO system_logs (title, message, level) VALUES ('e', 'e', 'error') RETURNING id")[0]
+    warning_id = DB().fetch_one("INSERT INTO system_logs (title, message, level) VALUES ('w', 'w', 'warning') RETURNING id")[0]
 
     response = requests.get(f"{API_URL}/v1/system-logs", timeout=15)
     assert response.status_code == 200, Tests.assertion_info('success', response.text)
-    assert sorted(row[0] for row in response.json()['data']) == [1, 2]
+    assert sorted(row[0] for row in response.json()['data']) == sorted([error_id, warning_id])
 
     response = requests.get(f"{API_URL}/v1/system-logs?level=error", timeout=15)
     assert response.status_code == 200, Tests.assertion_info('success', response.text)
-    assert [row[0] for row in response.json()['data']] == [1]
+    assert [row[0] for row in response.json()['data']] == [error_id]
 
     response = requests.get(f"{API_URL}/v1/system-logs?level=warning", timeout=15)
     assert response.status_code == 200, Tests.assertion_info('success', response.text)
-    assert [row[0] for row in response.json()['data']] == [2]
+    assert [row[0] for row in response.json()['data']] == [warning_id]
 
     response = requests.get(f"{API_URL}/v1/system-logs?level=info", timeout=15)
     assert response.status_code == 422, Tests.assertion_info('422 for unknown level', response.text)
