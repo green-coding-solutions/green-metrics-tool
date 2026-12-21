@@ -97,6 +97,7 @@ VALUES (
                 "/v2/hog/details",
                 "/v1/run/{run_id}",
                 "/v1/system-logs",
+                "/v1/system-logs/stats",
                 "/v1/system-log"
             ]
         },

@@ -12,6 +12,8 @@ This directory contains worker entrypoints and maintenance scripts intended for 
   - Watchlist-triggered scheduling logic
 - `carbondb_compress.py`, `carbondb_copy_over_and_remove_duplicates.py`
   - CarbonDB maintenance tasks
+- `delete_expired_system_logs.py`
+  - Deletes `system_logs` warnings after `admin.system_logs_warning_retention_days`; errors are kept
 - `backfill_*`
   - Historical data repair or enrichment scripts
 

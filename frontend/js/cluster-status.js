@@ -36,6 +36,43 @@ async function cancelJob(e){
     return false; // bc link click
 };
 
+async function fetchSystemLogs(level) {
+    const query = level ? `?level=${encodeURIComponent(level)}` : '';
+    try {
+        return (await makeAPICall(`/v1/system-logs${query}`))?.data ?? [];
+    } catch (err) {
+        if (err instanceof APIHTTPError && err.status === 204) return []; // no logs for this level
+        throw err;
+    }
+}
+
+async function renderSystemLogsChart() {
+    let stats = null;
+    try {
+        stats = (await makeAPICall('/v1/system-logs/stats'))?.data;
+    } catch (err) {
+        showNotification('Could not get system log statistics from API', err);
+        return;
+    }
+    if (!stats) return;
+
+    const chart = echarts.init(document.getElementById('system-logs-chart'));
+    const label = {show: true, position: 'top'}; // warnings can dwarf errors, so small error bars still show their count
+    chart.setOption({
+        title: {text: 'System logs per day'},
+        tooltip: {trigger: 'axis', axisPointer: {type: 'shadow'}},
+        legend: {data: ['Errors', 'Warnings'], right: 0},
+        grid: {left: 50, right: 20},
+        xAxis: {type: 'category', data: stats.map(row => row[0])},
+        yAxis: {type: 'value', minInterval: 1},
+        series: [
+            {name: 'Errors', type: 'bar', data: stats.map(row => row[1]), itemStyle: {color: '#db2828'}, label: label},
+            {name: 'Warnings', type: 'bar', data: stats.map(row => row[2]), itemStyle: {color: '#f2711c'}, label: label},
+        ],
+    });
+    window.addEventListener('resize', () => chart.resize());
+}
+
 $(document).ready(function () {
     (async () => {
 
@@ -56,14 +93,17 @@ $(document).ready(function () {
             showNotification('Could not get jobs data from API', err); // we do not return here, as empty data is an OK response
         }
 
+        const system_logs_level_filter = document.getElementById('system-logs-level-filter');
         let system_logs_data = null;
+        let system_logs_access = true;
         try {
-            system_logs_data = await makeAPICall('/v1/system-logs')
+            system_logs_data = await fetchSystemLogs(system_logs_level_filter.value)
         } catch (err) {
             if (err instanceof APIHTTPError && err.status === 401) {
+                system_logs_access = false;
                 document.getElementById('system-logs-section').style.display = 'none';
                 document.getElementById('system-logs-no-access').style.display = '';
-            } else if (!(err instanceof APIHTTPError && err.status === 204)) {
+            } else {
                 showNotification('Could not get system logs from API', err);
             }
         }
@@ -198,8 +238,10 @@ $(document).ready(function () {
             jobs_table.column(6).search(value, true, false).draw();
         });
 
-        $('#system-logs-table').DataTable({
-            data: system_logs_data?.data,
+        if (system_logs_access) await renderSystemLogsChart();
+
+        const system_logs_table = $('#system-logs-table').DataTable({
+            data: system_logs_data,
             columns: [
                 { data: 0, title: 'ID'},
                 { data: 1, title: 'Title', render: (el) => escapeString(el)},
@@ -221,6 +263,15 @@ $(document).ready(function () {
                     el.addEventListener('click', deleteSystemLog)
                 })
             },
+        });
+
+        system_logs_level_filter.addEventListener('change', async function() {
+            try {
+                const data = await fetchSystemLogs(this.value);
+                system_logs_table.clear().rows.add(data).draw();
+            } catch (err) {
+                showNotification('Could not get system logs from API', err);
+            }
         });
 
     })();

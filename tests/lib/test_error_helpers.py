@@ -53,3 +53,26 @@ def test_log_error_leaves_clean_messages_untouched(capsys):
     assert log_row is not None, Tests.assertion_info('a system_logs row', 'none found')
     assert 'nothing sensitive here' in log_row['message']
     assert '*****GMT-REDACTED*****' not in log_row['message']
+
+
+def test_log_warning_stores_warning_level(capsys):
+    error_helpers.log_warning('Client sent garbage', detail='crawler noise')
+
+    captured = capsys.readouterr()
+    assert 'crawler noise' in captured.err
+
+    log_row = DB().fetch_one(
+        "SELECT title, message, level FROM system_logs WHERE title = 'Green Metrics Tool Warning' ORDER BY id DESC LIMIT 1",
+        fetch_mode='dict',
+    )
+    assert log_row is not None, Tests.assertion_info('a system_logs warning row', 'none found')
+    assert log_row['level'] == 'warning'
+    assert 'crawler noise' in log_row['message']
+
+
+def test_log_error_stores_error_level():
+    error_helpers.log_error('Real failure')
+
+    log_row = _last_system_log()
+    assert log_row is not None, Tests.assertion_info('a system_logs row', 'none found')
+    assert log_row['level'] == 'error'

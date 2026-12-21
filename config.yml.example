@@ -33,6 +33,9 @@ admin:
   error_email: False
   # This email will always get a copy of email sent which is not already the receipient, even for user-only mails like the "Your report is ready" mail.
   email_bcc: False
+  # System logs with level 'warning' (e.g. 4xx API requests from crawlers) are deleted after this many days
+  # by cron/delete_expired_system_logs.py. Errors are kept. Also the span of the chart on the cluster status page
+  system_logs_warning_retention_days: 7
 
 
 cluster:
