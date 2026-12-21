@@ -167,7 +167,9 @@ def get_geo(ip):
     if not latitude:
         latitude, longitude = get_geo_ip_ipinfo(ip)
     if not latitude:
-        raise RuntimeError(f"Could not get Geo-IP for {ip} after 3 tries")
+        latitude, longitude = get_geo_ip2location(ip)
+    if not latitude:
+        raise RuntimeError(f"Could not get Geo-IP for {ip} after 4 tries")
 
     return (latitude, longitude)
 
@@ -251,6 +253,46 @@ def get_geo_ip_ipinfo(ip):
         return (latitude, longitude)
 
     error_helpers.log_error(f"Could not get Geo-IP from ipinfo.io for {ip}. Trying next ...", response=response)
+
+    return (None, None)
+
+def get_geo_ip2location(ip):
+
+    print(f"Accessing https://api.ip2location.io/?ip={ip}")
+    params = {'ip': ip}
+    api_key = os.getenv('IP2LOCATION_API_KEY')
+    if api_key:
+        params['key'] = api_key
+
+    try:
+        response = requests.get('https://api.ip2location.io/', params=params, timeout=10)
+    except Exception as exc: #pylint: disable=broad-exception-caught
+        error_helpers.log_error('API request to ip2location.io failed ...', exception=exc)
+        return (None, None)
+
+    if response.status_code == 200:
+        resp_data = response.json()
+
+        if 'error' in resp_data or 'latitude' not in resp_data or 'longitude' not in resp_data:
+            return (None, None)
+
+        query = "INSERT INTO ip_data (ip_address, latitude, longitude, city, zip, org, country_code) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+        DB().query(
+            query=query,
+            params=(
+                ip,
+                resp_data['latitude'],
+                resp_data['longitude'],
+                resp_data.get('city_name', ''),
+                resp_data.get('zip_code', ''),
+                resp_data.get('as', ''),
+                resp_data.get('country_code', ''),
+            )
+        )
+
+        return (resp_data['latitude'], resp_data['longitude'])
+
+    error_helpers.log_error(f"Could not get Geo-IP from ip2location.io for {ip}. Trying next ...", response=response)
 
     return (None, None)
 
