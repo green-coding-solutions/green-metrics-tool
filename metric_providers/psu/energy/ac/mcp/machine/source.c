@@ -52,29 +52,47 @@ const unsigned char f511_read_range2[] = { 0x41, 0x00, 0xBE, 0x4E, 4 };
 // jitter by up to +/- 1 cycle / interval (~ +/- 20 % at 100 ms, ~ +/- 4 % at 1000 ms). Energy and averages are exact.
 
 // 0x41 instructs to set address pointer for next command; 00A8 is regi register for Accumulation Interval
-const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x01, 0x00 };  // N = 1
-// const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x02, 0x00 };  // N = 2
-// const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x03, 0x00 };  // N = 3
-// const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, 0x04, 0x00 };  // N = 4 (factory default)
+#define MCP_ACCUMULATION_INTERVAL_N 1u // also part of the energy scale, see MCP_ENERGY_COUNT_UW
+const unsigned char f511_set_accumulation_interval[] = { 0x41, 0x00, 0xA8, 0x4D, 2, MCP_ACCUMULATION_INTERVAL_N, 0x00 };
 
 /* This variable ist just global for consitency with our other metric_provider source files */
 static unsigned int msleep_time=1000;
+static unsigned int line_frequency=50; // in Hz
 
 enum mcp_states { init, wait_ack, get_len, get_data, validate_checksum };
 
 #define MCP_POWER_RANGE_SHIFT (19u - MCP_DEFAULT_POWER_RANGE)
 
+// Line frequencies we accept for -f
+#define MCP_MIN_LINE_FREQUENCY 45u
+#define MCP_MAX_LINE_FREQUENCY 65u
+
+// Scale of the energy counters. The MCP39F511N datasheet does not document it. The datasheet of the sibling chip MCP39F511
+// (DS20005393B, 5.6) states a default resolution of 1 mWh.
+// Comparing the counter with the Active Power register shows that the chip adds (Active Power in 10 mW) / 1125 at the end of
+// every computation cycle. This is exactly 1 mWh per count for the factory default N = 4 at 50 Hz (cycles of 320 ms).
+// We assume that the 1125 is fixed and does not depend on the length of the cycle. One count at power range 19 is then the
+// energy of 11.25 W over one computation cycle:
+//
+//    E [J] = raw * 11.25 W * (2^N / line frequency) / 2^(19 - power range)
+//
+// At 50 Hz one count is thus 0.45 J for N = 1 and 3.6 J (1 mWh) for N = 4.
+// Caveat: Only N = 1 at 50 Hz is backed by measurements. Other values for N and the line frequency are extrapolated
+#define MCP_ENERGY_COUNT_UW 11250000u
+
 static uint64_t energy_raw_to_uj(uint64_t raw)
 {
-    return (uint64_t)(((__uint128_t)raw * 1000000u + ((__uint128_t)1 << (MCP_POWER_RANGE_SHIFT - 1))) >> MCP_POWER_RANGE_SHIFT);
+    __uint128_t numerator = ((__uint128_t)raw * MCP_ENERGY_COUNT_UW) << MCP_ACCUMULATION_INTERVAL_N;
+    __uint128_t denominator = (__uint128_t)line_frequency << MCP_POWER_RANGE_SHIFT;
+    return (uint64_t)((numerator + denominator / 2) / denominator);
 }
 
 // Same scaling as energy_raw_to_uj, divided by the elapsed time. Done in one 128-bit division so that
 // no resolution is lost by converting the energy delta to uJ first
 static uint64_t energy_delta_to_uw(uint64_t energy_delta_raw, uint64_t time_delta_us)
 {
-    __uint128_t numerator = (__uint128_t)energy_delta_raw * 1000000u * 1000000u;
-    __uint128_t denominator = (__uint128_t)time_delta_us << MCP_POWER_RANGE_SHIFT;
+    __uint128_t numerator = ((__uint128_t)energy_delta_raw * MCP_ENERGY_COUNT_UW * 1000000u) << MCP_ACCUMULATION_INTERVAL_N;
+    __uint128_t denominator = ((__uint128_t)time_delta_us * line_frequency) << MCP_POWER_RANGE_SHIFT;
     return (uint64_t)((numerator + denominator / 2) / denominator);
 }
 
@@ -261,13 +279,9 @@ int f511_get_energy(uint64_t *ch1, uint64_t *ch2, int fd)
         //}
         // printf("\n");
 
-        // Important
-        // The reason WHY we need to divide by 2 here is unknown.
-        // When using the Windows tool to check the register the value on our test system is shown at 18-19 for one second interval
-        // However without the divison on our Linux systems we see outputs 36-38 which is pretty much exact twice the power
-        // As said, unknown why that is, but we assume the Windows testing tool from Microchip to be the gold standard.
-        *ch1 = parse_le64(reply) / 2;
-        *ch2 = parse_le64(reply + 8) / 2;
+        // Raw counts. For the conversion see MCP_ENERGY_COUNT_UW
+        *ch1 = parse_le64(reply);
+        *ch2 = parse_le64(reply + 8);
         return 0;
     } else {
         return -1;
@@ -518,13 +532,14 @@ int main(int argc, char **argv) {
     uint64_t value;
 
 
-    while ((c = getopt (argc, argv, "hi:dcpox")) != -1) {
+    while ((c = getopt (argc, argv, "hi:f:dcpox")) != -1) {
         switch (c) {
         case 'h':
-            printf("Usage: %s [-h] [-i milliseconds] [-c] [-p] [-o] [-x]\n\n",argv[0]);
+            printf("Usage: %s [-h] [-i milliseconds] [-f hertz] [-c] [-p] [-o] [-x]\n\n",argv[0]);
             printf("By default the cumulative import-active energy counter is output in uJ\n\n");
             printf("\t-h      : displays this help\n");
             printf("\t-i      : specifies the milliseconds sleep time that will be slept between measurements\n");
+            printf("\t-f      : line frequency of the power grid in Hz (%u-%u). Default is 50\n", MCP_MIN_LINE_FREQUENCY, MCP_MAX_LINE_FREQUENCY);
             printf("\t-c      : check system and exit\n");
             printf("\t-p      : output the average power in uW between two energy counter readings, -i milliseconds apart\n");
             printf("\t-o      : Output only one value and exit (One-Shot). The energy counter is read twice, -i milliseconds apart\n");
@@ -533,6 +548,13 @@ int main(int argc, char **argv) {
             exit(0);
         case 'i':
             msleep_time = parse_int(optarg);
+            break;
+        case 'f':
+            line_frequency = parse_int(optarg);
+            if (line_frequency < MCP_MIN_LINE_FREQUENCY || line_frequency > MCP_MAX_LINE_FREQUENCY) {
+                fprintf(stderr, "Error. Line frequency must be between %u and %u Hz but was %u\n", MCP_MIN_LINE_FREQUENCY, MCP_MAX_LINE_FREQUENCY, line_frequency);
+                exit(-1);
+            }
             break;
         case 'c':
             check_system_flag = true;

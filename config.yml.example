@@ -247,6 +247,7 @@ measurement:
 #        sampling_rate: 250
 #      psu_energy_ac_mcp_machine:
 #        sampling_rate: 99
+#        line_frequency: 50 # Optional (default 50): Line frequency of your power grid in Hz. Set to 60 for instance in North America
 #      psu_energy_ac_ipmi_machine:
 #        sampling_rate: 99
 #      psu_energy_dc_rapl_msr_machine:
