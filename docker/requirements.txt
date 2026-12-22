@@ -3,7 +3,7 @@ psycopg_pool==3.3.4
 psycopg[binary]==3.3.10
 uvicorn[standard]==0.58.0
 fastapi[standard]==0.168.3
-starlette>=1.10.0
+starlette>=1.11.1
 pandas==3.1.2
 PyYAML==6.0.5
 anybadge==1.18.0
