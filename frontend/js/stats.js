@@ -834,7 +834,6 @@ const buildTimelineChartData = (measurements_data) => {
                 // metric changed -> reset time counter and update variables
                 metric_name = el[2];
                 detail_name = el[0];
-                time_before = time_after;
                 metric_changed = true;
             }
 
@@ -847,7 +846,14 @@ const buildTimelineChartData = (measurements_data) => {
                 }
             }
 
-            const time_delta = time_after - time_before;
+            // Downsampled rows carry the time since the previous measurement of the series as sixth column, as it
+            // cannot be derived from the selection. It is null for the first measurement of a series
+            let time_delta = null;
+            if (el.length > 5) {
+                time_delta = el[5] == null ? null : el[5] / 1000000;
+            } else if (!metric_changed) {
+                time_delta = time_after - time_before;
+            }
             time_before = time_after;
 
             // convertValue() has already changed the unit. Energy can now be J, mWh or kWh, depending on display_in_joules
@@ -865,7 +871,7 @@ const buildTimelineChartData = (measurements_data) => {
             }
 
             // the first value of a series has no time difference to a previous value and thus cannot be converted. We skip that.
-            if(metric_changed && rate_converted) return;
+            if(time_delta == null && rate_converted) return;
 
             // Depending on the charting library the object has to be reformatted
             // First we check if structure is initialized
@@ -915,13 +921,28 @@ const wrapNoteText = (text, maxLength = 80) => {
     return lines.join('\n');
 };
 
-const displayTimelineCharts = (metrics, notes) => {
+// The API reduces every timeline to the first, last, smallest and biggest value of this many time buckets.
+// A bit more than a full width chart has pixels, so the chart looks the same as with all values.
+// When the user zooms in, the values of the visible window are fetched again with the same resolution
+const TIMELINE_BUCKETS = 2000;
 
+const createTimelineChart = (metric_name) => {
+    const element = createChartContainer("#chart-container", `${escapeString(getPretty(metric_name, 'clean_name'))} via ${escapeString(getPretty(metric_name, 'source'))} <i data-tooltip="${escapeString(getPretty(metric_name, 'explanation'))}" data-position="bottom center" data-inverted><i class="question circle icon link"></i></i>`);
+    const chart_instance = echarts.init(element);
+    chart_instance.showLoading('default', {text: 'Loading data ...'});
+    return chart_instance;
+}
+
+const showTimelineChartMessage = (chart_instance, message) => {
+    chart_instance.hideLoading();
+    chart_instance.setOption({graphic: getChartGraphic(message)}, true);
+}
+
+const renderTimelineChart = (chart_instance, metric_data, notes) => {
     const note_positions = [
         'insideStartTop',
         'insideEndBottom'
         ];
-    const chart_instances = [];
     const t0 = performance.now();
 
     let markline = {};
@@ -932,59 +953,150 @@ const displayTimelineCharts = (metrics, notes) => {
         }
     }
 
-    for (const metric_name in metrics) {
+    let legend = [];
+    let series = [];
 
-        const element = createChartContainer("#chart-container", `${escapeString(getPretty(metric_name, 'clean_name'))} via ${escapeString(getPretty(metric_name, 'source'))} <i data-tooltip="${escapeString(getPretty(metric_name, 'explanation'))}" data-position="bottom center" data-inverted><i class="question circle icon link"></i></i>`);
-
-        let legend = [];
-        let series = [];
-
-        for (const detail_name in metrics[metric_name].series) {
-            legend.push(detail_name)
-            series.push({
-                name: detail_name,
-                type: 'line',
-                smooth: true,
-                symbol: 'none',
-                areaStyle: {},
-                data: metrics[metric_name].series[detail_name].data,
-                markLine: markline,
-            });
-        }
-        // now we add all notes to every chart
-        legend.push('Notes')
-        let notes_labels = [];
-        let inner_counter = 0;
-        if (notes != null) {
-            notes.forEach(note => {
-                // formatter as function, as ECharts would interpret {a}, {b}, {c} etc. in a formatter string as template variables
-                const note_text = wrapNoteText(note[2]);
-                notes_labels.push({xAxis: note[3]/1000, label: {formatter: () => note_text, position: note_positions[inner_counter%2]}})
-                inner_counter++;
-            });
-        }
-
+    for (const detail_name in metric_data.series) {
+        legend.push(detail_name)
         series.push({
-            name: "Notes",
+            id: detail_name, // updateTimelineChartData() replaces the data of the series by id
+            name: detail_name,
             type: 'line',
-            smooth: true,
+            // Long runs have hundreds of thousands of points per series. Drawing all of them as a smoothed
+            // and filled path blocks the browser for many seconds. LTTB only reduces what is drawn to the
+            // available pixels and keeps the full data, so zooming in still shows every value
+            smooth: false,
+            sampling: 'lttb',
             symbol: 'none',
             areaStyle: {},
-            data: [],
-            markLine: { data: notes_labels}
+            data: metric_data.series[detail_name].data,
+            markLine: markline,
         });
-
-        const chart_instance = echarts.init(element);
-        let options = getLineBarChartOptions(legend, null, series, 'Time', metrics[metric_name].converted_unit); // time axis needs no labels
-        chart_instance.setOption(options);
-        chart_instances.push(chart_instance);
-
+    }
+    // now we add all notes to every chart
+    legend.push('Notes')
+    let notes_labels = [];
+    let inner_counter = 0;
+    if (notes != null) {
+        notes.forEach(note => {
+            // formatter as function, as ECharts would interpret {a}, {b}, {c} etc. in a formatter string as template variables
+            const note_text = wrapNoteText(note[2]);
+            notes_labels.push({xAxis: note[3]/1000, label: {formatter: () => note_text, position: note_positions[inner_counter%2]}})
+            inner_counter++;
+        });
     }
 
-    const t1 = performance.now();
-    console.log(`buildTimelineCharts took ${t1 - t0} milliseconds.`);
+    series.push({
+        name: "Notes",
+        type: 'line',
+        smooth: true,
+        symbol: 'none',
+        areaStyle: {},
+        data: [],
+        markLine: { data: notes_labels}
+    });
 
-    return chart_instances;
+    chart_instance.hideLoading();
+    let options = getLineBarChartOptions(legend, null, series, 'Time', metric_data.converted_unit); // time axis needs no labels
+    chart_instance.setOption(options, true);
+
+    const t1 = performance.now();
+    console.log(`renderTimelineChart took ${t1 - t0} milliseconds.`);
+}
+
+const updateTimelineChartData = (chart_instance, metric_data) => {
+    chart_instance.setOption({
+        series: Object.keys(metric_data.series).map(detail_name => ({id: detail_name, data: metric_data.series[detail_name].data}))
+    });
+}
+
+// Returns the visible time range in ms, or null if the chart is not zoomed in.
+// The dataZoom components of the toolbox are internal and thus not part of getOption(), so we read the model
+const getTimelineZoomWindow = (chart_instance) => {
+    const model = chart_instance.getModel();
+    const data_zoom = model.getComponent('dataZoom', 0);
+    if (data_zoom == null) return null;
+    const [start_percent, end_percent] = data_zoom.getPercentRange();
+    if (start_percent <= 0 && end_percent >= 100) return null;
+    const [start_ms, end_ms] = model.getComponent('xAxis', 0).axis.scale.getExtent();
+    return [start_ms, end_ms];
+}
+
+// The overview outside of the window plus the detailed values inside of it.
+// The overview stays around the window so that the x axis keeps the range of the whole run
+const mergeTimelineWindow = (overview, detail, start_ms, end_ms) => {
+    const merged = {...overview, series: {}};
+    for (const detail_name in overview.series) {
+        const overview_data = overview.series[detail_name].data;
+        const detail_data = detail?.series[detail_name]?.data ?? [];
+        merged.series[detail_name] = {
+            name: detail_name,
+            data: [
+                ...overview_data.filter(point => point[0] < start_ms),
+                ...detail_data,
+                ...overview_data.filter(point => point[0] > end_ms),
+            ]
+        };
+    }
+    return merged;
+}
+
+const loadTimelineZoomWindow = async (run_id, timeline) => {
+    const zoom_window = getTimelineZoomWindow(timeline.chart);
+    const request_id = ++timeline.request_counter; // makes a still running request of an earlier zoom stale
+    timeline.chart.hideLoading();
+
+    if (zoom_window == null) {
+        timeline.detail_window = null;
+        updateTimelineChartData(timeline.chart, timeline.overview);
+        return;
+    }
+
+    const [start_ms, end_ms] = zoom_window;
+    const loaded = timeline.detail_window;
+    if (loaded != null && !loaded.downsampled && loaded.start_ms <= start_ms && end_ms <= loaded.end_ms) return; // all values of the window are already in the chart
+
+    const start_time = Math.floor(start_ms * 1000);
+    const end_time = Math.ceil(end_ms * 1000);
+    timeline.chart.showLoading('default', {text: '', maskColor: 'rgba(255, 255, 255, 0.4)'});
+    const measurements = await fetchTimelineData(run_id, timeline.metric_name, start_time, end_time);
+    if (request_id !== timeline.request_counter) return; // the user zoomed again in the meantime. The newer zoom owns the loader
+    timeline.chart.hideLoading();
+    if (measurements == null) return;
+
+    const detail = buildTimelineChartData(measurements.data)[timeline.metric_name];
+    updateTimelineChartData(timeline.chart, mergeTimelineWindow(timeline.overview, detail, start_ms, end_ms));
+    timeline.detail_window = {start_ms, end_ms, downsampled: measurements.downsampled};
+}
+
+const loadTimelineChart = async (run_id, timeline, notes) => {
+    const measurements = await fetchTimelineData(run_id, timeline.metric_name);
+    if (measurements == null) {
+        showTimelineChartMessage(timeline.chart, 'Could not load data');
+        return;
+    }
+    if (measurements.data.length === 0) {
+        showTimelineChartMessage(timeline.chart, 'No data for this metric');
+        return;
+    }
+
+    const metric_data = buildTimelineChartData(measurements.data)[timeline.metric_name];
+    if (metric_data == null) {
+        showTimelineChartMessage(timeline.chart, 'No data for this metric');
+        return;
+    }
+    renderTimelineChart(timeline.chart, metric_data, notes);
+    timeline.overview = metric_data;
+
+    if (!measurements.downsampled) return; // the chart has all values already
+
+    let zoom_timer = null;
+    const onZoom = () => {
+        clearTimeout(zoom_timer);
+        zoom_timer = setTimeout(() => loadTimelineZoomWindow(run_id, timeline), 250);
+    };
+    timeline.chart.on('datazoom', onZoom);
+    timeline.chart.on('restore', onZoom);
 }
 
 const renderBadges = (run_id, phase_stats) => {
@@ -1268,14 +1380,27 @@ const fetchTimelineMetrics = async (run_id) => {
     return metrics?.data;
 }
 
-const fetchTimelineData = async (run_id, metric_name) => {
-    let measurements = null;
-    try {
-        measurements = await makeAPICall(`/v1/measurements/single/${run_id}?metric=${encodeURIComponent(metric_name)}`)
-    } catch (err) {
-        showNotification(`Could not get stats data for metric ${metric_name} from API`, err);
+// Returns {data, downsampled}. Without a time window the whole run is fetched.
+// data is empty if the metric has no measurements and the return value is null if the request failed
+const fetchTimelineData = async (run_id, metric_name, start_time=null, end_time=null) => {
+    let url = `/v1/measurements/single/${run_id}?metric=${encodeURIComponent(metric_name)}`;
+
+    // The average of the selection must be calculated over all values, so we cannot downsample then
+    if (localStorage.getItem('time_series_avg') !== 'true') {
+        url = `${url}&buckets=${TIMELINE_BUCKETS}`;
+        if (start_time != null) url = `${url}&start_time=${start_time}&end_time=${end_time}`;
     }
-    return measurements?.data;
+
+    try {
+        const measurements = await makeAPICall(url);
+        return {data: measurements.data, downsampled: measurements.downsampled === true};
+    } catch (err) {
+        if (err instanceof APIHTTPError && err.status === 204) {
+            return {data: [], downsampled: false};
+        }
+        showNotification(`Could not get stats data for metric ${metric_name} from API`, err);
+        return null;
+    }
 }
 
 const fetchAndShowTimelineCharts = async (run_id) => {
@@ -1287,32 +1412,55 @@ const fetchAndShowTimelineCharts = async (run_id) => {
         fetchTimelineNotes(run_id)
     ]);
 
+    document.querySelector('#api-loader').remove();
+
     if (metric_names == null) {
-        document.querySelector('#api-loader').remove()
         document.querySelector('#message-chart-load-failure').classList.remove('hidden');
         return
     }
 
-    const chart_instances = [];
-    for (const metric_name of metric_names) {
-        const timeline_data = await fetchTimelineData(run_id, metric_name);
-        if (timeline_data == null) continue;
-        chart_instances.push(...displayTimelineCharts(buildTimelineChartData(timeline_data), timeline_notes));
-    }
+    // Every metric gets its chart with a loader right away. The data of a chart is only fetched when the chart comes
+    // close to the viewport. The requests run one after the other, so the charts the user looks at come first
+    const timelines = metric_names.map(metric_name => ({
+        metric_name,
+        chart: createTimelineChart(metric_name),
+        overview: null,
+        detail_window: null,
+        request_counter: 0,
+    }));
 
-    if (chart_instances.length === 0) {
-        document.querySelector('#api-loader').remove()
-        document.querySelector('#message-chart-load-failure').classList.remove('hidden');
-        return
-    }
+    const queue = [];
+    let queue_running = false;
+    const runQueue = async () => {
+        if (queue_running) return;
+        queue_running = true;
+        while (queue.length > 0) {
+            const timeline = queue.shift();
+            try {
+                await loadTimelineChart(run_id, timeline, timeline_notes);
+            } catch (err) { // one broken chart must not stop the queue for the others
+                console.error(`Could not render timeline chart for metric ${timeline.metric_name}`, err);
+                showTimelineChartMessage(timeline.chart, 'Could not render data');
+            }
+        }
+        queue_running = false;
+    };
+
+    const observer = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+            if (!entry.isIntersecting) return;
+            observer.unobserve(entry.target);
+            queue.push(timelines.find(timeline => timeline.chart.getDom() === entry.target));
+            runQueue();
+        });
+    }, {rootMargin: '400px 0px'});
+    timelines.forEach(timeline => observer.observe(timeline.chart.getDom()));
 
     $(window).on('resize', () => { // set callback when ever the user changes the viewport. Adds to and does not replace other resize handlers
-        chart_instances.forEach(chart_instance => {
-            chart_instance.resize();
+        timelines.forEach(timeline => {
+            timeline.chart.resize();
         })
     });
-
-    document.querySelector('#api-loader').remove();
 
     // after all charts instances have been placed
     // the flexboxes might have rearranged. We need to trigger resize
