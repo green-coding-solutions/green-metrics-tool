@@ -235,8 +235,8 @@ def test_client_errors_are_logged_as_warnings():
     response = requests.put(f"{API_URL}/v1/system-log", json={'log_id': 999999, 'action': 'delete'}, timeout=15)
     assert response.status_code == 404, Tests.assertion_info('404', response.text)
 
-    levels = DB().fetch_all('SELECT level FROM system_logs')
-    assert levels == [('warning', ), ('warning', ), ('warning', )], Tests.assertion_info('3 warnings', levels)
+    logs = DB().fetch_all('SELECT level, label FROM system_logs ORDER BY id')
+    assert logs == [('warning', '422'), ('warning', '405'), ('warning', '404')], Tests.assertion_info('3 labeled warnings', logs)
 
 def test_get_system_logs_filters_by_level():
     # No explicit ids: the 422 below logs a warning through the identity sequence, which would collide with them
@@ -258,26 +258,36 @@ def test_get_system_logs_filters_by_level():
     response = requests.get(f"{API_URL}/v1/system-logs?level=info", timeout=15)
     assert response.status_code == 422, Tests.assertion_info('422 for unknown level', response.text)
 
-def test_get_system_logs_stats_counts_per_day():
-    DB().query('''
-        INSERT INTO system_logs (title, message, level, created_at) VALUES
-            ('e', 'e', 'error', current_date + interval '1 hour'),
-            ('w', 'w', 'warning', current_date + interval '1 hour'),
-            ('w', 'w', 'warning', current_date + interval '2 hours'),
-            ('w', 'w', 'warning', current_date - interval '1 day' + interval '1 hour'),
-            ('e', 'e', 'error', current_date - interval '30 days')
-    ''')
+def test_get_system_logs_stats_counts_per_day_and_label():
+    DB().query("""
+        INSERT INTO system_logs (title, message, level, label, created_at) VALUES
+            ('e', 'e', 'error', 'other', current_date + interval '1 hour'),
+            ('w', 'w', 'warning', '404', current_date + interval '1 hour'),
+            ('w', 'w', 'warning', '404', current_date + interval '2 hours'),
+            ('w', 'w', 'warning', '422', current_date + interval '2 hours'),
+            ('w', 'w', 'warning', '404', current_date - interval '1 day' + interval '1 hour'),
+            ('e', 'e', 'error', 'other', current_date - interval '30 days')
+    """)
 
     response = requests.get(f"{API_URL}/v1/system-logs/stats", timeout=15)
     assert response.status_code == 200, Tests.assertion_info('success', response.text)
     data = response.json()['data']
 
     days = GlobalConfig().config['admin']['system_logs_warning_retention_days']
-    assert len(data) == days, Tests.assertion_info(f"{days} days", data)
-    assert [row[1:] for row in data[-2:]] == [[0, 1], [1, 2]], Tests.assertion_info('yesterday and today counts', data)
-    assert sum(row[1] for row in data) == 1, Tests.assertion_info('30 days old error outside of window', data)
+    assert len(data['days']) == days, Tests.assertion_info(f"{days} days", data)
+    today, yesterday = data['days'][-1], data['days'][-2]
 
-def test_get_system_logs_stats_empty_days_are_zero():
+    # 30 days old error is outside of the window
+    assert data['counts'] == [
+        [yesterday, '404', 0, 1],
+        [today, '404', 0, 2],
+        [today, '422', 0, 1],
+        [today, 'other', 1, 0],
+    ], Tests.assertion_info('counts per day and label', data)
+
+def test_get_system_logs_stats_empty():
     response = requests.get(f"{API_URL}/v1/system-logs/stats", timeout=15)
     assert response.status_code == 200, Tests.assertion_info('success', response.text)
-    assert all(row[1:] == [0, 0] for row in response.json()['data'])
+    data = response.json()['data']
+    assert len(data['days']) == GlobalConfig().config['admin']['system_logs_warning_retention_days']
+    assert data['counts'] == []

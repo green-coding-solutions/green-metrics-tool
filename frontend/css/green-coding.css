@@ -752,3 +752,14 @@ pre.system-log-message {
     overflow:auto;
     margin:0;
 }
+
+#system-logs-label-charts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+    gap: 1em;
+    margin: 1em 0;
+}
+
+.system-logs-label-chart {
+    height: 220px;
+}

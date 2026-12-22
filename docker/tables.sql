@@ -74,6 +74,7 @@ CREATE TABLE system_logs (
     title text NOT NULL,
     message text NOT NULL,
     level text NOT NULL DEFAULT 'error' CHECK (level IN ('error', 'warning')),
+    label text NOT NULL DEFAULT 'other' CHECK (label ~ '^([1-5][0-9]{2}|other)$'), -- HTTP status code for API failures, otherwise 'other'
     created_at timestamp with time zone NOT NULL DEFAULT now(),
     updated_at timestamp with time zone
 );

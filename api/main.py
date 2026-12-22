@@ -33,6 +33,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     # Client-caused (often crawlers following route templates) => warning, not error
     error_helpers.log_warning(
         'Error in API call - validation_exception_handler',
+        log_label='422',
         url=request.url,
         query_params=request.query_params,
         client=request.client,
@@ -54,6 +55,7 @@ async def http_exception_handler(request, exc):
     log_function = error_helpers.log_warning if exc.status_code < 500 else error_helpers.log_error
     log_function(
         'Error in API call - http_exception_handler',
+        log_label=str(exc.status_code),
         url=request.url,
         query_params=request.query_params,
         client=request.client,
@@ -78,6 +80,7 @@ async def catch_exceptions_middleware(request: Request, call_next):
     except Exception as exc:
         error_helpers.log_error(
             'Error in API call - catch_exceptions_middleware',
+            log_label='500',
             url=request.url,
             query_params=request.query_params,
             client=request.client,
@@ -286,7 +289,7 @@ async def get_system_logs(
     user: User = Depends(authenticate) # pylint: disable=unused-argument
     ) -> dict[str, Any]:
 
-    query = 'SELECT id, title, LEFT(message, %s), level, created_at, LENGTH(message) > %s FROM system_logs'
+    query = 'SELECT id, title, LEFT(message, %s), level, created_at, LENGTH(message) > %s, label FROM system_logs'
     params = [MAX_LOG_CHARS, MAX_LOG_CHARS]
     if level is not None:
         query = f"{query} WHERE level = %s"
@@ -297,8 +300,11 @@ async def get_system_logs(
         return Response(status_code=204)
     return {'success': True, 'data': data}
 
-# Per-day counts of errors and warnings. Only spans the warning retention window, as older warnings are deleted
-# by cron/delete_expired_system_logs.py and would make the chart look like warnings dropped to zero
+# Per-day counts of errors and warnings, split by label. Only spans the warning retention window, as older warnings
+# are deleted by cron/delete_expired_system_logs.py and would make the chart look like warnings dropped to zero.
+# Returns:
+#   days: every day of the window
+#   counts: [day, label, errors, warnings] only for day/label combinations that have logs. The frontend fills in zeros
 @app.get('/v1/system-logs/stats')
 async def get_system_logs_stats(
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
@@ -307,18 +313,25 @@ async def get_system_logs_stats(
 
     days = error_helpers.get_system_logs_warning_retention_days()
 
-    data = DB().fetch_all('''
-        SELECT
-            day::date,
-            COUNT(l.id) FILTER (WHERE l.level = 'error'),
-            COUNT(l.id) FILTER (WHERE l.level = 'warning')
+    window = DB().fetch_all('''
+        SELECT day::date
         FROM generate_series(current_date - (%s::int - 1), current_date, interval '1 day') AS day
-        LEFT JOIN system_logs AS l ON l.created_at >= day AND l.created_at < day + interval '1 day'
-        GROUP BY day
         ORDER BY day ASC
     ''', [days])
 
-    return {'success': True, 'data': data}
+    counts = DB().fetch_all('''
+        SELECT
+            created_at::date AS day,
+            label,
+            COUNT(*) FILTER (WHERE level = 'error'),
+            COUNT(*) FILTER (WHERE level = 'warning')
+        FROM system_logs
+        WHERE created_at >= current_date - (%s::int - 1)
+        GROUP BY day, label
+        ORDER BY day ASC, label ASC
+    ''', [days])
+
+    return {'success': True, 'data': {'days': [row[0] for row in window], 'counts': counts}}
 
 @app.put('/v1/system-log')
 async def update_system_log(

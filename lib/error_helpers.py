@@ -41,7 +41,8 @@ Error: {err}
     return error_string
 
 
-def log_error(*messages, **kwargs):
+# log_label: HTTP status code for API failures (e.g. '404'), otherwise 'other'. Keyword-only so it is not part of the message
+def log_error(*messages, log_label='other', **kwargs):
     err = format_error(*messages, **kwargs, traceback_first=True)
 
     if error_file := GlobalConfig().config['admin']['error_file']:
@@ -58,8 +59,8 @@ def log_error(*messages, **kwargs):
     # No need to catch exception here as the original exception was written to stderr in line 53
     # and if DB insert fails it will also be logged to stderr
     DB().query(
-        "INSERT INTO system_logs (title, message, level) VALUES (%s, %s, 'error')",
-        params=('Green Metrics Tool Error', err_traceback_last)
+        "INSERT INTO system_logs (title, message, level, label) VALUES (%s, %s, 'error', %s)",
+        params=('Green Metrics Tool Error', err_traceback_last, str(log_label))
     )
 
 def get_system_logs_warning_retention_days():
@@ -71,12 +72,12 @@ def get_system_logs_warning_retention_days():
 # Warnings are for expected, client-caused failures (e.g. 4xx API requests from crawlers) that are only interesting
 # as a trend. They are not written to the error_file and are deleted from system_logs after
 # admin.system_logs_warning_retention_days by cron/delete_expired_system_logs.py. Errors are kept indefinitely
-def log_warning(*messages, **kwargs):
+def log_warning(*messages, log_label='other', **kwargs):
     warning = format_error(*messages, **kwargs, traceback_first=False)
 
     print(TerminalColors.WARNING, warning, TerminalColors.ENDC, file=sys.stderr)
 
     DB().query(
-        "INSERT INTO system_logs (title, message, level) VALUES (%s, %s, 'warning')",
-        params=('Green Metrics Tool Warning', warning)
+        "INSERT INTO system_logs (title, message, level, label) VALUES (%s, %s, 'warning', %s)",
+        params=('Green Metrics Tool Warning', warning, str(log_label))
     )
