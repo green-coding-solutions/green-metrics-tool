@@ -1405,6 +1405,8 @@ class ScenarioRunner:
                 if ',' in repo_mount_path: # when supplying a comma a user can repeat the ,src= directive effectively altering the source to be mounted
                     raise ValueError(f"Repo mount path may not contain commas (,) in the name: {repo_mount_path}")
 
+                # NEVER mount the repository or relations writeable. They are bind mounted into every container, so writes of one
+                # container are seen by all others (and change the host checkout). They must be mounted readonly or copied.
                 docker_build_command = ['docker', 'run', '--rm']
 
                 docker_build_command.extend(
@@ -1972,6 +1974,8 @@ class ScenarioRunner:
             docker_run_string = ['docker', 'run', '-d', '--name', container_name, *utils.container_labels()]
 
 
+            # NEVER mount the repository or relations writeable. They are bind mounted into every container, so writes of one
+            # container are seen by all others (and change the host checkout). They must be mounted readonly or copied.
             repo_mount_path = service.get('folder-destination', '/tmp/repo')
             if ',' in repo_mount_path: # when supplying a comma a user can repeat the ,src= directive effectively altering the source to be mounted
                 raise ValueError(f"Repo mount path may not contain commas (,) in the name: {repo_mount_path}")
