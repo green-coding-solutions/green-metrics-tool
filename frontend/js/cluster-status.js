@@ -95,10 +95,10 @@ async function renderSystemLogsChart() {
 
     const chart = echarts.init(document.getElementById('system-logs-chart'));
     chart.setOption({
-        title: {text: 'System logs per day by level and label'},
+        title: {text: 'System logs per day by level and label', top: 0, padding: [0, 5]}, // pinned to the top so the legend below does not overlap
         tooltip: {trigger: 'axis', axisPointer: {type: 'shadow'}},
-        legend: {data: series.map(s => s.name), top: 25},
-        grid: {left: 50, right: 20, top: 70},
+        legend: {data: series.map(s => s.name), top: 35},
+        grid: {left: 50, right: 20, top: 85},
         xAxis: {type: 'category', data: days},
         yAxis: {type: 'value', minInterval: 1},
         series: series,
