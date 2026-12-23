@@ -203,9 +203,9 @@
                                     <td><button id="save-measurement-dev-no-sleeps" class="ui positive small button" onclick="updateSetting(this);">Save</button></td>
                                 </tr>
                                 <tr>
-                                    <td>(DEV) Skip volume inspect<br><span><small><i class="question circle icon"></i>You can use this while developing to speed up runs on the cluster if you are not interested in the volume sizes or experience errors with shared non-readable volumes.</small></span></td>
-                                    <td><input type="checkbox"  id="measurement-skip-volume-inspect" name="easurement-skip-volume-inspect" data-setting="measurement.skip_volume_inspect"></td>
-                                    <td><button id="save-measurement-skip-volume-inspect" class="ui positive small button" onclick="updateSetting(this);">Save</button></td>
+                                    <td>(DEV) Skip mount inspect<br><span><small><i class="question circle icon"></i>You can use this while developing to speed up runs on the cluster if you are not interested in the sizes of the mounts (repository, relations, volumes and bind mounts) or experience errors with non-readable mounts. The mounts are still logged.</small></span></td>
+                                    <td><input type="checkbox"  id="measurement-skip-mount-inspect" name="easurement-skip-mount-inspect" data-setting="measurement.skip_mount_inspect"></td>
+                                    <td><button id="save-measurement-skip-mount-inspect" class="ui positive small button" onclick="updateSetting(this);">Save</button></td>
                                 </tr>
                                 <!--
                                 <tr>

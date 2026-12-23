@@ -1,8 +1,6 @@
 import os
 import subprocess
 import io
-import platform
-import sys
 
 GMT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../')
 
@@ -318,7 +316,7 @@ def test_volume_loading_subdirectories_subdir2():
     assert expect_copied_testfile_4 in run_stdout, Tests.assertion_info(expect_copied_testfile_4, f"expected output not in {run_stdout}")
 
 
-def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_mounts=None, allow_unsafe=False, skip_volume_inspect=False):
+def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_mounts=None, allow_unsafe=False, skip_mount_inspect=False, dev_no_save=True):
     return ScenarioRunner(
         uri=GMT_DIR,
         uri_type='folder',
@@ -327,13 +325,13 @@ def _volume_dot_path_runner(filename, *_, dev_cache_build=True, allowed_volume_m
         dev_no_metrics=True,
         dev_no_phase_stats=True,
         dev_no_sleeps=True,
-        dev_no_save=True,
+        dev_no_save=dev_no_save,
         dev_cache_build=dev_cache_build,
         allow_unsafe=allow_unsafe,
         dev_no_container_dependency_collection=True,
         skip_download_dependencies=True,
         allowed_volume_mounts=allowed_volume_mounts,
-        skip_volume_inspect=skip_volume_inspect,
+        skip_mount_inspect=skip_mount_inspect,
     )
 
 
@@ -409,21 +407,13 @@ def test_volume_dot_path_unsafe(scenario_filename):
         if os.path.exists(created_file):
             os.remove(created_file)
 
+def _assert_gcb_stress_image_size(image_size):
+    # Uncompressed size. Similar for amd64 and arm64. The range leaves room for block rounding in the containerd image store.
+    # Must fail if the compressed size (~9 MB) or compressed + uncompressed (~28 MB) is reported
+    assert 18000000 < image_size < 22000000, image_size
+
 @pytest.mark.xdist_group(name="volume-loading")
 def test_volume_inspect():
-
-    if platform.system() == 'Darwin':
-        print('Running volume inspect tests on Darwin is not supported. Skipping test', file=sys.stderr)
-        pytest.skip()
-
-
-    output = subprocess.check_output(['docker', 'info', '-f', '{{.DockerRootDir}}'], encoding='UTF-8')
-
-    try:
-        os.listdir(output.strip())
-    except PermissionError:
-        print('Permission error encountered with checking docker directory. Skipping test for this platform', file=sys.stderr)
-        pytest.skip()
 
     ps = subprocess.run(
         ['docker', 'volume', 'inspect', '2g89huiwecjuShjg_Sdnufewiuasd'],
@@ -431,32 +421,58 @@ def test_volume_inspect():
     )
     assert ps.returncode == 1, 'docker volume of 2g89huiwecjuShjg_Sdnufewiuasd seems to be present on file system. Cannot execute test safely'
 
-    runner = _volume_dot_path_runner('tests/data/usage_scenarios/stress_with_named_volume.yml')
-
+    runner = _volume_dot_path_runner('tests/data/usage_scenarios/stress_with_named_volume.yml', allow_unsafe=True)
 
     try:
         subprocess.check_output(['docker', 'volume', 'create', '2g89huiwecjuShjg_Sdnufewiuasd'])
 
-        # fill the volume with 1 MB
+        # fill the volume with 1 MB. docker system df only reports 4 significant digits (1.049MB)
         subprocess.check_output(['docker', 'run', '--rm', '-v', '2g89huiwecjuShjg_Sdnufewiuasd:/data', 'alpine', 'dd', 'if=/dev/zero', 'of=/data/file1', 'bs=1M', 'count=1'])
 
+        # the collected data is reset in the cleanup when leaving the context. So it is copied inside
         with Tests.RunUntilManager(runner) as context:
-            context.run_until('setup_networks')
+            context.run_until('collect_image_sizes')
+            image_size = runner._ScenarioRunner__service_image_sizes['test-container']
+            mounts = {mount['type']: mount for mount in runner._ScenarioRunner__service_mounts['test-container']}
 
-        query = """
-                SELECT
-                    machine_specs->'Container Image Sizes',
-                    machine_specs->'Container Volume Sizes'
-                FROM
-                    runs
-                WHERE
-                    id = %s
-                """
+        _assert_gcb_stress_image_size(image_size)
 
-        data = DB().fetch_one(query, (runner._run_id,))
+        assert set(mounts.keys()) == {'repository', 'volume', 'bind'}, mounts
 
-        assert 9000000 < data[0]['gcb_stress'] < 10000000, data
-        assert 1000000 < data[1]['2g89huiwecjuShjg_Sdnufewiuasd'] < 1100000, data # 0 because it is just an empty file node so far
+        assert mounts['repository']['size'] > 0, mounts
+        assert mounts['repository']['target'] == '/tmp/repo', mounts
+
+        assert mounts['volume']['name'] == '2g89huiwecjuShjg_Sdnufewiuasd', mounts
+        assert mounts['volume']['ephemeral'] is False, mounts
+        assert 1000000 < mounts['volume']['size'] < 1100000, mounts
+
+        # relative bind mounts are part of the repository and thus not inspected
+        assert mounts['bind']['in_repository'] is True, mounts
+        assert mounts['bind']['readonly'] is True, mounts
+        assert mounts['bind']['size'] is None, mounts
+
+    finally:
+        subprocess.check_output(['docker', 'volume', 'rm', '2g89huiwecjuShjg_Sdnufewiuasd'])
+
+@pytest.mark.xdist_group(name="volume-loading")
+def test_volume_inspect_skipped():
+    ps = subprocess.run(['docker', 'volume', 'inspect', '2g89huiwecjuShjg_Sdnufewiuasd'], check=False)
+    assert ps.returncode == 1, 'docker volume of 2g89huiwecjuShjg_Sdnufewiuasd seems to be present on file system. Cannot execute test safely'
+
+    runner = _volume_dot_path_runner('tests/data/usage_scenarios/stress_with_named_volume.yml', allow_unsafe=True, skip_mount_inspect=True)
+
+    try:
+        subprocess.check_output(['docker', 'volume', 'create', '2g89huiwecjuShjg_Sdnufewiuasd'])
+
+        with Tests.RunUntilManager(runner) as context:
+            context.run_until('collect_mounts')
+            mounts = runner._ScenarioRunner__service_mounts['test-container']
+
+        # the mounts are still logged, only no size is determined. Also not for the repository
+        assert {mount['type'] for mount in mounts} == {'repository', 'volume', 'bind'}, mounts
+        assert all(mount['size'] is None for mount in mounts), mounts
+        volumes = [mount for mount in mounts if mount['type'] == 'volume']
+        assert len(volumes) == 1 and volumes[0]['name'] == '2g89huiwecjuShjg_Sdnufewiuasd', volumes
 
     finally:
         subprocess.check_output(['docker', 'volume', 'rm', '2g89huiwecjuShjg_Sdnufewiuasd'])
@@ -486,7 +502,7 @@ def _mounted_volume_names(container):
 def test_ephemeral_volume_shared_and_removed(allow_unsafe):
     assert not _ephemeral_volumes(), 'Lingering ephemeral volumes found on system. Cannot execute test safely'
 
-    runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral.yml', allow_unsafe=allow_unsafe)
+    runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral.yml', allow_unsafe=allow_unsafe, dev_no_save=False) # the containers are read from the DB
 
     out = io.StringIO()
     err = io.StringIO()
@@ -494,6 +510,15 @@ def test_ephemeral_volume_shared_and_removed(allow_unsafe):
         runner.run() # the 'Read' flow fails if the file written by test-container is not visible in test-container-2
 
     assert not _ephemeral_volumes(), Tests.assertion_info('no ephemeral volumes', _ephemeral_volumes())
+
+    # ephemeral volumes do not exist yet when sizes are saved. They are logged in the mounts of the containers without size
+    containers = DB().fetch_one("SELECT containers FROM runs WHERE id = %s", (runner._run_id,))[0]
+    for ctr in containers.values():
+        volumes = [mount for mount in ctr['mounts'] if mount['type'] == 'volume']
+        assert len(volumes) == 1 and volumes[0]['ephemeral'] is True and volumes[0]['size'] is None, ctr['mounts']
+        assert volumes[0]['name'] == EPHEMERAL_VOLUME, ctr['mounts']
+        assert ctr['image'] == 'gcb_stress', ctr
+        _assert_gcb_stress_image_size(ctr['image_size'])
 
 @pytest.mark.xdist_group(name="volume-loading")
 def test_ephemeral_volume_unique_name_and_removed_on_failure():
@@ -743,7 +768,7 @@ def test_external_volume_allow_unsafe_works():
 
     try:
         # volume size inspection is not under test here and needs access to the docker root dir
-        runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral_external.yml', allow_unsafe=True, skip_volume_inspect=True)
+        runner = _volume_dot_path_runner('tests/data/usage_scenarios/volume_ephemeral_external.yml', allow_unsafe=True, skip_mount_inspect=True)
 
         with Tests.RunUntilManager(runner) as context:
             context.run_until('setup_services')

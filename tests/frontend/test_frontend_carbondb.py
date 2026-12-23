@@ -150,24 +150,26 @@ def test_carbondb_display_xss_tags():
         DB().query('DELETE FROM carbondb_tags WHERE id = 999;') # otherwise a pytest rerun fails on duplicate key
 
 def test_carbondb_no_display_different_user():
-    Tests.insert_user(234, 'NO-CARBONDB')
+    try:
+        Tests.insert_user(234, 'NO-CARBONDB')
 
+        page.goto(GlobalConfig().config['cluster']['metrics_url'] + '/index.html')
+        page.locator("#menu").get_by_role("link", name="Authentication", exact=True).click()
 
-    page.goto(GlobalConfig().config['cluster']['metrics_url'] + '/index.html')
-    page.locator("#menu").get_by_role("link", name="Authentication", exact=True).click()
+        page.locator('#authentication-token').fill('NO-CARBONDB')
+        page.locator('#save-authentication-token').click()
+        page.locator('#token-details-message').wait_for(state='visible')
 
-    page.locator('#authentication-token').fill('NO-CARBONDB')
-    page.locator('#save-authentication-token').click()
-    page.locator('#token-details-message').wait_for(state='visible')
+        page.locator("#menu").get_by_role("link", name="CarbonDB", exact=True).click()
 
-    page.locator("#menu").get_by_role("link", name="CarbonDB", exact=True).click()
+        carbondb_set_date_to_test_data_date(page)
 
-    carbondb_set_date_to_test_data_date(page)
+        page.locator('#total-carbon').wait_for(state='hidden')
+        assert page.locator('#total-carbon').text_content().strip() == '--' # nothing to show
 
-    page.locator('#total-carbon').wait_for(state='hidden')
-    assert page.locator('#total-carbon').text_content().strip() == '--' # nothing to show
-
-    page.locator('#no-data-message').wait_for(state='visible')
+        page.locator('#no-data-message').wait_for(state='visible')
+    finally:
+        DB().query('DELETE FROM users WHERE id = 234') # otherwise a pytest rerun fails on duplicate key
 
 
 def carbondb_set_date_to_test_data_date(custom_page):

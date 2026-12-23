@@ -36,7 +36,7 @@ VALUES (
                 "measurement.post_test_sleep",
                 "measurement.phase_transition_time",
                 "measurement.wait_time_dependencies",
-                "measurement.skip_volume_inspect",
+                "measurement.skip_mount_inspect",
                 "ssh_private_key",
                 "docker_credentials"
             ]
@@ -61,6 +61,7 @@ VALUES (
                 "/v1/compare",
                 "/v1/phase_stats/single/{run_id}",
                 "/v1/measurements/single/{run_id}",
+                "/v1/measurements/metrics/{run_id}",
                 "/v1/diff",
                 "/v2/run/{run_id}",
                 "/v1/logs/{run_id}",
@@ -96,6 +97,7 @@ VALUES (
                 "/v2/hog/details",
                 "/v1/run/{run_id}",
                 "/v1/system-logs",
+                "/v1/system-logs/stats",
                 "/v1/system-log"
             ]
         },
@@ -126,7 +128,7 @@ VALUES (
             "dev_no_container_dependency_collection": false,
             "allowed_volume_mounts": [],
             "dev_no_system_checks": false,
-            "skip_volume_inspect": false,
+            "skip_mount_inspect": false,
             "total_duration": 86400,
             "flow_process_duration": 86400,
             "system_check_threshold": 3,

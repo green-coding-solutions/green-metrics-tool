@@ -85,3 +85,27 @@ jobs:
           task: display-results
           pr-comment: true
 
+  # Merges Dependabot PRs once the tests above have succeeded. If run-tests fails or is skipped, so is this job.
+  auto-merge-dependabot:
+    needs: run-tests
+    # The actor check prevents an auto-merge after somebody else pushed to the Dependabot branch
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge Pull Request
+        shell: bash
+        env:
+          # GITHUB_TOKEN is not allowed to merge changes to .github/workflows, and its merges do not trigger other workflows
+          # (e.g. check-python-version-sync). Hence a token with the "workflow" permission, stored as a *Dependabot* secret
+          # (Dependabot runs cannot read Actions secrets)
+          GH_TOKEN: ${{ secrets.DEPENDABOT_AUTOMERGE_TOKEN || secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"

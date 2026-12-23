@@ -1194,7 +1194,7 @@ class TestFrontendFunctionality:
         assert user._capabilities['measurement']['post_test_sleep'] == 5
         assert user._capabilities['measurement']['phase_transition_time'] == 1
         assert user._capabilities['measurement']['wait_time_dependencies'] == 60
-        assert user._capabilities['measurement']['skip_volume_inspect'] is False
+        assert user._capabilities['measurement']['skip_mount_inspect'] is False
 
 
         value = page.locator('#measurement-disabled-metric-providers').input_value()
@@ -1234,8 +1234,8 @@ class TestFrontendFunctionality:
         value = page.locator('#measurement-wait-time-dependencies').input_value()
         assert int(value.strip()) == user._capabilities['measurement']['wait_time_dependencies']
 
-        value = page.locator('#measurement-skip-volume-inspect').is_checked()
-        assert value is user._capabilities['measurement']['skip_volume_inspect']
+        value = page.locator('#measurement-skip-mount-inspect').is_checked()
+        assert value is user._capabilities['measurement']['skip_mount_inspect']
 
         value = page.locator('#ssh-private-key-status').text_content()
         assert value.strip() == 'No private key stored for this user.'
@@ -1253,7 +1253,7 @@ class TestFrontendFunctionality:
         page.locator('#measurement-wait-time-dependencies').fill('120')
         page.locator('#measurement-dev-no-sleeps').click()
         page.locator('#measurement-optimizations').click()
-        page.locator('#measurement-skip-volume-inspect').click()
+        page.locator('#measurement-skip-mount-inspect').click()
 
         page.locator('#save-measurement-system-check-threshold').click()
         page.locator('#save-measurement-disabled-metric-providers').click()
@@ -1267,7 +1267,7 @@ class TestFrontendFunctionality:
         page.locator('#save-measurement-wait-time-dependencies').click()
         page.locator('#save-measurement-dev-no-sleeps').click()
         page.locator('#save-measurement-optimizations').click()
-        page.locator('#save-measurement-skip-volume-inspect').click()
+        page.locator('#save-measurement-skip-mount-inspect').click()
         page.locator('#ssh-private-key').fill(Tests.OPENSSH_EXAMPLE_PRIVATE_KEY)
         page.locator('#save-ssh-private-key').click(timeout=15_000)
 
@@ -1287,7 +1287,7 @@ class TestFrontendFunctionality:
         assert user._capabilities['measurement']['post_test_sleep'] == 100
         assert user._capabilities['measurement']['phase_transition_time'] == 2
         assert user._capabilities['measurement']['wait_time_dependencies'] == 120
-        assert user._capabilities['measurement']['skip_volume_inspect'] is True
+        assert user._capabilities['measurement']['skip_mount_inspect'] is True
         assert user.has_ssh_private_key() is True
 
         page.locator('#clear-ssh-private-key').click()

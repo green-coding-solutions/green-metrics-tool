@@ -1,3 +1,4 @@
+import copy
 import json
 import hashlib
 
@@ -36,7 +37,7 @@ class User():
         self.__decrypted_docker_credentials = None
 
     def to_dict(self):
-        values = self.__dict__.copy()
+        values = copy.deepcopy(self.__dict__) # deep, so that callers / removals below cannot mutate the live user object
         del values['_id']
         values.pop('_User__encrypted_ssh_private_key', None)
         values.pop('_User__decrypted_ssh_private_key', None)
@@ -44,6 +45,9 @@ class User():
         values.pop('_User__encrypted_docker_credentials', None)
         values.pop('_User__decrypted_docker_credentials', None)
         values['_has_docker_credentials'] = bool(self.__encrypted_docker_credentials)
+        # The route allowlist contains literal route templates like /v1/notes/{run_id}. Crawlers that read this
+        # (unauthenticated) response follow them as links and flood the system logs. The frontend does not need it.
+        values['_capabilities'].get('api', {}).pop('routes', None)
         return values
 
     def __repr__(self):
@@ -118,7 +122,7 @@ class User():
             raise ValueError(f"You cannot change this setting: {name}")
 
         match name:
-            case 'measurement.optimizations' | 'measurement.dev_no_sleeps' | 'measurement.skip_volume_inspect':
+            case 'measurement.optimizations' | 'measurement.dev_no_sleeps' | 'measurement.skip_mount_inspect':
                 if not isinstance(value, bool):
                     raise ValueError(f'The setting {name} must be boolean')
             case 'measurement.flow_process_duration' | 'measurement.total_duration':

@@ -36,6 +36,73 @@ async function cancelJob(e){
     return false; // bc link click
 };
 
+async function fetchSystemLogs(level) {
+    const query = level ? `?level=${encodeURIComponent(level)}` : '';
+    try {
+        return (await makeAPICall(`/v1/system-logs${query}`))?.data ?? [];
+    } catch (err) {
+        if (err instanceof APIHTTPError && err.status === 204) return []; // no logs for this level
+        throw err;
+    }
+}
+
+// One 2-bar (errors / warnings) per day chart. Count labels on top, as warnings can dwarf errors and small error bars must still show their count
+function renderSystemLogsBarChart(element, title, days, errors, warnings) {
+    const chart = echarts.init(element);
+    const label = {show: true, position: 'top'};
+    chart.setOption({
+        title: {text: title},
+        tooltip: {trigger: 'axis', axisPointer: {type: 'shadow'}},
+        legend: {data: ['Errors', 'Warnings'], right: 0},
+        grid: {left: 50, right: 20},
+        xAxis: {type: 'category', data: days},
+        yAxis: {type: 'value', minInterval: 1},
+        series: [
+            {name: 'Errors', type: 'bar', data: errors, itemStyle: {color: '#db2828'}, label: label},
+            {name: 'Warnings', type: 'bar', data: warnings, itemStyle: {color: '#f2711c'}, label: label},
+        ],
+    });
+    window.addEventListener('resize', () => chart.resize());
+}
+
+async function renderSystemLogsCharts() {
+    let stats = null;
+    try {
+        stats = (await makeAPICall('/v1/system-logs/stats'))?.data;
+    } catch (err) {
+        showNotification('Could not get system log statistics from API', err);
+        return;
+    }
+    if (!stats) return;
+
+    const days = stats.days;
+    const day_index = Object.fromEntries(days.map((day, i) => [day, i]));
+    const totals = {errors: days.map(() => 0), warnings: days.map(() => 0)};
+    const per_label = {}; // API only returns day/label combinations with logs, so all others stay zero
+
+    stats.counts.forEach(([day, label, errors, warnings]) => {
+        const i = day_index[day];
+        if (i === undefined) return;
+        per_label[label] ??= {errors: days.map(() => 0), warnings: days.map(() => 0)};
+        per_label[label].errors[i] += errors;
+        per_label[label].warnings[i] += warnings;
+        totals.errors[i] += errors;
+        totals.warnings[i] += warnings;
+    });
+
+    renderSystemLogsBarChart(document.getElementById('system-logs-chart'), 'System logs per day', days, totals.errors, totals.warnings);
+
+    // HTTP status codes ascending, 'other' last
+    const labels = Object.keys(per_label).sort((a, b) => (a === 'other') - (b === 'other') || a.localeCompare(b));
+    const container = document.getElementById('system-logs-label-charts');
+    labels.forEach(label => {
+        const element = document.createElement('div');
+        element.className = 'system-logs-label-chart';
+        container.appendChild(element);
+        renderSystemLogsBarChart(element, label === 'other' ? 'Other' : `HTTP ${label}`, days, per_label[label].errors, per_label[label].warnings);
+    });
+}
+
 $(document).ready(function () {
     (async () => {
 
@@ -56,14 +123,17 @@ $(document).ready(function () {
             showNotification('Could not get jobs data from API', err); // we do not return here, as empty data is an OK response
         }
 
+        const system_logs_level_filter = document.getElementById('system-logs-level-filter');
         let system_logs_data = null;
+        let system_logs_access = true;
         try {
-            system_logs_data = await makeAPICall('/v1/system-logs')
+            system_logs_data = await fetchSystemLogs(system_logs_level_filter.value)
         } catch (err) {
             if (err instanceof APIHTTPError && err.status === 401) {
+                system_logs_access = false;
                 document.getElementById('system-logs-section').style.display = 'none';
                 document.getElementById('system-logs-no-access').style.display = '';
-            } else if (!(err instanceof APIHTTPError && err.status === 204)) {
+            } else {
                 showNotification('Could not get system logs from API', err);
             }
         }
@@ -198,8 +268,10 @@ $(document).ready(function () {
             jobs_table.column(6).search(value, true, false).draw();
         });
 
-        $('#system-logs-table').DataTable({
-            data: system_logs_data?.data,
+        if (system_logs_access) await renderSystemLogsCharts();
+
+        const system_logs_table = $('#system-logs-table').DataTable({
+            data: system_logs_data,
             columns: [
                 { data: 0, title: 'ID'},
                 { data: 1, title: 'Title', render: (el) => escapeString(el)},
@@ -208,13 +280,14 @@ $(document).ready(function () {
                     return `${clipped_info}<pre class="system-log-message">${escapeString(el)}</pre>`;
                 }},
                 { data: 3, title: 'Level', render: (el) => escapeString(el)},
+                { data: 6, title: 'Label', render: (el) => escapeString(el)},
                 { data: 4, title: 'Created at', render: (el) => el == null ? '-' : dateToYMD(new Date(el))},
                 { data: 0, title: '-', class: 'log-action', render: (el) =>
                     `<a class="delete-log" data-log-id="${el}"><i class="ui large icon red times circle"></i></a>`
                 },
             ],
             deferRender: true,
-            order: [[4, 'desc']],
+            order: [[5, 'desc']], // Created at
             drawCallback: function() {
                 document.querySelectorAll('.delete-log').forEach(el => {
                     el.removeEventListener('click', deleteSystemLog)
@@ -222,6 +295,20 @@ $(document).ready(function () {
                 })
             },
         });
+
+        let system_logs_request_id = 0; // only the latest selection may fill the table, as responses can arrive out of order
+        system_logs_level_filter.addEventListener('change', async function() {
+            const request_id = ++system_logs_request_id;
+            try {
+                const data = await fetchSystemLogs(this.value);
+                if (request_id !== system_logs_request_id) return;
+                system_logs_table.clear().rows.add(data).draw();
+            } catch (err) {
+                if (request_id !== system_logs_request_id) return;
+                showNotification('Could not get system logs from API', err);
+            }
+        });
+        system_logs_level_filter.disabled = false;
 
     })();
 });

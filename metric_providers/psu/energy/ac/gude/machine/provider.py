@@ -1,5 +1,4 @@
 import os
-import shlex
 
 from metric_providers.base import BaseMetricProvider
 
@@ -21,5 +20,5 @@ class PsuEnergyAcGudeMachineProvider(BaseMetricProvider):
     def check_system(self, check_command="default", check_error_message=None, check_parallel_provider=True):
         super().check_system(check_command=[f"{self._current_dir}/{self._metric_provider_executable}", '-c', '--ip', self._ip])
 
-    def _add_extra_switches(self, call_string):
-        return f"{call_string} --ip {shlex.quote(self._ip)}"
+    def _add_extra_switches(self, cmd):
+        return [*cmd, '--ip', self._ip]

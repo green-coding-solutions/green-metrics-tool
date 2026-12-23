@@ -30,6 +30,9 @@
   through `self._usage_scenario_variables` (encrypted) or `utils.filter_sensitive_data(_structure)`.
 - Usage scenario variables are replaced while the YAML is parsed (`Loader.construct_scalar` in
   `ScenarioRunner._load_yml_file`), never in the raw file text. A value is thus never parsed as YAML and always stays a string.
+- NEVER mount the repository or relation checkouts writeable. They are bind mounted into every container (services
+  and kaniko builds), so writes of one container are seen by all others and change the host checkout. If a container
+  needs to write to these files they must be copied; otherwise mount them `readonly` only.
 - Tests override config through `tests/conftest.py`; avoid hard-coding production config assumptions.
 - `lib/c/` and `lib/sgx-software-enable/` contain native build artifacts and helpers. Only touch them if the change actually affects native behavior or installation.
 

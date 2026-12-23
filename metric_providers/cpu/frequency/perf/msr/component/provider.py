@@ -34,11 +34,11 @@ class CpuFrequencyPerfMsrComponentProvider(BaseMetricProvider):
             check_command = [f"{self._current_dir}/{self._metric_provider_executable}", '-c', '-u']
         return super().check_system(check_command=check_command, check_error_message=check_error_message, check_parallel_provider=check_parallel_provider)
 
-    def _add_extra_switches(self, call_string):
-        call_string = f"{call_string} -f {self._base_ghz}"
+    def _add_extra_switches(self, cmd):
+        cmd = [*cmd, '-f', str(self._base_ghz)]
         if self._uncore:
-            call_string = f"{call_string} -u"
-        return call_string
+            cmd = [*cmd, '-u']
+        return cmd
 
     # The binary already emits the detail_name per row: Core_<cpu_id> or Uncore_Package_<id>[_Die_<id>] (die only on multi die packages)
     def _parse_metrics(self, df):

@@ -3,7 +3,9 @@ import math
 import pandas
 import pytest
 import shutil
+import signal
 import tempfile
+import time
 import xml.parsers.expat
 
 from pathlib import Path
@@ -12,6 +14,7 @@ GMT_ROOT_DIR = Path(__file__).parent.parent.parent.as_posix()
 
 from tests import test_functions as Tests
 
+from metric_providers.base import BaseMetricProvider, MetricProviderConfigurationError
 from metric_providers.network.io.procfs.system.provider import NetworkIoProcfsSystemProvider
 from metric_providers.cpu.energy.rapl.msr.component.provider import CpuEnergyRaplMsrComponentProvider
 from metric_providers.network.connections.tcpdump.system.provider import NetworkConnectionsTcpdumpSystemProvider, generate_stats_string
@@ -22,7 +25,7 @@ from metric_providers.cpu.utilization.cgroup.container.provider import CpuUtiliz
 from metric_providers.cpu.utilization.procfs.system.provider import CpuUtilizationProcfsSystemProvider, calculate_cpu_utilization, calculate_cpu_stats, CPU_STATS_FIELDS
 from metric_providers.psu.energy.ac.sdia.machine.provider import PsuEnergyAcSdiaMachineProvider
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from lib.db import DB
 
@@ -369,3 +372,104 @@ def test_cgroup_container():
     assert list(df.detail_name.unique()) == ['38d1e484f336c40a6e60e4518915a4e385f62fdddd47994d6adcb4fb294b2ec8', '939f410a21730a2275e91b8a949884f7f426b89e50e8b2ffceca271b6a4573b6']
 
     assert math.isclose(df.value.mean(), 289.595, abs_tol=1e-3)
+
+class ScriptProvider(BaseMetricProvider):
+    def __init__(self, script, folder, extra_switches=()):
+        self._extra_switches = extra_switches
+        super().__init__(
+            metric_name='script_provider',
+            metrics={'time': int, 'value': int},
+            sampling_rate=100,
+            unit='uJ',
+            current_dir=script.parent.as_posix(),
+            metric_provider_executable=script.name,
+            skip_check=True,
+            folder=folder,
+        )
+
+    def _add_extra_switches(self, cmd):
+        return [*cmd, *self._extra_switches]
+
+def _create_script(folder, content):
+    folder.mkdir()
+    script = folder / 'provider.sh'
+    script.write_text(f"#!/bin/bash\n{content}\n", encoding='utf-8')
+    script.chmod(0o755)
+    return script
+
+def _wait_for_content(filename, content):
+    for _ in range(100):
+        if content in Path(filename).read_text(encoding='utf-8'):
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"{content} did not show up in {filename}")
+
+# stop_profiling must wait for the provider itself and not only for a shell around it. Otherwise the log is read while still being written
+def test_stop_profiling_waits_for_last_sample(tmp_path):
+    script = _create_script(tmp_path / 'provider', 'trap "sleep 0.5; echo last; exit 0" TERM\necho first\nwhile true; do sleep 0.05; done')
+    obj = ScriptProvider(script, tmp_path)
+    obj.start_profiling()
+    _wait_for_content(obj._filename, 'first')
+    obj.stop_profiling()
+
+    assert Path(obj._filename).read_text(encoding='utf-8') == 'first\nlast\n'
+    assert obj.has_started() is False
+
+# The log is read directly after a failed stop. So the provider must really be gone when stop_profiling raises
+def test_stop_profiling_waits_for_termination_after_sigkill(tmp_path):
+    script = _create_script(tmp_path / 'provider', 'trap "" TERM\necho first\nwhile true; do sleep 0.05; done')
+    obj = ScriptProvider(script, tmp_path)
+    obj.start_profiling()
+    _wait_for_content(obj._filename, 'first')
+
+    ps = obj._ps
+    original_wait = ps.wait
+    with patch.object(ps, 'wait', side_effect=lambda timeout: original_wait(timeout=min(timeout, 1))): # shorten the 10 s grace period
+        with pytest.raises(RuntimeError, match='with SIGKILL'):
+            obj.stop_profiling()
+
+    assert ps.returncode == -signal.SIGKILL # only set if the process was waited for. Do not use poll() here, as it would reap the process itself
+
+def test_start_profiling_passes_arguments_unaltered(tmp_path):
+    script = _create_script(tmp_path / 'folder with spaces', 'printf "%s\\n" "$@" END\nsleep 60')
+    obj = ScriptProvider(script, tmp_path, extra_switches=['-f', 'Package id 0', "$(id) > 'x'; *"])
+    obj.start_profiling()
+    _wait_for_content(obj._filename, 'END')
+    obj.stop_profiling()
+
+    assert Path(obj._filename).read_text(encoding='utf-8').splitlines() == ['-i', '100', '-f', 'Package id 0', "$(id) > 'x'; *", 'END']
+
+# tcpdump.sh replaces itself with tcpdump, so a running capture cannot be found through the name of the script
+def test_tcpdump_detects_already_running_capture(tmp_path, monkeypatch):
+    fake_tcpdump = tmp_path / 'tcpdump'
+    fake_tcpdump.write_text('#!/bin/bash\necho started\nsleep 60\n', encoding='utf-8')
+    fake_tcpdump.chmod(0o755)
+    monkeypatch.setenv('PATH', f"{tmp_path}:{os.environ['PATH']}")
+
+    obj = NetworkConnectionsTcpdumpSystemProvider(folder=tmp_path, skip_check=True)
+    assert obj.check_system(check_command=None) is True
+
+    obj.start_profiling()
+    try:
+        _wait_for_content(obj._filename, 'started')
+        with pytest.raises(MetricProviderConfigurationError, match='Another instance of the network_connections_tcpdump_system'):
+            obj.check_system(check_command=None)
+    finally:
+        obj.stop_profiling()
+
+    assert obj.check_system(check_command=None) is True
+
+# sudo belongs to root, so already the first signal we send to it can be denied. This must still lead to the killall fallback
+def test_powermetrics_falls_back_to_killall_when_signal_is_denied():
+    with patch.object(PowermetricsProvider, 'powermetrics_total_count', return_value=0):
+        obj = PowermetricsProvider(100, folder=GMT_METRICS_DIR, skip_check=True)
+        obj._ps = MagicMock(pid=12345)
+        obj._has_started = True
+        with patch('metric_providers.powermetrics.provider.os.kill', side_effect=PermissionError), \
+            patch('metric_providers.powermetrics.provider.subprocess.check_output') as check_output:
+            obj.stop_profiling()
+
+    check_output.assert_called_once()
+    assert check_output.call_args.args[0] == 'sudo /usr/bin/killall powermetrics'
+    assert obj._ps is None
+    assert obj.has_started() is False

@@ -529,6 +529,11 @@ class RunUntilManager:
             self.__runner._remove_docker_images()
             self.__runner._prepare_docker_credentials()
             self.__runner._download_dependencies()
+            self.__runner._collect_mounts()
+            yield 'collect_mounts'
+            if stop_at == 'collect_mounts':
+                return
+            self.__runner._clear_caches()
             self.__runner._initialize_run()
             yield 'initialize_run'
             if stop_at == 'initialize_run':
@@ -547,9 +552,9 @@ class RunUntilManager:
             self.__runner._build_docker_images()
             self.__runner._end_phase('[INSTALLATION]')
 
-            self.__runner._save_image_and_volume_sizes()
-            yield 'save_image_and_volume_sizes'
-            if stop_at == 'save_image_and_volume_sizes':
+            self.__runner._collect_image_sizes()
+            yield 'collect_image_sizes'
+            if stop_at == 'collect_image_sizes':
                 return
             self.__runner._start_phase('[BOOT]')
             self.__runner._setup_networks()

@@ -290,9 +290,12 @@ const fetchAndFillRunData = async (run_id) => {
                         <p>Memory Swappiness: ${escapeString(run_data[item][ctr_name].memory_swappiness)}</p>
                         <p>OOM Score Adj.: ${escapeString(run_data[item][ctr_name].oom_score_adj)}</p>
                         <p>Image: ${escapeString(run_data?.container_dependencies?.[ctr_name]?.['source']?.['image'])}</p>
+                        <p>Image Size: ${run_data[item][ctr_name].image_size == null ? 'N/A' : `${escapeString((run_data[item][ctr_name].image_size/1e6).toFixed(2))} MB`}</p>
                         <p>Hash: ${escapeString(run_data?.container_dependencies?.[ctr_name]?.['source']?.['hash'])}</p>
                         <p>OS: ${escapeString(run_data?.container_dependencies?.[ctr_name]?.['source']?.['os'])}</p>
                         <p data-tooltip="Kernel Version will be same as host for Linux docker containers. On macOS it will be the kernel of the VM" data-position="top center">Kernel Version <i class="question circle icon"></i>: ${escapeString(run_data?.container_dependencies?.[ctr_name]?.['source']?.['kernel_version'])}</p>
+                        <h4>Mounts</h4>
+                        ${renderContainerMounts(run_data[item][ctr_name].mounts)}
                         <h4>Dependencies</h4>
                         ${renderUsageScenarioDependencies(ctr_name, run_data?.container_dependencies)}
                 </div>`);
@@ -486,6 +489,19 @@ const fetchAndFillRunData = async (run_id) => {
 
     return run_data;
 }
+
+const renderContainerMounts = (mounts) => {
+    // mounts are only logged by newer GMT versions
+    if (!Array.isArray(mounts) || mounts.length == 0) return '<p>N/A</p>';
+    const describe = (mount) => {
+        const flags = [mount.readonly ? 'read-only' : 'read-write'];
+        if (mount.ephemeral) flags.push('ephemeral');
+        if (mount.in_repository) flags.push('in repository');
+        const size = mount.size == null ? 'size not determined' : `${(mount.size/1e6).toFixed(2)} MB`;
+        return `<li><strong>${escapeString(mount.type)}</strong>: ${escapeString(mount.name ?? mount.source ?? 'anonymous')} → ${escapeString(mount.target)} (${escapeString(flags.join(', '))}, ${escapeString(size)})</li>`;
+    };
+    return `<ul>${mounts.map(describe).join('')}</ul>`;
+};
 
 const fillRunTab = (selector, data, parent = '', is_top_level = true) => {
     const node = document.querySelector(selector);
@@ -968,18 +984,7 @@ const displayTimelineCharts = (metrics, notes) => {
     const t1 = performance.now();
     console.log(`buildTimelineCharts took ${t1 - t0} milliseconds.`);
 
-    $(window).on('resize', () => { // set callback when ever the user changes the viewport. Adds to and does not replace other resize handlers
-        chart_instances.forEach(chart_instance => {
-            chart_instance.resize();
-        })
-    });
-
-    document.querySelector('#api-loader').remove();
-
-    // after all charts instances have been placed
-    // the flexboxes might have rearranged. We need to trigger resize
-    setTimeout(function(){console.log("Resize"); window.dispatchEvent(new Event('resize'))}, 500);
-
+    return chart_instances;
 }
 
 const renderBadges = (run_id, phase_stats) => {
@@ -1253,33 +1258,65 @@ async function copyTextToClipboard(text) {
     }
 }
 
-const fetchTimelineData = async (run_id) => {
-    document.querySelector('#api-loader').classList.remove('hidden');
-    document.querySelector('#loader-question').remove();
+const fetchTimelineMetrics = async (run_id) => {
+    let metrics = null;
+    try {
+        metrics = await makeAPICall('/v1/measurements/metrics/' + run_id)
+    } catch (err) {
+        showNotification('Could not get metrics from API', err);
+    }
+    return metrics?.data;
+}
 
+const fetchTimelineData = async (run_id, metric_name) => {
     let measurements = null;
     try {
-        measurements = await makeAPICall('/v1/measurements/single/' + run_id)
+        measurements = await makeAPICall(`/v1/measurements/single/${run_id}?metric=${encodeURIComponent(metric_name)}`)
     } catch (err) {
-        showNotification('Could not get stats data from API', err);
+        showNotification(`Could not get stats data for metric ${metric_name} from API`, err);
     }
     return measurements?.data;
-
 }
 
 const fetchAndShowTimelineCharts = async (run_id) => {
-    const [timeline_data, timeline_notes] = await Promise.all([
-        fetchTimelineData(run_id),
+    document.querySelector('#api-loader').classList.remove('hidden');
+    document.querySelector('#loader-question').remove();
+
+    const [metric_names, timeline_notes] = await Promise.all([
+        fetchTimelineMetrics(run_id),
         fetchTimelineNotes(run_id)
     ]);
 
-    if (timeline_data == null) {
+    if (metric_names == null) {
         document.querySelector('#api-loader').remove()
         document.querySelector('#message-chart-load-failure').classList.remove('hidden');
         return
     }
-    const timeline_chart_data = buildTimelineChartData(timeline_data);
-    displayTimelineCharts(timeline_chart_data, timeline_notes);
+
+    const chart_instances = [];
+    for (const metric_name of metric_names) {
+        const timeline_data = await fetchTimelineData(run_id, metric_name);
+        if (timeline_data == null) continue;
+        chart_instances.push(...displayTimelineCharts(buildTimelineChartData(timeline_data), timeline_notes));
+    }
+
+    if (chart_instances.length === 0) {
+        document.querySelector('#api-loader').remove()
+        document.querySelector('#message-chart-load-failure').classList.remove('hidden');
+        return
+    }
+
+    $(window).on('resize', () => { // set callback when ever the user changes the viewport. Adds to and does not replace other resize handlers
+        chart_instances.forEach(chart_instance => {
+            chart_instance.resize();
+        })
+    });
+
+    document.querySelector('#api-loader').remove();
+
+    // after all charts instances have been placed
+    // the flexboxes might have rearranged. We need to trigger resize
+    setTimeout(function(){console.log("Resize"); window.dispatchEvent(new Event('resize'))}, 500);
 }
 
 

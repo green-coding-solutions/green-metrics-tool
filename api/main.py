@@ -4,17 +4,19 @@ import sys
 import faulthandler
 faulthandler.enable(file=sys.__stderr__)  # will catch segfaults and write to stderr
 from datetime import date
+from typing import Any, Literal
 
 from fastapi import FastAPI, Request, Response, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from starlette.responses import RedirectResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.datastructures import Headers as StarletteHeaders
 
-from api.api_helpers import authenticate, CustomORJSONResponse, MAX_LOG_CHARS
+from api.api_helpers import authenticate, MAX_LOG_CHARS
 
 from lib.global_config import GlobalConfig
 from lib import error_helpers
@@ -28,8 +30,10 @@ app = FastAPI()
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    error_helpers.log_error(
+    # Client-caused (often crawlers following route templates) => warning, not error
+    error_helpers.log_warning(
         'Error in API call - validation_exception_handler',
+        log_label='422',
         url=request.url,
         query_params=request.query_params,
         client=request.client,
@@ -39,7 +43,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         exception=exc,
         previous_exception=exc.__context__
     )
-    return CustomORJSONResponse(
+    return JSONResponse(
         status_code=422, # HTTP_422_UNPROCESSABLE_ENTITY
         content=jsonable_encoder({'success': False, 'err': exc.errors(), 'body': exc.body}),
     )
@@ -47,8 +51,11 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request, exc):
     body = await request.body()
-    error_helpers.log_error(
+    # 4xx are client-caused (crawlers, wrong methods, missing auth) and only relevant as a trend => warning
+    log_function = error_helpers.log_warning if exc.status_code < 500 else error_helpers.log_error
+    log_function(
         'Error in API call - http_exception_handler',
+        log_label=str(exc.status_code),
         url=request.url,
         query_params=request.query_params,
         client=request.client,
@@ -58,7 +65,7 @@ async def http_exception_handler(request, exc):
         exception=exc,
         previous_exception=exc.__context__
     )
-    return CustomORJSONResponse(
+    return JSONResponse(
         status_code=exc.status_code,
         content=jsonable_encoder({'success': False, 'err': exc.detail}),
     )
@@ -73,6 +80,7 @@ async def catch_exceptions_middleware(request: Request, call_next):
     except Exception as exc:
         error_helpers.log_error(
             'Error in API call - catch_exceptions_middleware',
+            log_label='500',
             url=request.url,
             query_params=request.query_params,
             client=request.client,
@@ -81,7 +89,7 @@ async def catch_exceptions_middleware(request: Request, call_next):
             exception=exc,
             previous_exception=exc.__context__
         )
-        return CustomORJSONResponse(
+        return JSONResponse(
             content={
                 'success': False,
                 'err': 'Technical error with getting data from the API - Please contact us: info@green-coding.io',
@@ -128,11 +136,11 @@ def obfuscate_authentication_token(headers: StarletteHeaders):
 
 # Self documentation from FastAPI
 @app.get('/')
-async def home():
+async def home() -> Response:
     return RedirectResponse(url='/docs')
 
 @app.get('/robots.txt')
-async def robots_txt():
+async def robots_txt() -> Response:
     data =  "User-agent: *\n"
     data += "Disallow: /"
     return Response(content=data, media_type='text/plain')
@@ -149,15 +157,15 @@ async def robots_txt():
 # async def get_authentication_token(name: str = None):
 #     if name is not None and name.strip() == '':
 #         name = None
-#     return CustomORJSONResponse({'success': True, 'data': User.get_new(name)})
+#     return {'success': True, 'data': User.get_new(name)}
 
 # Read your own authentication token. Used by AJAX requests to test if token is valid and save it in local storage
 @app.get('/v1/user/settings')
-async def get_user_settings(user: User = Depends(authenticate)):
-    return CustomORJSONResponse({'success': True, 'data': user.to_dict()})
+async def get_user_settings(user: User = Depends(authenticate)) -> dict[str, Any]:
+    return {'success': True, 'data': user.to_dict()}
 
 @app.put('/v1/user/setting')
-async def update_user_setting(setting: UserSetting, user: User = Depends(authenticate)):
+async def update_user_setting(setting: UserSetting, user: User = Depends(authenticate)) -> Response:
 
     try:
         user.change_setting(setting.name, setting.value)
@@ -172,7 +180,7 @@ async def get_cluster_status(
     service: ClusterService | None = None,
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
     params = []
     machine_id_condition = ''
@@ -202,14 +210,14 @@ async def get_cluster_status(
     if data is None or data == []:
         return Response(status_code=204)  # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 
 @app.get('/v1/cluster/status/history')
 async def get_cluster_status_history(
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
     query = '''
         SELECT id, message, resolved, created_at
         FROM cluster_status_messages
@@ -221,7 +229,7 @@ async def get_cluster_status_history(
     if data is None or data == []:
         return Response(status_code=204)  # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @app.get('/v1/cluster/changelog')
 async def get_cluster_changelog(
@@ -231,7 +239,7 @@ async def get_cluster_changelog(
     show_package_updates: bool | None = None,
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
     params = []
     machine_id_condition = ''
@@ -272,28 +280,65 @@ async def get_cluster_changelog(
     if data is None or data == []:
         return Response(status_code=204)  # No-Content
 
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
 
 @app.get('/v1/system-logs')
 async def get_system_logs(
+    level: Literal['error', 'warning'] | None = None, # None returns all levels
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate) # pylint: disable=unused-argument
-    ):
+    ) -> dict[str, Any]:
 
-    data = DB().fetch_all(
-        'SELECT id, title, LEFT(message, %s), level, created_at, LENGTH(message) > %s FROM system_logs',
-        [MAX_LOG_CHARS, MAX_LOG_CHARS]
-    )
+    query = 'SELECT id, title, LEFT(message, %s), level, created_at, LENGTH(message) > %s, label FROM system_logs'
+    params = [MAX_LOG_CHARS, MAX_LOG_CHARS]
+    if level is not None:
+        query = f"{query} WHERE level = %s"
+        params.append(level)
+
+    data = DB().fetch_all(query, params)
     if data is None or data == []:
         return Response(status_code=204)
-    return CustomORJSONResponse({'success': True, 'data': data})
+    return {'success': True, 'data': data}
+
+# Per-day counts of errors and warnings, split by label. Only spans the warning retention window, as older warnings
+# are deleted by cron/delete_expired_system_logs.py and would make the chart look like warnings dropped to zero.
+# Returns:
+#   days: every day of the window
+#   counts: [day, label, errors, warnings] only for day/label combinations that have logs. The frontend fills in zeros
+@app.get('/v1/system-logs/stats')
+async def get_system_logs_stats(
+    # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
+    user: User = Depends(authenticate) # pylint: disable=unused-argument
+    ) -> dict[str, Any]:
+
+    days = error_helpers.get_system_logs_warning_retention_days()
+
+    window = DB().fetch_all('''
+        SELECT day::date
+        FROM generate_series(current_date - (%s::int - 1), current_date, interval '1 day') AS day
+        ORDER BY day ASC
+    ''', [days])
+
+    counts = DB().fetch_all('''
+        SELECT
+            created_at::date AS day,
+            label,
+            COUNT(*) FILTER (WHERE level = 'error'),
+            COUNT(*) FILTER (WHERE level = 'warning')
+        FROM system_logs
+        WHERE created_at >= current_date - (%s::int - 1)
+        GROUP BY day, label
+        ORDER BY day ASC, label ASC
+    ''', [days])
+
+    return {'success': True, 'data': {'days': [row[0] for row in window], 'counts': counts}}
 
 @app.put('/v1/system-log')
 async def update_system_log(
     log: SystemLogDelete,
     # Endpoint without user restriction on DB. But authenticate() must be present to check if route is allowed in general
     user: User = Depends(authenticate), # pylint: disable=unused-argument
-    ):
+    ) -> Response:
 
     if log.action != 'delete':
         raise HTTPException(status_code=422, detail=f"Unsupported action: {log.action}")

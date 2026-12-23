@@ -57,11 +57,12 @@ class PowermetricsProvider(BaseMetricProvider):
         if self._ps is None:
             return
 
-        # Sending SIGIO shall tell the process to flush. Although the process does not seem
-        # to react we keep it in, as it is common practice and don't expect it to have negative effects
-        os.kill(self._ps.pid, signal.SIGIO)
-
         try:
+            # Sending SIGIO shall tell the process to flush. Although the process does not seem
+            # to react we keep it in, as it is common practice and don't expect it to have negative effects
+            # Must be inside the try, as the process is sudo itself and sending signals to it can fail with a PermissionError
+            os.kill(self._ps.pid, signal.SIGIO)
+
             # We try calling the parent method which should work see
             # https://github.com/green-coding-solutions/green-metrics-tool/pull/566#discussion_r1429891190
             # but we keep the try to make sure that if we ever change the sudo call it still works
@@ -75,11 +76,15 @@ class PowermetricsProvider(BaseMetricProvider):
             # There is really no better way of doing this as of now. Keeping the process id for instance in a hash and
             # killing only that would also fail du to root permissions missing. If we add an /etc/sudoers entry with a
             # wildcard for a PID we open up a security hole. Happy to take suggestions on this one!
+            #
+            # We count again directly before the killall, as other instances might have been started after our init
+            other_instances_running = self._pm_process_count > 0 or self.powermetrics_total_count() > 1
             subprocess.check_output('sudo /usr/bin/killall powermetrics', shell=True, encoding='UTF-8', errors='replace')
             print('Killed powermetrics process with killall!')
-            if self._pm_process_count > 0:
+            if other_instances_running:
                 print('-----------------------------------------------------------------------------------------------------------------')
-                print('This means we will have also killed any other already running powermetrics process. Please restart them if needed!')
+                print('This means we will have also killed any other running powermetrics process. Please restart them if needed!')
+                print('Data that these processes would have collected until they are restarted is lost.')
                 print('-----------------------------------------------------------------------------------------------------------------')
 
         # As killall returns right after sending the SIGKILL we need to wait and make sure that the process
@@ -91,13 +96,14 @@ class PowermetricsProvider(BaseMetricProvider):
             count += 1
             if count >= 60:
                 subprocess.check_output('sudo /usr/bin/killall -9 powermetrics', shell=True, encoding='UTF-8', errors='replace')
-                raise RuntimeError('powermetrics had to be killed with kill -9. Values can not be trusted!')
+                raise RuntimeError('powermetrics had to be killed with kill -9. Values can not be trusted! Any other running powermetrics process was also killed.')
 
         self._ps = None
+        self._has_started = False # must be set here also, as the parent method does not complete when we land in the killall fallback
 
-    def _add_extra_switches(self, call_string):
+    def _add_extra_switches(self, cmd):
         # We can't use --show-all here as this sometimes triggers output on stderr
-        return f"{call_string} --show-process-io --show-process-gpu --show-process-netstats --show-process-energy --show-process-coalition -f plist -b 0"
+        return [*cmd, '--show-process-io', '--show-process-gpu', '--show-process-netstats', '--show-process-energy', '--show-process-coalition', '-f', 'plist', '-b', '0']
 
     def _parse_metrics(self, df):
         return df # noop, as we have already set detail_name individually in _read_metrics

@@ -13,6 +13,7 @@ import yaml
 
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
+from unittest.mock import MagicMock
 
 from lib.encryption import ENCRYPTED_VALUE_PREFIX, decrypt_data, encrypt_data
 from lib.log_types import LogType
@@ -54,11 +55,30 @@ def test_uri_local_dir():
     filename_in_db = utils.get_run_data(run_name)['filename']
     assert filename_in_db == filename, Tests.assertion_info(f"filename: {filename}", filename_in_db)
     uri_in_db = utils.get_run_data(run_name)['uri']
-    assert uri_in_db == GMT_DIR, Tests.assertion_info(f"uri: {GMT_DIR}", uri_in_db)
+    expected_uri = str(Path(GMT_DIR).resolve(strict=True))
+    assert uri_in_db == expected_uri, Tests.assertion_info(f"uri: {expected_uri}", uri_in_db)
     assert ps.stderr == '', Tests.assertion_info('no errors', ps.stderr)
 
     # also check that the tmp folder was deleted locally
     assert tmp_folder.exists(), '/tmp/green-metrics-tool was deleted after run, which should not happen without --file-cleanup set'
+
+@pytest.mark.parametrize('uri', [
+    pytest.param(f"{GMT_DIR}/", id='trailing-slash'),
+    pytest.param(f"{GMT_DIR}/././", id='dot-segments'),
+    pytest.param(f"{Path(GMT_DIR).parent.as_posix()}/./{Path(GMT_DIR).name}", id='inner-dot-segment'),
+    pytest.param(f"{GMT_DIR}//", id='double-slash'),
+])
+def test_uri_local_dir_is_stored_normalized(uri):
+    # all of these point to the same folder and must end up as the same uri in the DB
+    runner = ScenarioRunner(uri=uri, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_container_dependency_collection=True, skip_download_dependencies=True, dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_save=False)
+
+    # initialize_run is the step that writes the runs row, so no full runner.run() is needed
+    with Tests.RunUntilManager(runner) as context:
+        context.run_until('initialize_run')
+
+    uri_in_db = DB().fetch_one('SELECT uri FROM runs WHERE id = %s', params=(runner._run_id,))[0]
+    expected_uri = str(Path(GMT_DIR).resolve(strict=True))
+    assert uri_in_db == expected_uri, Tests.assertion_info(f"uri: {expected_uri}", uri_in_db)
 
 def test_uri_local_dir_missing():
     runner = ScenarioRunner(uri='/tmp/missing', uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_no_sleeps=True, dev_cache_build=True, dev_no_save=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
@@ -71,6 +91,29 @@ def test_uri_local_dir_missing():
 
     assert expected_exception == str(e.value),\
         Tests.assertion_info(f"Exception: {expected_exception}", str(e.value))
+
+# Malformed data in one provider must not keep the other providers from being stopped and imported
+def test_stop_metric_providers_continues_on_malformed_data():
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_system_checks=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+
+    broken_provider = MagicMock()
+    broken_provider.get_stderr.return_value = ''
+    broken_provider.stop_profiling.side_effect = RuntimeError('Killed the process')
+    broken_provider.read_metrics.side_effect = ValueError('contained NA values')
+
+    working_provider = MagicMock()
+    working_provider.get_stderr.return_value = ''
+    working_provider.read_metrics.return_value = [] # no sub metrics
+
+    runner._ScenarioRunner__metric_providers.extend([broken_provider, working_provider])
+
+    with pytest.raises(RuntimeError) as e:
+        runner._stop_metric_providers()
+
+    assert 'Killed the process' in str(e.value)
+    assert 'contained NA values' in str(e.value)
+    working_provider.stop_profiling.assert_called_once()
+    working_provider.read_metrics.assert_called_once()
 
 def test_git_environment_without_ssh_private_key():
     runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/basic_stress.yml', dev_no_save=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True, dev_no_system_checks=['check_steal_time'])
@@ -628,7 +671,7 @@ test_data = [
 def test_check_system(dev_no_system_checks, config_file, expectation):
 
     GlobalConfig().override_config(config_location=config_file)
-    runner = ScenarioRunner(uri="not_relevant", uri_type="folder", dev_no_system_checks=dev_no_system_checks, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type="folder", dev_no_system_checks=dev_no_system_checks, dev_no_container_dependency_collection=True, skip_download_dependencies=True)
 
     with expectation:
         runner._check_system('start')
@@ -729,6 +772,25 @@ def test_usage_scenario_secret_variable_replaced_but_never_stored_in_plaintext()
     assert usage_scenario['services']['test-container']['environment']['MY_SECRET'] == utils.REDACTED
     assert secret_value not in json.dumps(usage_scenario)
     assert secret_value not in json.dumps(runner_arguments)
+
+def test_usage_scenario_secret_variable_is_redacted_from_stored_containers():
+
+    secret_value = 'my-super-secret-password'
+
+    runner = ScenarioRunner(uri=GMT_DIR, uri_type='folder', filename='tests/data/usage_scenarios/volume_with_secret_variable.yml', dev_no_system_checks=True, dev_cache_build=True, dev_no_sleeps=True, dev_no_metrics=True, dev_no_phase_stats=True, dev_no_container_dependency_collection=True, skip_download_dependencies=True, usage_scenario_variables={'__GMT_VAR_SECRET_PASSWORD__': secret_value})
+
+    with Tests.RunUntilManager(runner) as context:
+        context.run_until('check_process_returncodes')
+
+        # docker must still get the real value
+        targets = [mount['target'] for mount in runner._ScenarioRunner__service_mounts['test-container']]
+        assert f"/tmp/{secret_value}" in targets, targets
+
+    containers = DB().fetch_one('SELECT containers FROM runs WHERE id = %s', params=(runner._run_id,))[0]
+
+    assert secret_value not in json.dumps(containers)
+    targets = [mount['target'] for container in containers.values() for mount in container['mounts']]
+    assert f"/tmp/{utils.REDACTED}" in targets, targets
 
 def test_usage_scenario_secret_variable_accepts_already_encrypted_value():
 
@@ -1008,10 +1070,10 @@ def test_docker_pull_private_image_with_credentials_succeeds():
     err = io.StringIO()
 
     with redirect_stdout(out), redirect_stderr(err), Tests.RunUntilManager(runner) as context:
-        context.run_until('save_image_and_volume_sizes')
+        context.run_until('collect_image_sizes')
 
     assert 'Pulling greencoding/simple-test' in out.getvalue() # step in question
-    assert 'Saving image and volume sizes' in out.getvalue() # step after
+    assert 'Collecting image sizes' in out.getvalue() # step after
 
 
 
@@ -1537,7 +1599,7 @@ def test_database_reconnection_during_run():
     This test simulates a database outage scenario:
     1. A first succesful database query occurs at step 'initialize_run'
     2. After this step, a database restart is triggered to simulate an outage
-    3. The next database query occurs at step 'save_image_and_volume_sizes':
+    3. The next database query occurs at step 'check_process_returncodes' (storing the containers after [BOOT]):
        Initially it fails due to the outage, but the retry mechanism should recover it
     """
 
@@ -1547,7 +1609,7 @@ def test_database_reconnection_during_run():
 
     with redirect_stdout(out), redirect_stderr(err):
         with Tests.RunUntilManager(runner) as context:
-            for pause_point in context.run_steps(stop_at='save_image_and_volume_sizes'):
+            for pause_point in context.run_steps(stop_at='check_process_returncodes'):
                 if pause_point == 'initialize_run':
                     # Simulate short db outage
                     result = subprocess.run(['docker', 'restart', '-t', '0', 'test-green-coding-postgres-container'],
