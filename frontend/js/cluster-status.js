@@ -46,26 +46,16 @@ async function fetchSystemLogs(level) {
     }
 }
 
-// One 2-bar (errors / warnings) per day chart. Count labels on top, as warnings can dwarf errors and small error bars must still show their count
-function renderSystemLogsBarChart(element, title, days, errors, warnings) {
-    const chart = echarts.init(element);
-    const label = {show: true, position: 'top'};
-    chart.setOption({
-        title: {text: title},
-        tooltip: {trigger: 'axis', axisPointer: {type: 'shadow'}},
-        legend: {data: ['Errors', 'Warnings'], right: 0},
-        grid: {left: 50, right: 20},
-        xAxis: {type: 'category', data: days},
-        yAxis: {type: 'value', minInterval: 1},
-        series: [
-            {name: 'Errors', type: 'bar', data: errors, itemStyle: {color: '#db2828'}, label: label},
-            {name: 'Warnings', type: 'bar', data: warnings, itemStyle: {color: '#f2711c'}, label: label},
-        ],
-    });
-    window.addEventListener('resize', () => chart.resize());
-}
+// Shades per level, so that all error bars read as red and all warning bars as orange
+const SYSTEM_LOG_COLORS = {
+    error: ['#db2828', '#a01c1c', '#f06c6c', '#6b1010'],
+    warning: ['#f2711c', '#fbbd08', '#c2570f', '#ffd76e', '#8f3f0a', '#e8a33d'],
+};
 
-async function renderSystemLogsCharts() {
+// HTTP status codes ascending, 'other' last
+const compareSystemLogLabels = (a, b) => (a === 'other') - (b === 'other') || a.localeCompare(b);
+
+async function renderSystemLogsChart() {
     let stats = null;
     try {
         stats = (await makeAPICall('/v1/system-logs/stats'))?.data;
@@ -77,30 +67,43 @@ async function renderSystemLogsCharts() {
 
     const days = stats.days;
     const day_index = Object.fromEntries(days.map((day, i) => [day, i]));
-    const totals = {errors: days.map(() => 0), warnings: days.map(() => 0)};
-    const per_label = {}; // API only returns day/label combinations with logs, so all others stay zero
+    const series_data = {error: {}, warning: {}}; // level => label => count per day. Only combinations present get a bar
 
     stats.counts.forEach(([day, label, errors, warnings]) => {
         const i = day_index[day];
         if (i === undefined) return;
-        per_label[label] ??= {errors: days.map(() => 0), warnings: days.map(() => 0)};
-        per_label[label].errors[i] += errors;
-        per_label[label].warnings[i] += warnings;
-        totals.errors[i] += errors;
-        totals.warnings[i] += warnings;
+        [['error', errors], ['warning', warnings]].forEach(([level, count]) => {
+            if (count === 0) return;
+            series_data[level][label] ??= days.map(() => 0); // days without logs for this label stay zero
+            series_data[level][label][i] += count;
+        });
     });
 
-    renderSystemLogsBarChart(document.getElementById('system-logs-chart'), 'System logs per day', days, totals.errors, totals.warnings);
-
-    // HTTP status codes ascending, 'other' last
-    const labels = Object.keys(per_label).sort((a, b) => (a === 'other') - (b === 'other') || a.localeCompare(b));
-    const container = document.getElementById('system-logs-label-charts');
-    labels.forEach(label => {
-        const element = document.createElement('div');
-        element.className = 'system-logs-label-chart';
-        container.appendChild(element);
-        renderSystemLogsBarChart(element, label === 'other' ? 'Other' : `HTTP ${label}`, days, per_label[label].errors, per_label[label].warnings);
+    const series = [];
+    ['error', 'warning'].forEach(level => {
+        Object.keys(series_data[level]).sort(compareSystemLogLabels).forEach((label, i) => {
+            const colors = SYSTEM_LOG_COLORS[level];
+            series.push({
+                name: `${level === 'error' ? 'Error' : 'Warning'} ${label}`,
+                type: 'bar',
+                data: series_data[level][label],
+                itemStyle: {color: colors[i % colors.length]},
+                label: {show: true, position: 'top', formatter: (p) => p.value === 0 ? '' : p.value}, // small bars still show their count
+            });
+        });
     });
+
+    const chart = echarts.init(document.getElementById('system-logs-chart'));
+    chart.setOption({
+        title: {text: 'System logs per day by level and label'},
+        tooltip: {trigger: 'axis', axisPointer: {type: 'shadow'}},
+        legend: {data: series.map(s => s.name), top: 25},
+        grid: {left: 50, right: 20, top: 70},
+        xAxis: {type: 'category', data: days},
+        yAxis: {type: 'value', minInterval: 1},
+        series: series,
+    });
+    window.addEventListener('resize', () => chart.resize());
 }
 
 $(document).ready(function () {
@@ -268,7 +271,7 @@ $(document).ready(function () {
             jobs_table.column(6).search(value, true, false).draw();
         });
 
-        if (system_logs_access) await renderSystemLogsCharts();
+        if (system_logs_access) await renderSystemLogsChart();
 
         const system_logs_table = $('#system-logs-table').DataTable({
             data: system_logs_data,
