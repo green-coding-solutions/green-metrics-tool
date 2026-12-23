@@ -86,9 +86,10 @@ async function renderSystemLogsChart() {
             series.push({
                 name: `${level === 'error' ? 'Error' : 'Warning'} ${label}`,
                 type: 'bar',
+                stack: 'system_logs', // one stacked bar per day
                 data: series_data[level][label],
                 itemStyle: {color: colors[i % colors.length]},
-                label: {show: true, position: 'top', formatter: (p) => p.value === 0 ? '' : p.value}, // small bars still show their count
+                label: {show: true, position: 'inside', formatter: (p) => p.value === 0 ? '' : p.value}, // empty segments must not show a 0
             });
         });
     });
