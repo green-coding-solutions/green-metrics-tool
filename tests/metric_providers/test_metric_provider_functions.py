@@ -23,6 +23,7 @@ from metric_providers.psu.energy.ac.xgboost.machine.provider import PsuEnergyAcX
 from metric_providers.cpu.utilization.cgroup.system.provider import CpuUtilizationCgroupSystemProvider
 from metric_providers.cpu.utilization.cgroup.container.provider import CpuUtilizationCgroupContainerProvider
 from metric_providers.cpu.utilization.procfs.system.provider import CpuUtilizationProcfsSystemProvider, calculate_cpu_utilization, calculate_cpu_stats, CPU_STATS_FIELDS
+from metric_providers.psu.energy.ac.mcp.machine.provider import PsuEnergyAcMcpMachineProvider
 from metric_providers.psu.energy.ac.sdia.machine.provider import PsuEnergyAcSdiaMachineProvider
 
 from unittest.mock import MagicMock, patch
@@ -438,6 +439,16 @@ def test_start_profiling_passes_arguments_unaltered(tmp_path):
     obj.stop_profiling()
 
     assert Path(obj._filename).read_text(encoding='utf-8').splitlines() == ['-i', '100', '-f', 'Package id 0', "$(id) > 'x'; *", 'END']
+
+# -p is mandatory, as _parse_metrics expects power values and not the cumulative energy counter
+def test_mcp_start_command(tmp_path):
+    obj = PsuEnergyAcMcpMachineProvider(99, folder=tmp_path, line_frequency=60, skip_check=True)
+    with patch('metric_providers.base.subprocess.Popen') as popen, patch('metric_providers.base.host_platform.set_nonblocking'):
+        obj.start_profiling()
+
+    cmd = popen.call_args.args[0]
+    binary = os.path.join(GMT_ROOT_DIR, 'metric_providers/psu/energy/ac/mcp/machine/metric-provider-binary')
+    assert cmd[cmd.index(binary):] == [binary, '-i', '99', '-p', '-f', '60']
 
 # tcpdump.sh replaces itself with tcpdump, so a running capture cannot be found through the name of the script
 def test_tcpdump_detects_already_running_capture(tmp_path, monkeypatch):
