@@ -34,7 +34,9 @@ STEP_FUNCTION_METRICS = (
     'carbon_intensitylevel_electricitymaps_machine',
 )
 
-def reconstruct_runtime_phase(run_id, runtime_phase_idx):
+def reconstruct_runtime_phase(run_id, runtime_phase_idx, excluded_metrics):
+    # excluded_metrics cannot be reconstructed from the phase_stats table. See store_runtime_custom_metrics()
+
     # First we create averages for all types. This includes means and totals
     DB().query('''
         INSERT INTO phase_stats
@@ -55,10 +57,10 @@ def reconstruct_runtime_phase(run_id, runtime_phase_idx):
                 unit,
                 NOW()
             FROM phase_stats
-            WHERE run_id = %s AND phase NOT LIKE '%%[%%' AND hidden IS FALSE
+            WHERE run_id = %s AND phase NOT LIKE '%%[%%' AND hidden IS FALSE AND metric != ALL(%s::TEXT[])
             GROUP BY run_id, metric, detail_name, type, unit
             ORDER BY MAX(id) ASC
-        ''', params=(f"{runtime_phase_idx:03}_[RUNTIME]", run_id, ))
+        ''', params=(f"{runtime_phase_idx:03}_[RUNTIME]", run_id, excluded_metrics))
 
     # now we need to actually fix the totals. This is done in a separate step as we could not reference the total phase
     # time for the runtime phases and their aggreagate value in one query
@@ -171,7 +173,7 @@ def _compute_metric_phase_stats(times, values, phase_start, phase_end, next_phas
         # but here we at least have seen something. This could be improved by forcing a sample tick
         # in the provider at the phase boundaries.
         return {
-            'value_sum': None, 'max_value': None, 'min_value': None, 'value_avg': None,
+            'value_sum': None, 'max_value': None, 'min_value': None, 'value_avg': None, 'last_value': None,
             'derivative_avg': None, 'derivative_max': None, 'derivative_min': None, 'value_count': 0,
             'sampling_rate_avg': None, 'sampling_rate_max': None, 'sampling_rate_95p': None,
         }
@@ -270,7 +272,7 @@ def _compute_metric_phase_stats(times, values, phase_start, phase_end, next_phas
 
 
     return {
-        'value_sum': value_sum, 'max_value': max_value, 'min_value': min_value, 'value_avg': value_avg,
+        'value_sum': value_sum, 'max_value': max_value, 'min_value': min_value, 'value_avg': value_avg, 'last_value': Decimal(combined_values[-1]),
         'derivative_avg': derivative_avg, 'derivative_max': derivative_max, 'derivative_min': derivative_min, 'value_count': value_count,
         'sampling_rate_avg': sampling_rate_avg, 'sampling_rate_max': sampling_rate_max, 'sampling_rate_95p': sampling_rate_95p,
     }
@@ -279,17 +281,47 @@ def _compute_metric_phase_stats(times, values, phase_start, phase_end, next_phas
 
 # custom_metric_defaults: {'custom_<name>': {'value': int, 'unit': str}} for every custom metric that has a
 # 'default' in the usage_scenario. Every phase in which such a metric captured no value gets the default as
-# its TOTAL instead, silently. A custom metric that captured nothing in the whole run has no detail_name to
+# its value instead, silently. A custom metric that captured nothing in the whole run has no detail_name to
 # attach the default to and is thus stored under CUSTOM_METRIC_DEFAULT_DETAIL_NAME.
 CUSTOM_METRIC_DEFAULT_DETAIL_NAME = '[DEFAULT]'
 
-def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metric_defaults=None):
+def _aggregate_custom_metric(custom_metric_type, stats):
+    # Aggregates the results of _compute_metric_phase_stats() from one or more phases for a custom metric of type MEAN or LAST.
+    # Custom metrics are single events and not samples of a signal. The time between two events says nothing about
+    # how important a value is, so the MEAN is not time weighted but counts every captured value the same.
+    if custom_metric_type == 'MEAN':
+        value = sum(stat['value_sum'] for stat in stats) / sum(stat['value_count'] for stat in stats)
+    elif custom_metric_type == 'LAST':
+        value = stats[-1]['last_value']
+    else:
+        raise ValueError(f"Unknown custom metric type: {custom_metric_type}")
+
+    return value, max(stat['max_value'] for stat in stats), min(stat['min_value'] for stat in stats)
+
+def store_runtime_custom_metrics(run_id, runtime_phase_idx, runtime_custom_stats, custom_metric_types, custom_metric_defaults):
+    for (metric, detail_name, unit), stats in runtime_custom_stats.items():
+        if stats:
+            value, max_value, min_value = _aggregate_custom_metric(custom_metric_types[metric], stats)
+        else: # no sub phase has captured a value
+            value, max_value, min_value = custom_metric_defaults[metric]['value'], None, None
+
+        DB().query('''
+            INSERT INTO phase_stats
+                ("run_id", "metric", "detail_name", "phase", "value", "type", "max_value", "min_value", "unit", "created_at")
+            VALUES
+                (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+        ''', params=(run_id, metric, detail_name, f"{runtime_phase_idx:03}_[RUNTIME]", round(value), custom_metric_types[metric], max_value, min_value, unit))
+
+# custom_metric_types: {'custom_<name>': 'TOTAL' | 'MEAN' | 'LAST'}. Custom metrics that are not in here are TOTAL
+def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metric_defaults=None, custom_metric_types=None):
     if not sci:
         sci = {}
     if not sci_metrics:
         sci_metrics = []
     if not custom_metric_defaults:
         custom_metric_defaults = {}
+    if not custom_metric_types:
+        custom_metric_types = {}
 
     query = """
             SELECT id, metric, unit, detail_name
@@ -364,6 +396,11 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
     machine_power_baseline = None
     runtime_phase_idx = None
 
+    # Custom metrics of type MEAN and LAST cannot be reconstructed for [RUNTIME] from the phase_stats table, as it does not
+    # hold how many values a phase had and which values are only defaults. So we collect their stats of all runtime sub phases
+    # here. A sub phase that only got the default adds nothing. The list stays empty if no sub phase has captured a value.
+    runtime_custom_stats = {} # {(metric, detail_name, unit): [metric_stats, ...]}
+
     for idx, phase in enumerate(phases):
         if phase['name'] == '[RUNTIME]': # do not process runtime like this, but rather reconstruct it later. Still advance the idx counter though as we want to use the number later
             runtime_phase_idx = idx
@@ -386,6 +423,8 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
         duration_in_s = Decimal(duration / 1_000_000)
         csv_buffer.write(generate_csv_line(phase['hidden'], run_id, 'phase_time_syscall_system', '[SYSTEM]', f"{idx:03}_{phase['name']}", duration, 'TOTAL', None, None, None, None, None, 'us'))
 
+        is_runtime_sub_phase = not phase['hidden'] and '[' not in phase['name'] # same condition as in reconstruct_runtime_phase()
+
         # we go through all metrics in the run and aggregate them, using the pre-fetched
         # per-metric time series instead of running a SELECT per (phase, metric) pair
         for measurement_metric_id, metric, unit, detail_name in metrics: # unpack
@@ -393,6 +432,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
             values = metric_time_series[measurement_metric_id][1] # can fail if metric does not exist. This should never be. Thus we simply crash
 
             is_step_function_metric = metric in STEP_FUNCTION_METRICS
+            custom_metric_type = custom_metric_types.get(metric, 'TOTAL')
 
             metric_stats = _compute_metric_phase_stats(times, values, phase['start'], phase['end'], next_phase_start, duration, step_function=is_step_function_metric)
 
@@ -402,7 +442,9 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
                 if metric in custom_metric_defaults:
                     default_value = custom_metric_defaults[metric]['value']
                     sci_phase_data_custom.setdefault(metric, {})[detail_name] = {'value': default_value, 'unit': unit, 'is_default': True}
-                    csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", default_value, 'TOTAL', None, None, None, None, None, unit))
+                    csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", default_value, custom_metric_type, None, None, None, None, None, unit))
+                    if custom_metric_type != 'TOTAL' and is_runtime_sub_phase:
+                        runtime_custom_stats.setdefault((metric, detail_name, unit), [])
                 continue
 
             if _is_carbon_intensity_metric(metric, unit):
@@ -426,7 +468,19 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
                 if is_undersampled:
                     phase_warnings.add(f"Very few samples (< 50% of observed duration or < 2) encountered in phase '{phase['name']}' and metric '{metric}', MEAN values might be inaccurate")
 
-            if metric in (
+            # Must come first, as the name of a custom metric is chosen by the user and may match one of the patterns below (e.g. '_energy_')
+            if metric.startswith('custom_'):
+                if custom_metric_type == 'TOTAL':
+                    sci_phase_data_custom.setdefault(metric, {})[detail_name] = {'value': metric_stats['value_sum'], 'unit': unit}
+                    csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", metric_stats['value_sum'], 'TOTAL', metric_stats['max_value'], metric_stats['min_value'], metric_stats['sampling_rate_avg'], metric_stats['sampling_rate_max'], metric_stats['sampling_rate_95p'], unit))
+                else:
+                    # Never part of sci_phase_data_custom. The schema checker only allows `sci: true` for TOTAL custom metrics.
+                    value, max_value, min_value = _aggregate_custom_metric(custom_metric_type, [metric_stats])
+                    csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", value, custom_metric_type, max_value, min_value, None, None, None, unit))
+                    if is_runtime_sub_phase:
+                        runtime_custom_stats.setdefault((metric, detail_name, unit), []).append(metric_stats)
+
+            elif metric in (
                 'lmsensors_temperature_component',
                 'lmsensors_fan_component',
                 'cpu_utilization_procfs_system',
@@ -513,11 +567,7 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
                     sci_phase_data['machine_carbon_ug'] = sci_phase_data.get('machine_carbon_ug', 0) + Decimal(metric_stats['value_sum'])
 
             else: # Default
-                if metric.startswith('custom_'):
-                    sci_phase_data_custom.setdefault(metric, {})[detail_name] = {'value': metric_stats['value_sum'], 'unit': unit}
-                else:
-                    error_helpers.log_error('Unmapped phase_stat found, using default', metric=metric, detail_name=detail_name, run_id=run_id)
-
+                error_helpers.log_error('Unmapped phase_stat found, using default', metric=metric, detail_name=detail_name, run_id=run_id)
                 csv_buffer.write(generate_csv_line(phase['hidden'], run_id, metric, detail_name, f"{idx:03}_{phase['name']}", metric_stats['value_sum'], 'TOTAL', metric_stats['max_value'], metric_stats['min_value'], metric_stats['sampling_rate_avg'], metric_stats['sampling_rate_max'], metric_stats['sampling_rate_95p'], unit))
 
 
@@ -599,4 +649,5 @@ def build_and_store_phase_stats(run_id, sci=None, sci_metrics=None, custom_metri
     csv_buffer.close()  # Close the buffer
 
     if runtime_phase_idx is not None:
-        reconstruct_runtime_phase(run_id, runtime_phase_idx)
+        reconstruct_runtime_phase(run_id, runtime_phase_idx, list({metric for metric, _, _ in runtime_custom_stats}))
+        store_runtime_custom_metrics(run_id, runtime_phase_idx, runtime_custom_stats, custom_metric_types, custom_metric_defaults)

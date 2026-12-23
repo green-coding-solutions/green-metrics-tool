@@ -3303,7 +3303,8 @@ class ScenarioRunner:
             key: {'value': custom_metric['default'], 'unit': custom_metric['unit']}
             for key, custom_metric in self.__custom_metrics.items() if custom_metric.get('default') is not None
         }
-        build_and_store_phase_stats(self._run_id, self._sci, self.__sci_metrics.copy(), custom_metric_defaults)
+        custom_metric_types = {key: custom_metric.get('type', 'TOTAL') for key, custom_metric in self.__custom_metrics.items()}
+        build_and_store_phase_stats(self._run_id, self._sci, self.__sci_metrics.copy(), custom_metric_defaults, custom_metric_types)
 
     def _store_cumulative_run_logs(self):
         """
