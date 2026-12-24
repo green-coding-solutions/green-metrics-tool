@@ -9,8 +9,9 @@ MAX_BOOT_DURATION = 5 # 5 seconds
 
 # pylint: disable=unused-argument
 @register_reporter('container_build_time', Criticality.INFO, REPORTER_NAME, REPORTER_ICON, req_providers =[])
-def container_build_time(self, run, measurements, repo_path, network, notes, phases):
+def container_build_time(self, data, repo_path):
 
+    run = data.run
     installation_phase = run['phases'][1]
     if installation_phase['name'] != '[INSTALLATION]':
         error_helpers.log_error('Phase mapping in optimizations was not as expected', phases=run['phases'], run_id=run['id'])
@@ -26,8 +27,9 @@ def container_build_time(self, run, measurements, repo_path, network, notes, pha
 
 # pylint: disable=unused-argument
 @register_reporter('container_boot_time', Criticality.INFO, REPORTER_NAME, REPORTER_ICON, req_providers =[])
-def container_boot_time(self, run, measurements, repo_path, network, notes, phases):
+def container_boot_time(self, data, repo_path):
 
+    run = data.run
     boot_phase = run['phases'][2]
     if boot_phase['name'] != '[BOOT]':
         error_helpers.log_error('Phase mapping in optimizations was not as expected', phases=run['phases'], run_id=run['id'])
