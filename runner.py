@@ -197,6 +197,9 @@ if __name__ == '__main__':
     else:
         docker_credentials_to_pass = None
 
+    # Load outside the try block so a broken YAML raises visibly. Inside the try, error_helpers.log_error
+    # would call GlobalConfig() again, fail again, and the sys.exit() in finally would swallow the exception.
+    config = GlobalConfig().config
 
     try:
         # Create ScenarioRunner once and reuse it for all files
@@ -273,7 +276,7 @@ if __name__ == '__main__':
 
             if not runner._dev_no_save:
                 print(TerminalColors.OKGREEN,'\n\n####################################################################################')
-                print(f"Please access your report on the URL {GlobalConfig().config['cluster']['metrics_url']}/stats.html?id={runner._run_id}")
+                print(f"Please access your report on the URL {config['cluster']['metrics_url']}/stats.html?id={runner._run_id}")
                 print('####################################################################################\n\n', TerminalColors.ENDC)
 
                 if args.print_phase_stats:
@@ -296,18 +299,18 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         exit_code = 1
     except FileNotFoundError as e:
+        exit_code = 1
         error_helpers.log_error('File or executable not found', exception_context=e.__context__, final_exception=e, run_id=runner._run_id if runner else None)
-        exit_code = 1
     except subprocess.CalledProcessError as e:
+        exit_code = 1
         error_helpers.log_error(str(e), stdout=e.stdout, stderr=e.stderr, exception_context=e.__context__, run_id=runner._run_id if runner else None)
-        exit_code = 1
     except RuntimeError as e:
-        error_helpers.log_error('RuntimeError occured in runner.py', exception_context=e.__context__, final_exception=e, run_id=runner._run_id if runner else None)
         exit_code = 1
+        error_helpers.log_error('RuntimeError occured in runner.py', exception_context=e.__context__, final_exception=e, run_id=runner._run_id if runner else None)
     except BaseException as e: #pylint: disable=broad-except
         # Using a very broad exception makes sense in this case as we have excepted all the specific ones before
-        error_helpers.log_error('Base exception occured in runner.py', exception_context=e.__context__, final_exception=e, run_id=runner._run_id if runner else None)
         exit_code = 1
+        error_helpers.log_error('Base exception occured in runner.py', exception_context=e.__context__, final_exception=e, run_id=runner._run_id if runner else None)
     finally:
         if args and args.print_logs and runner:
             logs = runner._get_all_run_logs()

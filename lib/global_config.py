@@ -40,6 +40,21 @@ def freeze_dict(d):
     # Return the object itself if not a dict or list
     return d
 
+# A failed load leaves the GlobalConfig singleton without a .config attribute, so every later GlobalConfig() call
+# retries the load and fails again - including the one in error_helpers.log_error. Callers that print errors
+# therefore cannot rely on the config. We raise a clear RuntimeError that names the file instead of a bare YAMLError.
+def _load_config(config_location):
+    with open(config_location, encoding='utf8') as config_file:
+        try:
+            config = yaml.load(config_file, yaml.FullLoader)
+        except yaml.YAMLError as exc:
+            raise RuntimeError(f"Config file {config_location} is not valid YAML: {exc}") from exc
+
+    if not isinstance(config, dict):
+        raise RuntimeError(f"Config file {config_location} must contain a YAML mapping at the top level, but contained: {type(config).__name__}")
+
+    return freeze_dict(config)
+
 class GlobalConfig:
 
     # for unknown reasons pylint needs this argument set, although we don't use it. Only in __init__
@@ -51,14 +66,12 @@ class GlobalConfig:
 
     def __init__(self, config_location=f"{os.path.dirname(os.path.realpath(__file__))}/../config.yml"):
         if not hasattr(self, 'config'):
-            with open(config_location, encoding='utf8') as config_file:
-                self.config = freeze_dict(yaml.load(config_file, yaml.FullLoader))
+            self.config = _load_config(config_location)
             self.config_location = config_location
 
     ## add an override function that will always set the config to a new value
     def override_config(self, config_location=f"{os.path.dirname(os.path.realpath(__file__))}/../config.yml"):
-        with open(config_location, encoding='utf8') as config_file:
-            self.config = freeze_dict(yaml.load(config_file, yaml.FullLoader))
+        self.config = _load_config(config_location)
         self.config_location = config_location
 
 if __name__ == '__main__':
