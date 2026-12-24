@@ -13,6 +13,14 @@
 #
 # You can use the self.add_optimization to generate a message that will be displayed in the frontend. This method
 # takes a title and description with an optional link that you can use to point to additional information.
+#
+# The function signature is (self, data, repo_path). data is a RunData object that fetches the run data lazily on first
+# access and caches it for all following reporters:
+# - data.run, data.phase_stats, data.notes, data.network (network is None if not available)
+# - data.measurements('<metric_name>') for the time series of a single metric. A metric name is required as fetching
+#   all metrics of a run at once is a very expensive query.
+# If a fetch fails the error is cached and raised again on every access. A reporter that raises is logged and the
+# remaining reporters still run.
 
 #pylint: disable=unused-argument
 
@@ -22,7 +30,7 @@ REPORTER_NAME = 'GMT core'
 REPORTER_ICON = 'diagnoses'
 
 @register_reporter('message_optimization', Criticality.INFO, REPORTER_NAME, REPORTER_ICON)
-def message_optimization(self, run, measurements, repo_path, network, notes, phase_stats):
+def message_optimization(self, data, repo_path):
     self.add_optimization('Why am I not seeing more data', '''
                           The Green Metrics Tool is a FOSS software that empowers users to make software more sustainable
                           by measuring energy and carbon. We believe that FOSS is the most beneficial way to go here as
@@ -37,5 +45,5 @@ def message_optimization(self, run, measurements, repo_path, network, notes, pha
                           ''', 'https://www.green-coding.io/products/green-metrics-tool/')
 
 # @register_reporter('example_optimization_test', Criticality.HIGH, REPORTER_NAME, REPORTER_ICON, need_files=True)
-# def example_optimization_test(self, run, measurements, repo_path, network, notes, phase_stats):
+# def example_optimization_test(self, data, repo_path):
 #     self.add_optimization('You should never see this', 'This is a test for the ignore list!!!')
