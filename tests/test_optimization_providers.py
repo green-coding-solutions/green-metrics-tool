@@ -87,3 +87,57 @@ def test_failing_reporter_does_not_stop_others(calls, monkeypatch):
     assert executed == ['failing', 'failing', ('working', RUN_ID, '/tmp/repo')]
     assert logged == ['Optimization reporter failing failed', 'Optimization reporter failing_again failed']
     assert calls == [('phase_stats', None), ('run', None)] # broken route only hit once
+
+## req_providers
+
+@pytest.fixture(name='registered')
+def registered_fixture(monkeypatch):
+    registered = []
+    monkeypatch.setattr(base, 'reporters', registered)
+    monkeypatch.setattr(base.utils, 'get_metric_providers_names', lambda config: ['cpu_utilization_procfs_system', 'cpu_utilization_cgroup_container'])
+    return registered
+
+def _register(tag, req_providers):
+    base.register_reporter(tag, Criticality.INFO, 'test', 'icon', req_providers=req_providers)(lambda self, data, repo_path: None)
+
+def test_req_providers_and(registered):
+    _register('and_met', ['cpu_utilization_procfs_system', 'cpu_utilization_cgroup_container'])
+    _register('and_not_met', ['cpu_utilization_procfs_system', 'memory_used_cgroup_container'])
+    _register('none', None)
+    assert [r.tag for r in registered] == ['and_met', 'none']
+
+def test_req_providers_or(registered):
+    _register('or_met', [('cpu_utilization_mach_system', 'cpu_utilization_procfs_system')])
+    _register('or_not_met', [('cpu_utilization_mach_system', 'cpu_utilization_ntapi_core')])
+    assert [r.tag for r in registered] == ['or_met']
+
+def test_req_providers_mixed(registered):
+    _register('mixed_met', ['cpu_utilization_cgroup_container', ('cpu_utilization_mach_system', 'cpu_utilization_procfs_system')])
+    _register('mixed_not_met', ['memory_used_cgroup_container', ('cpu_utilization_mach_system', 'cpu_utilization_procfs_system')])
+    assert [r.tag for r in registered] == ['mixed_met']
+
+@pytest.mark.parametrize('req_providers', [
+    ['CpuUtilizationCgroupContainerProvider'], # old class name style
+    ['cpu_utilization_does_not_exist'],
+    [('cpu_utilization_mach_system', 'typo_provider')], # unknown inside OR
+    [()],
+    [''],
+    'cpu_utilization_procfs_system', # not a list
+])
+def test_req_providers_invalid(registered, req_providers):
+    with pytest.raises(ValueError):
+        _register('invalid', req_providers)
+    assert registered == []
+
+def test_first_provider(registered): # pylint: disable=unused-argument
+    data = RunData(1, RUN_ID)
+    assert data.first_provider('cpu_utilization_mach_system', 'cpu_utilization_procfs_system') == 'cpu_utilization_procfs_system'
+    assert data.first_provider('cpu_utilization_mach_system') is None
+
+def test_shipped_reporters_register():
+    # test-config.yml has cpu_utilization_cgroup_container but not memory_used_cgroup_container
+    base.import_reporters()
+    tags = [r.tag for r in base.reporters]
+    assert 'container_cpu_utilization' in tags, tags
+    assert 'container_memory_utilization' not in tags, tags
+    assert {'message_optimization', 'container_build_time', 'container_boot_time'}.issubset(tags), tags
