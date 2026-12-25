@@ -2650,7 +2650,11 @@ class ScenarioRunner:
                 raise RuntimeError(f"Stderr on {metric_provider.__class__.__name__} was NOT empty: {stderr_read}")
 
     def _check_total_runtime_exceeded(self):
-        if self._measurement_total_duration and (time.time() - self.__start_measurement_seconds) > self._measurement_total_duration:
+        if (
+            self._measurement_total_duration
+            and self.__start_measurement_seconds is not None
+            and (time.monotonic() - self.__start_measurement_seconds) > self._measurement_total_duration
+        ):
             raise TimeoutError(f"Timeout of {self._measurement_total_duration} s was exceeded. This can be configured in the user authentication for 'total_duration'.")
 
     def _start_phase(self, phase, *, hidden=False, transition=True):
@@ -3135,7 +3139,7 @@ class ScenarioRunner:
 
     def _start_measurement(self):
         self.__start_measurement = int(time.time_ns() / 1_000)
-        self.__start_measurement_seconds = time.time()
+        self.__start_measurement_seconds = time.monotonic()
 
         self.__notes_helper.add_note( note='Start of measurement', detail_name='[NOTES]', timestamp=self.__start_measurement)
 
