@@ -3,7 +3,9 @@ import os
 from metric_providers.base import BaseMetricProvider
 
 class PsuEnergyAcMcpMachineProvider(BaseMetricProvider):
-    def __init__(self, sampling_rate, folder, skip_check=False):
+    def __init__(self, sampling_rate, folder, line_frequency=50, skip_check=False):
+        self._line_frequency = line_frequency
+
         super().__init__(
             metric_name='psu_energy_ac_mcp_machine',
             metrics={'time': int, 'value': int},
@@ -13,6 +15,11 @@ class PsuEnergyAcMcpMachineProvider(BaseMetricProvider):
             skip_check=skip_check,
             folder=folder,
         )
+
+    def _add_extra_switches(self, cmd):
+        # The binary outputs the cumulative energy counter by default. -p gives the average power of every interval instead
+        # The scale of the energy counter depends on the line frequency
+        return [*cmd, '-p', '-f', str(self._line_frequency)]
 
     def _parse_metrics(self, df):
         df = super()._parse_metrics(df) # sets detail_name
