@@ -30,11 +30,11 @@ class TestWithDbRetryDecorator(unittest.TestCase):
 
         self.mock_db = MockDB()
 
-    @patch('time.time')
+    @patch('time.monotonic')
     @patch('time.sleep')
-    def test_retry_on_retryable_errors(self, mock_sleep, mock_time):
-        # Mock time progression: start=0, while_loop=1, elapsed_check=2, timeout_while=350, final_msg=350
-        mock_time.side_effect = [0, 1, 2, 350, 350]
+    def test_retry_on_retryable_errors(self, mock_sleep, mock_monotonic):
+        # Mock monotonic progression: start=0, while_loop=1, elapsed_check=2, timeout_while=350, final_msg=350
+        mock_monotonic.side_effect = [0, 1, 2, 350, 350]
 
         with self.assertRaises(psycopg.OperationalError):
             self.mock_db.failing_method()
@@ -48,12 +48,12 @@ class TestWithDbRetryDecorator(unittest.TestCase):
 
         self.assertIn("syntax error", str(cm.exception))
 
-    @patch('time.time')
+    @patch('time.monotonic')
     @patch('time.sleep')
     @patch('builtins.print')
-    def test_timeout_behavior(self, mock_print, mock_sleep, mock_time):
-        # Mock time: start=0, while_check=1, elapsed_check=350 (timeout)
-        mock_time.side_effect = [0, 1, 350]
+    def test_timeout_behavior(self, mock_print, mock_sleep, mock_monotonic):
+        # Mock monotonic: start=0, while_check=1, elapsed_check=350 (timeout)
+        mock_monotonic.side_effect = [0, 1, 350]
 
         with self.assertRaises(psycopg.OperationalError) as cm:
             self.mock_db.failing_method()
@@ -71,6 +71,16 @@ class TestWithDbRetryDecorator(unittest.TestCase):
 
         # Sleep should not be called since timeout occurs before sleep
         self.assertFalse(mock_sleep.called)
+
+    @patch('time.time', side_effect=[1_000_000.0, 2_000_000.0])
+    @patch('time.monotonic', side_effect=[100.0, 101.0, 102.0, 450.0, 450.0])
+    @patch('time.sleep')
+    def test_retry_unaffected_by_wall_clock_jumps(self, mock_sleep, _mock_monotonic, mock_time):
+        with self.assertRaises(psycopg.OperationalError):
+            self.mock_db.failing_method()
+
+        self.assertTrue(mock_sleep.called)
+        self.assertEqual(mock_time.call_count, 0)
 
 
 class TestDbIntegration(unittest.TestCase):

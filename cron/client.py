@@ -302,7 +302,7 @@ if __name__ == '__main__':
         sys.exit(1)
 
     needs_revalidation = False
-    last_24h_maintenance = 0
+    last_24h_maintenance = None
     maintenance_failed = False # when True next maintenance always runs in full incl. OS updates
     temperature_errors = 0
     temperature_cooldown_time = 0
@@ -325,7 +325,7 @@ if __name__ == '__main__':
                 update_current_temperature()
 
             # run forced maintenance with maintenance every 24 hours
-            if not args.testing and last_24h_maintenance < (time.time() - 43200): # every 12 hours
+            if not args.testing and (last_24h_maintenance is None or (time.monotonic() - last_24h_maintenance) > 43200): # every 12 hours
                 maintenance_result = do_maintenance(force_os_update=maintenance_failed)
                 maintenance_failed = maintenance_result is False
                 if maintenance_failed:
@@ -334,7 +334,7 @@ if __name__ == '__main__':
                 if maintenance_result: # returns True if packages where installed and then we must do revalidation and reboot
                     DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
                     systemctl_change_state('reboot')
-                last_24h_maintenance = time.time()
+                last_24h_maintenance = time.monotonic()
 
             if not args.testing and (needs_revalidation or validate.is_validation_needed(config['machine']['id'], config['cluster']['client']['time_between_control_workload_validations'])):
                 try:
@@ -419,12 +419,12 @@ if __name__ == '__main__':
                         maintenance_failed = maintenance_result is False
                         if maintenance_failed:
                             time.sleep(600) # back-off so that the retry does not hit the same transient error immediately
-                            last_24h_maintenance = 0 # forces retry at top of the loop before next job is picked
+                            last_24h_maintenance = None # forces retry at top of the loop before next job is picked
                         else:
                             if maintenance_result: # returns True if packages where installed and then we must do revalidation and reboot
                                 DB().query('UPDATE machines SET needs_revalidation = true WHERE id = %s', params=(config['machine']['id'],))
                                 systemctl_change_state('reboot')
-                            last_24h_maintenance = time.time()
+                            last_24h_maintenance = time.monotonic()
 
             else:
                 set_status('job_no')

@@ -41,10 +41,10 @@ def with_db_retry(func):
         retry_timeout = config.get('postgresql', {}).get('retry_timeout', 300)
         retry_interval = 1  # Base interval for exponential backoff
 
-        start_time = time.time()
+        start_time = time.monotonic()
         attempt = 0
 
-        while time.time() - start_time < retry_timeout:
+        while time.monotonic() - start_time < retry_timeout:
             attempt += 1
             try:
                 return func(self, *args, **kwargs)
@@ -63,7 +63,7 @@ def with_db_retry(func):
                     print(f"Database error (non-retryable): {e}")
                     raise
 
-                time_elapsed = time.time() - start_time
+                time_elapsed = time.monotonic() - start_time
                 if time_elapsed >= retry_timeout:
                     print(f"Database retry timeout after {attempt} attempts over {time_elapsed:.1f} seconds. Last error: {e}")
                     raise
@@ -87,7 +87,7 @@ def with_db_retry(func):
                 time.sleep(sleep_time)
 
         # If we get here, we've exhausted all retries
-        raise psycopg.OperationalError(f"Database connection failed after {attempt} attempts over {time.time() - start_time:.1f} seconds")
+        raise psycopg.OperationalError(f"Database connection failed after {attempt} attempts over {time.monotonic() - start_time:.1f} seconds")
 
     return wrapper
 
