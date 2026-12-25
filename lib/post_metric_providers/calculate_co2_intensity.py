@@ -19,10 +19,11 @@ def calculate_co2_intensity(run_id):
     if not carbon_intensity_metrics:
         return
 
+    # The name of a custom metric is chosen by the user and may also contain '_energy_'. It is not an energy provider though
     machine_energy_metrics = DB().fetch_all('''
         SELECT id, metric, detail_name
         FROM measurement_metrics
-        WHERE run_id = %s AND metric LIKE '%%_energy_%%' AND unit = 'uJ'
+        WHERE run_id = %s AND metric LIKE '%%_energy_%%' AND unit = 'uJ' AND NOT starts_with(metric, 'custom_')
         ORDER BY metric ASC, detail_name ASC
     ''', params=(run_id, ))
 
