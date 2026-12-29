@@ -11,13 +11,14 @@ MIN_CPU_UTIL = 50 #%
 
 # pylint: disable=unused-argument
 @register_reporter('container_memory_utilization', Criticality.INFO, REPORTER_NAME, REPORTER_ICON, req_providers =['MemoryUsedCgroupContainerProvider'])
-def container_memory_utilization(self, run, measurements, repo_path, network, notes, phases):
+def container_memory_utilization(self, data, repo_path):
 
+    run = data.run
     mem = {}
     for s, d in run.get('containers').items():
         mem[s] = resource_limits.docker_memory_to_bytes(d['mem_limit']) # will always be there bc populated by scenario_runner
 
-    for service, measurement_stats in phases['data']['[RUNTIME]']['data']['memory_used_cgroup_container']['data'].items():
+    for service, measurement_stats in data.phase_stats['data']['[RUNTIME]']['data']['memory_used_cgroup_container']['data'].items():
         if not service in mem:
             self.add_optimization(
                 f"You are not using Memory limits definitions on {service}",
@@ -25,16 +26,16 @@ def container_memory_utilization(self, run, measurements, repo_path, network, no
             )
             continue
 
-        data = measurement_stats.get('data')
-        first_item = next(iter(data))
-        mem_service_max = data[first_item].get('max', None)
+        stats = measurement_stats.get('data')
+        first_item = next(iter(stats))
+        mem_service_max = stats[first_item].get('max', None)
         if mem_service_max is None:
-            error_helpers.log_error('Mem max was not present', data=data, run=run)
+            error_helpers.log_error('Mem max was not present', data=stats, run=run)
             continue
 
         mem_service_max_MB = round(mem_service_max/1_000_000,2)
         mem_service_reserved_MB = round(mem[service]/1_000_000,2)
-        mem_service_mean_MB = round(data[first_item]['mean']/1_000_000, 2)
+        mem_service_mean_MB = round(stats[first_item]['mean']/1_000_000, 2)
         mem_service_usage = round((mem_service_max_MB/mem_service_reserved_MB)*100,2)
 
         if (mem_service_usage) < MIN_MEM_UTIL:
@@ -56,13 +57,14 @@ def container_memory_utilization(self, run, measurements, repo_path, network, no
 
 # pylint: disable=unused-argument
 @register_reporter('container_cpu_utilization', Criticality.INFO, REPORTER_NAME, REPORTER_ICON, req_providers =['CpuUtilizationCgroupContainerProvider'])
-def container_cpu_utilization(self, run, measurements, repo_path, network, notes, phases):
+def container_cpu_utilization(self, data, repo_path):
 
+    run = data.run
     cpus = {}
     for s, d in run.get('containers').items():
         cpus[s]  = float(d['cpus']) # will always be there bc populated by scenario_runner
 
-    for service, measurement_stats in phases['data']['[RUNTIME]']['data']['cpu_utilization_cgroup_container']['data'].items():
+    for service, measurement_stats in data.phase_stats['data']['[RUNTIME]']['data']['cpu_utilization_cgroup_container']['data'].items():
         if not service in cpus:
             self.add_optimization(
                 f"You are not using CPU limits definitions on {service}",
@@ -70,12 +72,12 @@ def container_cpu_utilization(self, run, measurements, repo_path, network, notes
             )
             continue
 
-        data = measurement_stats.get('data')
+        stats = measurement_stats.get('data')
 
-        first_item = next(iter(data))
-        actual_cpu_mean = data[first_item].get('mean', None)
+        first_item = next(iter(stats))
+        actual_cpu_mean = stats[first_item].get('mean', None)
         if actual_cpu_mean is None:
-            error_helpers.log_error('Mean utilization was not present', data=data, run_id=run['id'])
+            error_helpers.log_error('Mean utilization was not present', data=stats, run_id=run['id'])
             continue
 
         adjusted_utilization = round( (actual_cpu_mean/100) * (resource_limits.get_docker_available_cpus()/cpus[service]) ,2)
