@@ -8,6 +8,12 @@
 #   this in the
 # - The name of the general reporter. This is more like a category
 # - the icon of the general reporter.
+# - Optional req_providers: the metric providers that must be configured for the reporter to be registered.
+#   All entries of the list must be met (AND). An entry can be a tuple, of which at least one provider must be
+#   configured (OR). Names must be existing metric providers, otherwise registration fails. Example:
+#   req_providers=['cpu_utilization_cgroup_container', ('cpu_utilization_procfs_system', 'cpu_utilization_mach_system')]
+#   Use data.first_provider('cpu_utilization_procfs_system', 'cpu_utilization_mach_system') in the reporter to know
+#   which of the OR alternatives is active.
 # Once you have decorated the function if gets wrapped into a object and you can access the helper functions through
 # the self variable. Please not that this also needs to be the first argument of your function.
 #

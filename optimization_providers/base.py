@@ -44,15 +44,42 @@ class Reporter:
     def run(self, *args, **kwargs):
         self.function(self, *args, **kwargs)
 
+METRIC_PROVIDERS_DIR = Path(__file__).resolve().parent.parent / 'metric_providers'
+
+def _is_known_metric_provider(name):
+    # Same mapping as ScenarioRunner._import_metric_providers: cpu_utilization_procfs_system -> metric_providers/cpu/utilization/procfs/system/provider.py
+    # Checked against the folder and not the config, as providers of other platforms are not in the config (e.g. mach on Linux)
+    return isinstance(name, str) and name != '' and (METRIC_PROVIDERS_DIR / name.replace('_', '/') / 'provider.py').is_file()
+
+def _normalize_req_providers(tag, req_providers):
+    # req_providers is a list of requirements that must ALL be met (AND).
+    # A requirement is either a provider name or a tuple of provider names of which at least ONE must be configured (OR).
+    # Example: ['cpu_utilization_cgroup_container', ('cpu_utilization_procfs_system', 'cpu_utilization_mach_system')]
+    if not isinstance(req_providers, list):
+        raise ValueError(f"req_providers of optimization reporter {tag} must be a list, but is: {req_providers!r}")
+
+    normalized = []
+    for requirement in req_providers:
+        alternatives = requirement if isinstance(requirement, tuple) else (requirement, )
+        if not alternatives:
+            raise ValueError(f"req_providers of optimization reporter {tag} contains an empty OR tuple")
+        for name in alternatives:
+            if not _is_known_metric_provider(name):
+                raise ValueError(f"req_providers of optimization reporter {tag} contains unknown metric provider: {name!r}")
+        normalized.append(alternatives)
+    return normalized
+
+def _req_providers_met(req_providers, providers):
+    return all(any(name in providers for name in alternatives) for alternatives in req_providers)
+
 def register_reporter(tag, criticality, name, icon, req_providers=None):
-    req_providers = [] if req_providers is None else req_providers
+    req_providers = _normalize_req_providers(tag, [] if req_providers is None else req_providers)
     def decorator(func):
-        #pylint: disable=global-statement
         reporter = Reporter(func, tag, criticality, name, icon)
 
-        providers = [key.split('.')[-1] for key in utils.get_metric_providers(GlobalConfig().config).keys()]
+        providers = utils.get_metric_providers_names(GlobalConfig().config)
 
-        if reporter.tag not in ignore_tags and all(item in providers for item in req_providers):
+        if reporter.tag not in ignore_tags and _req_providers_met(req_providers, providers):
             reporters.append(reporter)
 
         return reporter
@@ -112,6 +139,16 @@ class RunData:
     @property
     def phase_stats(self):
         return self._fetch('phase_stats', get_phase_stats_single)
+
+    @property
+    def providers(self):
+        # Names of the metric providers configured for the current platform (same source as the req_providers check)
+        return utils.get_metric_providers_names(GlobalConfig().config)
+
+    def first_provider(self, *names):
+        # For reporters with an OR requirement: returns the first of the given providers that is configured, else None
+        providers = self.providers
+        return next((name for name in names if name in providers), None)
 
     def measurements(self, metric):
         # metric is required here on purpose: fetching all metrics of a run at once is a huge query

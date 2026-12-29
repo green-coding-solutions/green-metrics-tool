@@ -10,7 +10,7 @@ MAX_CPU_UTIL = 90 #%
 MIN_CPU_UTIL = 50 #%
 
 # pylint: disable=unused-argument
-@register_reporter('container_memory_utilization', Criticality.INFO, REPORTER_NAME, REPORTER_ICON, req_providers =['MemoryUsedCgroupContainerProvider'])
+@register_reporter('container_memory_utilization', Criticality.INFO, REPORTER_NAME, REPORTER_ICON, req_providers=['memory_used_cgroup_container'])
 def container_memory_utilization(self, data, repo_path):
 
     run = data.run
@@ -56,7 +56,7 @@ def container_memory_utilization(self, data, repo_path):
                     criticality=Criticality.GOOD)
 
 # pylint: disable=unused-argument
-@register_reporter('container_cpu_utilization', Criticality.INFO, REPORTER_NAME, REPORTER_ICON, req_providers =['CpuUtilizationCgroupContainerProvider'])
+@register_reporter('container_cpu_utilization', Criticality.INFO, REPORTER_NAME, REPORTER_ICON, req_providers=['cpu_utilization_cgroup_container'])
 def container_cpu_utilization(self, data, repo_path):
 
     run = data.run
