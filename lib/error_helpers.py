@@ -7,6 +7,22 @@ from lib.db import DB
 from lib.utils import filter_sensitive_data
 
 
+# Error reporting must still work when the config cannot be loaded (e.g. broken config.yml) or lacks a key.
+# A failed load leaves GlobalConfig without .config, so every GlobalConfig() call retries and raises again,
+# which would replace the original exception before it is printed.
+# We catch Exception and not BaseException on purpose: KeyboardInterrupt and SystemExit must still propagate
+def _get_config_value(*keys, quiet=False):
+    try:
+        value = GlobalConfig().config
+        for key in keys:
+            value = value[key]
+        return value
+    except Exception as exc: # pylint: disable=broad-exception-caught
+        if not quiet:
+            print(TerminalColors.FAIL, f"\nError: Could not read config value {'.'.join(keys)} while reporting an error: {exc.__class__.__name__}: {exc}", TerminalColors.ENDC, file=sys.stderr)
+        return None
+
+
 def end_error(*messages, **kwargs):
     log_error(*messages, **kwargs)
     sys.exit(1)
@@ -16,8 +32,8 @@ def format_error(*messages, **kwargs):
     err = '\n'.join(messages)
     err += '\n\n'
     err += '\n'.join([f"{key.capitalize()} ({value.__class__.__name__}): {value}" for key, value in kwargs.items()])
-    if 'run_id' in kwargs and kwargs['run_id']:
-        err += f"\nRun-ID Link: {GlobalConfig().config['cluster']['metrics_url']}/stats.html?id={kwargs['run_id']}"
+    if 'run_id' in kwargs and kwargs['run_id'] and (metrics_url := _get_config_value('cluster', 'metrics_url', quiet=True)):
+        err += f"\nRun-ID Link: {metrics_url}/stats.html?id={kwargs['run_id']}"
 
     if kwargs.get('traceback_first', True):
         error_string = f"""
@@ -45,7 +61,7 @@ Error: {err}
 def log_error(*messages, log_label='other', **kwargs):
     err = format_error(*messages, **kwargs, traceback_first=True)
 
-    if error_file := GlobalConfig().config['admin']['error_file']:
+    if error_file := _get_config_value('admin', 'error_file'):
         try:
             with open(error_file, 'a', encoding='utf-8') as file:
                 print(err, file=file)
