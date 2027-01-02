@@ -22,6 +22,7 @@ const getCompareChartOptions = (legend, series, chart_type='line', x_axis='time'
     let options =  {
         tooltip: {
             triggerOn: 'click',
+            enterable: true,
             formatter: function (params, ticket, callback) {
                 if(params.componentType != 'series') return; // no overlay for markLine and markArea etc.
                 if (select_diff_buffer.length > 0) {
